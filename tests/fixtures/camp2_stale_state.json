@@ -1,0 +1,962 @@
+{
+  "protocolVersion": 1,
+  "commandId": "sol-bf7dafc5b6a94791",
+  "commandType": "use_inventory_item",
+  "requestFingerprint": "057f8333ac212395c916dd8eca0f2bfe3d50266b8f1709d13f6fd11a629cc21f",
+  "status": "REJECTED",
+  "ok": false,
+  "duplicate": false,
+  "errorCode": "STALE_STATE",
+  "errorType": null,
+  "errorMessage": null,
+  "executionStage": "VALIDATING",
+  "lastObservedSequence": 8713,
+  "modalType": null,
+  "message": "Expected world stateHash=6be935da1d4d1ba6 but current is 31f8d88458450bae.",
+  "retryable": false,
+  "retryRequiresNewCommandId": false,
+  "receivedAt": 1796703384474,
+  "completedAt": 1796703384570,
+  "verification": {
+    "accepted": false,
+    "executed": false,
+    "effectObserved": false,
+    "evidenceType": null,
+    "beforeStateHash": null,
+    "afterStateHash": null,
+    "beforeSequence": 0,
+    "afterSequence": 0,
+    "diffSummary": "enqueueMs=1; triggerMs=96; frameCount=1; captureCount=1; totalMs=97",
+    "lifecyclePhase": null,
+    "compensationAttempted": false,
+    "compensationVerified": false,
+    "compensationError": null,
+    "riskTier": null,
+    "provenFacts": null,
+    "openQuestions": null,
+    "retryPolicy": null,
+    "handoff": null,
+    "battleTerminal": null,
+    "giftClaim": null,
+    "partyMp": null,
+    "draw": null
+  },
+  "snapshot": null,
+  "worldSnapshot": {
+    "schemaVersion": 1,
+    "protocolVersion": 1,
+    "modVersion": "1.4.0",
+    "sessionId": "1be2aa75462f40adbf7245feeadc6914",
+    "sequence": 8713,
+    "timestamp": 1796703384475,
+    "stateHash": "31f8d88458450bae",
+    "sceneMode": "overworld",
+    "unitySceneName": "Field",
+    "activeUiType": null,
+    "nonCombatActionsSupported": true,
+    "decisionReadiness": "READY",
+    "unreadableDecisionReason": null,
+    "activeSaveSlot": {
+      "index": 2,
+      "slotName": "Save3"
+    },
+    "runMeta": {
+      "difficulty": 0,
+      "playMode": "FreeMode",
+      "hopeMode": false,
+      "hopeModeLevel": 0,
+      "stageNum": 2,
+      "stageKey": "Stage_Camp",
+      "storyGoalDesc": null,
+      "bloodMistLevel": 0,
+      "bloodMistLevel3Option": 0,
+      "bloodMistLevel4DoubleBoss": false,
+      "crimsonOpen": false,
+      "goRedWild": false,
+      "isShiranuiStory": false,
+      "hasSpecialRule": false,
+      "loopNum": 24999,
+      "bossClear": false,
+      "gameStarted": true
+    },
+    "economy": {
+      "gold": 300,
+      "soulstones": 4,
+      "timeMoney": 361,
+      "maxAp": 3,
+      "partySpeed": 0,
+      "rerollCount": 1,
+      "anvilCount": 2,
+      "soulUpgradeApCount": 2,
+      "soulUpgradeDrawCount": 0,
+      "soulUpgradeSpdCount": 0
+    },
+    "party": [
+      {
+        "index": 0,
+        "key": "Hein",
+        "name": "海因",
+        "level": 2,
+        "levelUpSoulCost": 2,
+        "hp": 14,
+        "maxHp": 27,
+        "incapacitated": false,
+        "passiveName": "狂气",
+        "stats": {
+          "maxHp": 27,
+          "atk": 16.0,
+          "reg": 7.0,
+          "def": 0.0,
+          "hit": 92.0,
+          "dod": -4.0,
+          "cri": 1.0,
+          "spd": 0
+        },
+        "fixedAbilityKey": "S_DefultSkill_0",
+        "fixedAbilityName": "基础攻击",
+        "skills": [
+          "基础治疗",
+          "基础攻击",
+          "基础攻击",
+          "终结",
+          "腥风血雨",
+          "弱点识破"
+        ],
+        "skillKeys": [
+          "S_DefultSkill_1",
+          "S_DefultSkill_0",
+          "S_DefultSkill_0",
+          "S_Hein_9",
+          "6ac5d9ba-dccc-4bcc-9f9f-37b9288fd2ee",
+          "76c20501-0f98-4c0a-8065-18f5a91bc1d1"
+        ],
+        "equipSlotCount": 2,
+        "equips": [
+          {
+            "index": 0,
+            "key": "Rustydagger",
+            "name": "生锈的短剑",
+            "itemType": "equip",
+            "stackCount": 1,
+            "identified": true,
+            "identificationStatus": "IDENTIFIED",
+            "chargeNow": null,
+            "chargeMax": null,
+            "usable": false,
+            "equipable": true,
+            "equipLocked": false,
+            "price": null,
+            "soldOut": false,
+            "description": "暴击伤害 +30%\n暴击治疗 +30%"
+          }
+        ]
+      },
+      {
+        "index": 1,
+        "key": "Sizz",
+        "name": "西斯",
+        "level": 2,
+        "levelUpSoulCost": 2,
+        "hp": 25,
+        "maxHp": 25,
+        "incapacitated": false,
+        "passiveName": "人偶伊芙",
+        "stats": {
+          "maxHp": 25,
+          "atk": 16.0,
+          "reg": 15.0,
+          "def": 0.0,
+          "hit": 107.0,
+          "dod": 16.0,
+          "cri": -5.0,
+          "spd": 0
+        },
+        "fixedAbilityKey": "S_DefultSkill_1",
+        "fixedAbilityName": "基础治疗",
+        "skills": [
+          "基础攻击",
+          "基础攻击",
+          "基础治疗",
+          "基础治疗",
+          "伤痕愈合",
+          "治疗波动",
+          "命运的线团"
+        ],
+        "skillKeys": [
+          "S_DefultSkill_0",
+          "S_DefultSkill_0",
+          "S_DefultSkill_1",
+          "S_DefultSkill_1",
+          "S_Sizz_3",
+          "48fdb99a-d518-4644-bdaf-f3e96318a3e9",
+          "868848ad-dc75-4d84-8691-26eebd00f07c"
+        ],
+        "equipSlotCount": 2,
+        "equips": [
+          {
+            "index": 0,
+            "key": "CamouflageCloak",
+            "name": "影子帷幕斗篷",
+            "itemType": "equip",
+            "stackCount": 1,
+            "identified": true,
+            "identificationStatus": "IDENTIFIED",
+            "chargeNow": null,
+            "chargeMax": null,
+            "usable": false,
+            "equipable": true,
+            "equipLocked": false,
+            "price": null,
+            "soldOut": false,
+            "description": "战斗开始时获得100%闪避一次攻击的增益。"
+          },
+          {
+            "index": 1,
+            "key": "Taegeukring",
+            "name": "太极戒指",
+            "itemType": "equip",
+            "stackCount": 1,
+            "identified": true,
+            "identificationStatus": "IDENTIFIED",
+            "chargeNow": null,
+            "chargeMax": null,
+            "usable": false,
+            "equipable": true,
+            "equipLocked": false,
+            "price": null,
+            "soldOut": false,
+            "description": "攻击力 +3\n治疗力 +3\n暴击率 -6%"
+          }
+        ]
+      },
+      {
+        "index": 2,
+        "key": "Momori",
+        "name": "桃梨",
+        "level": 2,
+        "levelUpSoulCost": 2,
+        "hp": 10,
+        "maxHp": 27,
+        "incapacitated": false,
+        "passiveName": "内心的欲望",
+        "stats": {
+          "maxHp": 27,
+          "atk": 14.0,
+          "reg": 8.0,
+          "def": 0.0,
+          "hit": 102.0,
+          "dod": 0.0,
+          "cri": 1.0,
+          "spd": 0
+        },
+        "fixedAbilityKey": "S_DefultSkill_0",
+        "fixedAbilityName": "基础攻击",
+        "skills": [
+          "基础攻击",
+          "基础治疗",
+          "基础保护",
+          "桃梨☆冲撞！",
+          "桃梨☆乱斗！"
+        ],
+        "skillKeys": [
+          "S_DefultSkill_0",
+          "S_DefultSkill_1",
+          "S_DefultSkill_2",
+          "S_Momori_3",
+          "9bfdf2ee-cd43-4043-a2bb-a9d62b279675"
+        ],
+        "skillEnhancements": [
+          {
+            "skillKey": "S_Momori_3",
+            "name": "桃梨☆冲撞！",
+            "effectKey": "SkillEn_AddDefDebuff",
+            "effect": "在受到下次攻击时，赋予防御力减少15%的弱化减益(100%)。\n 若目标只有一个，则赋予2层减益（防御力减少30%）。",
+            "baseCost": 1,
+            "persistentCostDelta": null
+          }
+        ],
+        "equipSlotCount": 2,
+        "equips": []
+      }
+    ],
+    "lucySkills": [
+      "S_LucySwimDLC_0"
+    ],
+    "relics": [
+      {
+        "index": 0,
+        "key": "Revolvercylinder",
+        "name": "旋转弹膛",
+        "itemType": "relic",
+        "stackCount": 1,
+        "identified": true,
+        "identificationStatus": "IDENTIFIED",
+        "chargeNow": null,
+        "chargeMax": null,
+        "usable": false,
+        "equipable": false,
+        "equipLocked": null,
+        "price": null,
+        "soldOut": false,
+        "description": "追加攻击、反击的伤害增加3点。"
+      },
+      {
+        "index": 1,
+        "key": "EndlessSoul",
+        "name": "无尽的灵魂",
+        "itemType": "relic",
+        "stackCount": 1,
+        "identified": true,
+        "identificationStatus": "IDENTIFIED",
+        "chargeNow": null,
+        "chargeMax": null,
+        "usable": false,
+        "equipable": false,
+        "equipLocked": null,
+        "price": null,
+        "soldOut": false,
+        "description": "击杀敌人时立即获得1点法力值。"
+      }
+    ],
+    "inventory": [
+      {
+        "index": 0,
+        "key": "LucysNecklace4",
+        "name": "露西的项链",
+        "itemType": "active",
+        "stackCount": 1,
+        "identified": true,
+        "identificationStatus": "IDENTIFIED",
+        "chargeNow": 3,
+        "chargeMax": 3,
+        "usable": true,
+        "equipable": false,
+        "equipLocked": null,
+        "price": null,
+        "soldOut": false,
+        "description": "立即解除友军无法战斗状态。\n 在营地内充能1次。\n 无法充能。"
+      },
+      {
+        "index": 1,
+        "key": "Bread",
+        "name": "面包",
+        "itemType": "consume",
+        "stackCount": 1,
+        "identified": true,
+        "identificationStatus": "IDENTIFIED",
+        "chargeNow": null,
+        "chargeMax": null,
+        "usable": true,
+        "equipable": false,
+        "equipLocked": null,
+        "price": null,
+        "soldOut": false,
+        "description": "恢复一名队员20%的体力值。\n营地 - 恢复所有友军20%的体力值。"
+      },
+      {
+        "index": 2,
+        "key": null,
+        "name": "Unidentified Scroll",
+        "itemType": "scroll",
+        "stackCount": 1,
+        "identified": false,
+        "identificationStatus": "UNIDENTIFIED",
+        "chargeNow": null,
+        "chargeMax": null,
+        "usable": true,
+        "equipable": false,
+        "equipLocked": null,
+        "price": null,
+        "soldOut": false,
+        "description": null
+      },
+      {
+        "index": 3,
+        "key": "Scroll_Identify",
+        "name": "鉴定卷轴",
+        "itemType": "scroll",
+        "stackCount": 1,
+        "identified": true,
+        "identificationStatus": "IDENTIFIED",
+        "chargeNow": null,
+        "chargeMax": null,
+        "usable": true,
+        "equipable": false,
+        "equipLocked": null,
+        "price": null,
+        "soldOut": false,
+        "description": "可鉴定道具"
+      },
+      {
+        "index": 4,
+        "key": "SodaWater",
+        "name": "药丸",
+        "itemType": "consume",
+        "stackCount": 3,
+        "identified": true,
+        "identificationStatus": "IDENTIFIED",
+        "chargeNow": null,
+        "chargeMax": null,
+        "usable": false,
+        "equipable": false,
+        "equipLocked": null,
+        "price": null,
+        "soldOut": false,
+        "description": "解除所有弱化、干扰减益"
+      },
+      {
+        "index": 5,
+        "key": "Item_Key",
+        "name": "钥匙",
+        "itemType": "inventory",
+        "stackCount": 1,
+        "identified": true,
+        "identificationStatus": "IDENTIFIED",
+        "chargeNow": null,
+        "chargeMax": null,
+        "usable": false,
+        "equipable": false,
+        "equipLocked": null,
+        "price": null,
+        "soldOut": false,
+        "description": "开启某物的钥匙"
+      },
+      {
+        "index": 6,
+        "key": "FriendShipPouch",
+        "name": "羁绊箱",
+        "itemType": "consume",
+        "stackCount": 1,
+        "identified": true,
+        "identificationStatus": "IDENTIFIED",
+        "chargeNow": null,
+        "chargeMax": null,
+        "usable": true,
+        "equipable": false,
+        "equipLocked": null,
+        "price": null,
+        "soldOut": false,
+        "description": "使用时可随机获得一个礼物。"
+      },
+      {
+        "index": 8,
+        "key": "Item_Skill",
+        "name": "技能：必中",
+        "itemType": "inventory",
+        "stackCount": 1,
+        "identified": true,
+        "identificationStatus": "IDENTIFIED",
+        "chargeNow": null,
+        "chargeMax": null,
+        "usable": true,
+        "equipable": false,
+        "equipLocked": null,
+        "price": null,
+        "soldOut": false,
+        "description": "可以学习'必中'技能。"
+      },
+      {
+        "index": 9,
+        "key": "FriendShipPouch",
+        "name": "羁绊箱",
+        "itemType": "consume",
+        "stackCount": 1,
+        "identified": true,
+        "identificationStatus": "IDENTIFIED",
+        "chargeNow": null,
+        "chargeMax": null,
+        "usable": true,
+        "equipable": false,
+        "equipLocked": null,
+        "price": null,
+        "soldOut": false,
+        "description": "使用时可随机获得一个礼物。"
+      },
+      {
+        "index": 10,
+        "key": "SkillBookCharacter",
+        "name": "技能书",
+        "itemType": "consume",
+        "stackCount": 1,
+        "identified": true,
+        "identificationStatus": "IDENTIFIED",
+        "chargeNow": null,
+        "chargeMax": null,
+        "usable": true,
+        "equipable": false,
+        "equipLocked": null,
+        "price": null,
+        "soldOut": false,
+        "description": "展示相当于队员数量的可学习技能，并选择其中一个技能学习。"
+      }
+    ],
+    "inventoryUsedSlots": 10,
+    "inventoryMaxSlots": 18,
+    "inventoryFreeSlots": 8,
+    "activeItems": [],
+    "title": null,
+    "keepPlaying": null,
+    "saveSelect": null,
+    "ark": null,
+    "modeSelect": null,
+    "preRun": null,
+    "overworld": {
+      "fullMapOpen": false,
+      "mapReady": true,
+      "gates": {
+        "field_active": true,
+        "player_visible": true,
+        "player_rigidbody": true,
+        "no_don_update": true,
+        "no_delay_wait": true,
+        "no_cam_stop": true,
+        "no_interruption": true,
+        "no_movement_lock": true,
+        "map_matches": true,
+        "camera_ready": true,
+        "camera_settled": true,
+        "loop_inactive": true,
+        "fade_invisible": true,
+        "no_travel_pending": true
+      },
+      "failedGates": [],
+      "stageKey": "Stage_Camp",
+      "isCamp": true,
+      "canNextStage": false,
+      "clearMap": false,
+      "playerX": 3,
+      "playerY": 4,
+      "worldX": 15.539,
+      "worldY": 12.28,
+      "canOpenCharStat": true,
+      "movementLocked": false,
+      "movementLockSource": null,
+      "interactionPrompt": "interact",
+      "nearbyInteractable": {
+        "name": "Camp(Clone)",
+        "gameObjectName": "Camp(Clone)",
+        "guardedByMonster": false,
+        "lockedByKey": false,
+        "usable": true
+      },
+      "visibleTiles": [
+        {
+          "x": 1,
+          "y": 3,
+          "tileType": "DemoEvent_Start",
+          "open": false,
+          "cursed": false,
+          "walkable": true,
+          "reachable": true,
+          "distance": 2,
+          "isBossTile": false,
+          "isTeleportTile": false,
+          "hasInteractable": false,
+          "interactableName": null,
+          "interactableUsed": false,
+          "guardedByMonster": false,
+          "requiresKey": false
+        },
+        {
+          "x": 1,
+          "y": 4,
+          "tileType": "Road",
+          "open": false,
+          "cursed": false,
+          "walkable": true,
+          "reachable": true,
+          "distance": 2,
+          "isBossTile": false,
+          "isTeleportTile": false,
+          "hasInteractable": false,
+          "interactableName": null,
+          "interactableUsed": false,
+          "guardedByMonster": false,
+          "requiresKey": false
+        },
+        {
+          "x": 2,
+          "y": 3,
+          "tileType": "Road",
+          "open": false,
+          "cursed": false,
+          "walkable": true,
+          "reachable": true,
+          "distance": 2,
+          "isBossTile": false,
+          "isTeleportTile": false,
+          "hasInteractable": false,
+          "interactableName": null,
+          "interactableUsed": false,
+          "guardedByMonster": false,
+          "requiresKey": false
+        },
+        {
+          "x": 2,
+          "y": 4,
+          "tileType": "Road",
+          "open": true,
+          "cursed": false,
+          "walkable": true,
+          "reachable": true,
+          "distance": 1,
+          "isBossTile": false,
+          "isTeleportTile": false,
+          "hasInteractable": false,
+          "interactableName": null,
+          "interactableUsed": false,
+          "guardedByMonster": false,
+          "requiresKey": false
+        },
+        {
+          "x": 3,
+          "y": 3,
+          "tileType": "Road",
+          "open": false,
+          "cursed": false,
+          "walkable": true,
+          "reachable": true,
+          "distance": 1,
+          "isBossTile": false,
+          "isTeleportTile": false,
+          "hasInteractable": false,
+          "interactableName": null,
+          "interactableUsed": false,
+          "guardedByMonster": false,
+          "requiresKey": false
+        },
+        {
+          "x": 3,
+          "y": 4,
+          "tileType": "Road",
+          "open": true,
+          "cursed": false,
+          "walkable": true,
+          "reachable": true,
+          "distance": 0,
+          "isBossTile": false,
+          "isTeleportTile": false,
+          "hasInteractable": false,
+          "interactableName": null,
+          "interactableUsed": false,
+          "guardedByMonster": false,
+          "requiresKey": false
+        },
+        {
+          "x": 4,
+          "y": 3,
+          "tileType": "Road",
+          "open": false,
+          "cursed": false,
+          "walkable": true,
+          "reachable": true,
+          "distance": 2,
+          "isBossTile": false,
+          "isTeleportTile": false,
+          "hasInteractable": false,
+          "interactableName": null,
+          "interactableUsed": false,
+          "guardedByMonster": false,
+          "requiresKey": false
+        },
+        {
+          "x": 4,
+          "y": 4,
+          "tileType": "Road",
+          "open": false,
+          "cursed": false,
+          "walkable": true,
+          "reachable": true,
+          "distance": 1,
+          "isBossTile": false,
+          "isTeleportTile": false,
+          "hasInteractable": false,
+          "interactableName": null,
+          "interactableUsed": false,
+          "guardedByMonster": false,
+          "requiresKey": false
+        }
+      ],
+      "mapPreviewMarkers": []
+    },
+    "camp": null,
+    "relicDisplay": null,
+    "campRecruit": null,
+    "campAnvil": null,
+    "charStat": null,
+    "activeReward": null,
+    "rewardDetail": null,
+    "activeStore": null,
+    "storeDetail": null,
+    "activeEvent": null,
+    "fieldEventSelect": null,
+    "selectButtons": null,
+    "selectItem": null,
+    "selectSkill": null,
+    "enforce": null,
+    "dialogue": null,
+    "runResult": null,
+    "fieldObjects": [
+      {
+        "index": 0,
+        "name": "Campfire / Camp Menu",
+        "gameObjectName": null,
+        "x": 17.097,
+        "y": 11.862,
+        "used": false
+      }
+    ],
+    "fallbackButtons": null,
+    "writeProtection": {
+      "equipWriteBlocked": false,
+      "equipReconciliationReason": null,
+      "upgradeWriteBlocked": false,
+      "upgradePendingPhase": null,
+      "upgradeOriginCommandId": null,
+      "upgradeCharIndex": null,
+      "drawWriteBlocked": false,
+      "drawRecoveryRequired": false,
+      "draw": null
+    },
+    "availableWorldActions": [
+      {
+        "commandType": "camp_open",
+        "label": "Open Camp Menu",
+        "description": "Interact with the camp entrance in the native interaction range",
+        "payload": {},
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "open_char_stat",
+        "label": "Open Character Sheet",
+        "description": "Open CharStatV4 to level up or upgrade AP/Draw",
+        "payload": {},
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "overworld_interact_nearby",
+        "label": "Interact Nearby: Camp(Clone)",
+        "description": "Interact with adjacent EventObject currently in physical trigger range (Space/F equivalent)",
+        "payload": {},
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "overworld_move_direction",
+        "label": "Walk W",
+        "description": "Physics-driven directional walk (WASD equivalent, movementMode=directional_walk)",
+        "payload": {
+          "direction": "W",
+          "durationMs": 350
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "overworld_move_direction",
+        "label": "Walk A",
+        "description": "Physics-driven directional walk (WASD equivalent, movementMode=directional_walk)",
+        "payload": {
+          "direction": "A",
+          "durationMs": 350
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "overworld_move_direction",
+        "label": "Walk S",
+        "description": "Physics-driven directional walk (WASD equivalent, movementMode=directional_walk)",
+        "payload": {
+          "direction": "S",
+          "durationMs": 350
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "overworld_move_direction",
+        "label": "Walk D",
+        "description": "Physics-driven directional walk (WASD equivalent, movementMode=directional_walk)",
+        "payload": {
+          "direction": "D",
+          "durationMs": 350
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "overworld_move_tile",
+        "label": "Walk to (1,3) DemoEvent_Start",
+        "description": "Continuously walk via physics along revealed path to tile (movementMode=walk_path, dist=2)",
+        "payload": {
+          "x": 1,
+          "y": 3
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "overworld_move_tile",
+        "label": "Walk to (1,4) Road",
+        "description": "Continuously walk via physics along revealed path to tile (movementMode=walk_path, dist=2)",
+        "payload": {
+          "x": 1,
+          "y": 4
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "overworld_move_tile",
+        "label": "Walk to (2,3) Road",
+        "description": "Continuously walk via physics along revealed path to tile (movementMode=walk_path, dist=2)",
+        "payload": {
+          "x": 2,
+          "y": 3
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "overworld_move_tile",
+        "label": "Walk to (2,4) Road",
+        "description": "Continuously walk via physics along revealed path to tile (movementMode=walk_path, dist=1)",
+        "payload": {
+          "x": 2,
+          "y": 4
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "overworld_move_tile",
+        "label": "Walk to (3,3) Road",
+        "description": "Continuously walk via physics along revealed path to tile (movementMode=walk_path, dist=1)",
+        "payload": {
+          "x": 3,
+          "y": 3
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "overworld_move_tile",
+        "label": "Walk to (4,3) Road",
+        "description": "Continuously walk via physics along revealed path to tile (movementMode=walk_path, dist=2)",
+        "payload": {
+          "x": 4,
+          "y": 3
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "overworld_move_tile",
+        "label": "Walk to (4,4) Road",
+        "description": "Continuously walk via physics along revealed path to tile (movementMode=walk_path, dist=1)",
+        "payload": {
+          "x": 4,
+          "y": 4
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "use_inventory_item",
+        "label": "Use 面包 on 海因",
+        "description": "Use inventory item on this party member",
+        "payload": {
+          "itemIndex": 1,
+          "charIndex": 0
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "use_inventory_item",
+        "label": "Use 面包 on 西斯",
+        "description": "Use inventory item on this party member",
+        "payload": {
+          "itemIndex": 1,
+          "charIndex": 1
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "use_inventory_item",
+        "label": "Use 面包 on 桃梨",
+        "description": "Use inventory item on this party member",
+        "payload": {
+          "itemIndex": 1,
+          "charIndex": 2
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "use_inventory_item",
+        "label": "Use Unidentified Scroll",
+        "description": "Use item from inventory",
+        "payload": {
+          "itemIndex": 2
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "use_inventory_item",
+        "label": "Use 鉴定卷轴",
+        "description": "Use item from inventory",
+        "payload": {
+          "itemIndex": 3
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "use_inventory_item",
+        "label": "Use 羁绊箱",
+        "description": "Use item from inventory",
+        "payload": {
+          "itemIndex": 6
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "use_inventory_item",
+        "label": "Use 技能：必中",
+        "description": "Use item from inventory",
+        "payload": {
+          "itemIndex": 8
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "use_inventory_item",
+        "label": "Use 羁绊箱",
+        "description": "Use item from inventory",
+        "payload": {
+          "itemIndex": 9
+        },
+        "enabled": true,
+        "blockedReason": null
+      },
+      {
+        "commandType": "use_inventory_item",
+        "label": "Use 技能书",
+        "description": "Use item from inventory",
+        "payload": {
+          "itemIndex": 10
+        },
+        "enabled": true,
+        "blockedReason": null
+      }
+    ]
+  }
+}

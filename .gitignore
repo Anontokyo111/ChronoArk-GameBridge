@@ -1,0 +1,16 @@
+# Build and test output
+dist/
+obj/
+bin/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local scratch and credentials
+*.tmp
+/.scratch/
+/scratch/
+/e2e_*.jsonl
+/e2e_*.json
+.env
+.env.local

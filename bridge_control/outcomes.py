@@ -1,0 +1,91 @@
+"""Shared classification vocabulary for live responses and recorded receipts."""
+
+from dataclasses import dataclass
+from enum import Enum
+from typing import Optional, Set
+
+from draw_results import PURCHASE as DRAW_PURCHASE
+
+
+KNOWN_TERMINAL_OK_STATUSES: Set[str] = {
+    "SUCCEEDED",
+    "SUCCEEDED_AWAITING_MODAL_CHOICE",
+}
+
+KNOWN_TERMINAL_REJECT_STATUSES: Set[str] = {
+    "REJECTED",
+    "FAILED",
+}
+
+UNKNOWN_OUTCOME_ERROR_CODES: Set[str] = {
+    "OUTCOME_UNKNOWN",
+    "TRANSPORT_OUTCOME_UNKNOWN",
+    "EXECUTION_EXCEPTION_AFTER_START",
+    "SETTLE_POLL_EXCEPTION",
+    "EFFECT_INDETERMINATE",
+    "BATTLE_ENDED_BEFORE_CONFIRMATION",
+    "BATTLE_SWITCHED_DURING_SETTLE",
+    "SETTLEMENT_HISTORY_UNAVAILABLE",
+    "INVALID_SETTLEMENT_RECEIPT",
+    "EQUIP_COMPENSATION_FAILED",
+    "EQUIP_OUTCOME_UNKNOWN",
+    "EQUIP_EFFECT_PENDING",
+    "EQUIP_EXECUTION_FAILED",
+    "EQUIP_INVENTORY_SYNC_FAILED",
+    "EQUIP_POSTCONDITION_MISMATCH",
+    "UPGRADE_SKILL_SELECT_PENDING",
+    "UPGRADE_POSTCONDITION_MISMATCH",
+    "UPGRADE_SKILL_ADD_NOT_VERIFIED",
+    "UPGRADE_EXCEPTION",
+    "ACTION_EVIDENCE_UNVERIFIED",
+    "STORE_BUY_NOT_DELIVERED",
+    "STORE_BUY_DELIVERY_UNVERIFIED",
+    "STORE_BUY_EXCEPTION",
+    "DIALOGUE_ADVANCE_UNVERIFIED",
+    "DIALOGUE_ADVANCE_EXCEPTION",
+    "ARK_START_LOADING_PENDING",
+    "ARK_START_UNVERIFIED",
+    "ARK_START_EXCEPTION",
+    "REWARD_CLAIM_UNVERIFIED",
+    "REWARD_CLAIM_PARTIAL",
+    "REWARD_CLAIM_EXCEPTION",
+    "PRE_RUN_TOGGLE_UNVERIFIED",
+    "PRE_RUN_TOGGLE_MISMATCH",
+    "PRE_RUN_TOGGLE_EXCEPTION",
+    "PARTY_MP_UNVERIFIED",
+    "PARTY_MP_PARTIAL_EFFECT",
+}
+
+SAFE_STOP_ERROR_CODES: Set[str] = {
+    "STALE_STATE",
+    "STATE_HASH_INVALID",
+    "STALE_MODAL_STATE",
+    "IDEMPOTENCY_KEY_CONFLICT",
+    "HISTORY_STORE_DEGRADED",
+    "HISTORY_READ_FAILED",
+    "UNSUPPORTED_COMMAND_TYPE",
+    "UNSUPPORTED_CARD_ACTION",
+}
+
+
+class ResultClassification(str, Enum):
+    """HF5-04: Single unified result safety classification for normal and reconciliation paths."""
+
+    TERMINAL_OK = "TERMINAL_OK"
+    DRAW_SELECTION_PENDING = "DRAW_SELECTION_PENDING"
+    TERMINAL_REJECT_CLEAN = "TERMINAL_REJECT_CLEAN"
+    SAFE_STOP = "SAFE_STOP"
+    UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class ClassifiedResult:
+    kind: ResultClassification
+    reason: str
+    error_code: Optional[str] = None
+    response_command_id: Optional[str] = None
+    http_status_override: Optional[int] = None
+    sanitize_message: Optional[str] = None
+
+
+STAT_UPGRADE_TYPES = {"char_stat_upgrade_mp", DRAW_PURCHASE}
