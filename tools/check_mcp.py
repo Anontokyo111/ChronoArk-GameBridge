@@ -34,6 +34,25 @@ class TooltipTest(unittest.TestCase):
         self.assertEqual(native.kwargs["view"], "native")
         self.assertEqual(passive.kwargs, dict(native.kwargs, view=None))
 
+    def test_mod_templates_do_not_cross_cards_or_trigger_implicit_rendering(self):
+        self.client.inspect_tooltip.side_effect = [
+            (200, {"source": "base_description", "text": "额外恢复 &a", "lines": ["&a", "&heal_2", "A &amp; B"]}),
+            (200, {"source": "native_skill_tooltip", "text": "额外恢复 6", "lines": ["恢复量 13"]}),
+            (409, {"errorCode": "TOOLTIP_UNAVAILABLE", "message": "Omit view=native for passive inspection."}),
+            (200, {"source": "base_effects", "lines": ["优先攻击&target。"], "nativeViewHint": "TRY"})]
+        self.view["battle"]["hand"]["rows"].append([6, False])
+        base = inspect_target(self.client, self.view, "hand", False, instance_id=4)
+        self.client.inspect_tooltip.assert_called_once()
+        self.assertEqual(base["tooltip"]["unresolvedTokens"], ["&a", "&heal_2"])
+        self.assertTrue(base["tooltip"]["partial"])
+        native = inspect_target(self.client, self.view, "hand", True, instance_id=4)
+        self.assertNotIn("unresolvedTokens", native["tooltip"])
+        other = inspect_target(self.client, self.view, "hand", True, instance_id=6)
+        self.assertEqual(other["tooltip"]["unresolvedTokens"], ["&target"])
+        self.assertIsNone(other["tooltip"]["nativeViewHint"])
+        self.assertIn("Do not retry", other["nextStep"])
+        self.assertEqual(self.client.inspect_tooltip.call_count, 4)
+
     def test_hidden_target_and_human_control_do_not_retry(self):
         with self.assertRaises(ValueError):
             inspect_target(self.client, self.view, "hand", True, instance_id=5)

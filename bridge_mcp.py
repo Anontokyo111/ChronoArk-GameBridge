@@ -24,7 +24,12 @@ def inspect_target(client, view, scope, native, **target):
         return response
     if native and "Omit view=native for passive inspection." in (body.get("message") or ""):
         code, passive = inspect_visible(client, view, command, native=False, **target)
-        return {"httpStatus": code, "tooltip": passive, "nativeAttempt": response}
+        result = {"httpStatus": code, "tooltip": passive, "nativeAttempt": response}
+        if code == 200 and passive.get("source") in ("base_description", "base_effects", "hand_preview"):
+            result["tooltip"] = dict(passive, partial=True, nativeViewHint=None)
+            result["nextStep"] = ("Native preview blocked. Do not retry on this observation. "
+                                  "Treat unresolved tokens as unknown. Inspect a matching visible panel when available.")
+        return result
     if scope == "hand" and (view.get("modal") or {}).get("modalType") == "SelectSkillList":
         response["nextStep"] = "Inspect the active options first. After selection observe again before inspecting the hand."
     return response
@@ -128,7 +133,10 @@ def create_server(port: int, play_slot: Optional[str] = None):
                        option_id: Optional[str] = None, slot_index: Optional[int] = None,
                        instance_id: Optional[int] = None, actor_id: Optional[str] = None,
                        buff_index: Optional[int] = None, native: bool = False) -> dict:
-        """Inspect a visible option_id, skill slot_index, hand instance_id, fixed actor_id or actor_id + buff_index. Read text AND lines."""
+        """Inspect a visible option_id, skill slot_index, hand instance_id, fixed actor_id or actor_id + buff_index. Read text AND lines.
+        Use native=True for a template hint. A nativeAttempt records a refused preview.
+        Never infer unresolvedTokens from other cards or previous observations.
+        """
         with request():
             view = observed(session_id, revision)
             required = {"option": option_id, "character_skill": slot_index, "hand": instance_id,

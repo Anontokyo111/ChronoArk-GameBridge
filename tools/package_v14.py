@@ -53,13 +53,13 @@ def package():
     check_workshop(files)
     manifest = (ROOT / FILES[0]).read_bytes()
     meta = json.loads(manifest)
-    if (meta["id"], meta["Version"]) != (MOD, "1.4.0") or files[MOD + "/" + FILES[0]] != manifest:
+    if (meta["id"], meta["Version"]) != (MOD, "1.4.1") or files[MOD + "/" + FILES[0]] != manifest:
         raise SystemExit("Unexpected manifest. Rebuild first.")
     if any(not data or (path.endswith(".dll") and not data.startswith(b"MZ"))
            for path, data in files.items()):
         raise SystemExit("Invalid build output")
     commit = git("rev-parse", "HEAD")
-    target = ROOT / "dist" / ("GameBridge-1.4.0-" + commit[:8] + ".zip")
+    target = ROOT / "dist" / ("GameBridge-1.4.1-" + commit[:8] + ".zip")
     with zipfile.ZipFile(target, "w") as archive:
         for path, data in files.items():
             archive.writestr(zipfile.ZipInfo(path), data, compress_type=zipfile.ZIP_DEFLATED)

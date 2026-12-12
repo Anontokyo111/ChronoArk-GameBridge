@@ -12,6 +12,7 @@ import copy
 from collections import OrderedDict
 import http.client
 import json
+import re
 import sys
 import time
 from threading import Lock
@@ -759,7 +760,22 @@ def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
-def inspect_visible(client, view, command, *, native=False, actor_id=None, slot_index=None,
+_TOOLTIP_TOKEN = re.compile(r"(?<![A-Za-z0-9_])&[A-Za-z][A-Za-z0-9_]*(?![A-Za-z0-9_;=])")
+
+
+def inspect_visible(client, view, command, *, native=False, **target):
+    """Annotate unresolved templates even on older servers. Never render implicitly."""
+    status, body = _inspect_bound(client, view, command, native=native, **target)
+    if status == 200:
+        parts = [body.get("text"), *(body.get("lines") or [])]
+        tokens = list(dict.fromkeys(token for part in parts if isinstance(part, str)
+                                    for token in _TOOLTIP_TOKEN.findall(part)))
+        if tokens:
+            body = dict(body, partial=True, unresolvedTokens=tokens)
+    return status, body
+
+
+def _inspect_bound(client, view, command, *, native=False, actor_id=None, slot_index=None,
                     instance_id=None, option_id=None, buff_index=None):
     """Bind a CLI or MCP tooltip query to the exact visible candidate."""
     receipt = view.get("receipt") or {}

@@ -5,7 +5,7 @@ using UnityEngine;
 
 namespace ChronoArkGameBridge
 {
-    [PluginConfig("ChronoArkGameBridge", "LocalResearch", "1.4.0")]
+    [PluginConfig("ChronoArkGameBridge", "LocalResearch", "1.4.1")]
     public sealed class Plugin : ChronoArkPluginMonoBehaviour
     {
         private const float SampleIntervalSeconds = 0.5f;

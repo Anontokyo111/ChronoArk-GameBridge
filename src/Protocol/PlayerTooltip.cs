@@ -177,7 +177,7 @@ namespace ChronoArkGameBridge
             if (!open) text = PassiveBody(text);
             return new { scope = "buff", name, actorId, stacks = visible.stacks, category = visible.category,
                 source = open ? "native_buff_body" : "base_description",
-                text, durationTurns, infiniteDuration, nativeViewHint = open ? null : NativeBuffHint(text) };
+                text, durationTurns, infiniteDuration, partial = HasTemplate(text), nativeViewHint = open ? null : NativeBuffHint(text) };
         }
 
         // Some GDE descriptions have no body until the icon is inspected.
@@ -185,8 +185,13 @@ namespace ChronoArkGameBridge
         internal static string NativeBuffHint(string text)
         {
             if (string.IsNullOrWhiteSpace(text)) return "EMPTY_BASE_DESCRIPTION_TRY_VIEW_NATIVE";
-            return Regex.IsMatch(text, @"&(?:target|myname|name|[a-zA-Z])(?![a-zA-Z;])")
+            return HasTemplate(text)
                 ? "TEMPLATE_DESCRIPTION_TRY_VIEW_NATIVE" : null;
+        }
+
+        internal static bool HasTemplate(string text)
+        {
+            return text != null && Regex.IsMatch(text, @"(?<![A-Za-z0-9_])&[A-Za-z][A-Za-z0-9_]*(?![A-Za-z0-9_;=])");
         }
 
         private static object PreviewBuff(Buff buff, string actorId, string name, GameStateSnapshot before,
@@ -487,7 +492,7 @@ namespace ChronoArkGameBridge
             {
                 var effect = self ? skill.MySkill.Effect_Self : skill.MySkill.Effect_Target;
                 if (effect != null && effect.Buffs != null)
-                    foreach (var buff in effect.Buffs) AddStatus(lines, self, buff);
+                    foreach (var buff in effect.Buffs) AddStatus(skill, lines, self, buff);
                 if (skill.AllExtendeds == null) continue;
                 foreach (var ext in skill.AllExtendeds)
                 {
@@ -495,7 +500,7 @@ namespace ChronoArkGameBridge
                     var tags = self ? ext.SelfBuff : ext.TargetBuff;
                     if (tags == null) continue;
                     foreach (var tag in tags)
-                        if (tag != null) AddStatus(lines, self, tag.BuffData);
+                        if (tag != null) AddStatus(skill, lines, self, tag.BuffData);
                 }
             }
             if (!string.IsNullOrWhiteSpace(text))
@@ -506,12 +511,13 @@ namespace ChronoArkGameBridge
             return EffectSummary(name, lines, hand);
         }
 
-        private static void AddStatus(List<string> lines, bool self, GameDataEditor.GDEBuffData buff)
+        private static void AddStatus(Skill skill, List<string> lines, bool self, GameDataEditor.GDEBuffData buff)
         {
             if (buff == null || buff.Hide || string.IsNullOrEmpty(buff.Key)) return;
             var data = new GameDataEditor.GDEBuffData(buff.Key);
             if (data.Hide || data.ClassName != buff.ClassName) return;
-            AddStatusLine(lines, self, Plain(data.Name), PassiveBody(Plain(data.Description)));
+            var description = PassiveBody(Plain(data.Description));
+            AddStatusLine(lines, self, Plain(data.Name), PassiveStatusText.Format(description, data.ClassName, skill));
         }
 
         internal static void AddStatusLine(List<string> lines, bool self, string title, string description)
@@ -566,18 +572,19 @@ namespace ChronoArkGameBridge
 
         internal static object DescribeSkill(string name, string text, List<string> lines, HandCardDto hand)
         {
+            bool partial = HasTemplate(text) || (lines != null && lines.Any(HasTemplate));
             var source = lines == null ? "base_description" : "native_skill_tooltip";
             if (hand == null)
             {
-                if (lines == null) return new { name, source, text, nativeViewHint = NativeBuffHint(text) };
-                return new { name, source, text, lines };
+                if (lines == null) return new { name, source, partial, text, nativeViewHint = NativeBuffHint(text) };
+                return new { name, source, partial, text, lines };
             }
             if (hand.masked) return Unavailable();
             // Badges are separate hover surfaces, not lines from the main panel.
             var copy = hand.Clone();
-            if (lines == null) return new { name, source, text, lines, copy.instanceId, copy.keywords, copy.icons,
+            if (lines == null) return new { name, source, partial, text, lines, copy.instanceId, copy.keywords, copy.icons,
                 nativeViewHint = NativeBuffHint(text) };
-            return new { name, source, text, lines, copy.instanceId, copy.keywords, copy.icons };
+            return new { name, source, partial, text, lines, copy.instanceId, copy.keywords, copy.icons };
         }
 
         private static string Plain(string text)

@@ -9,7 +9,7 @@ namespace ChronoArkGameBridge
     {
         internal const int SchemaVersion = 1;
         internal const int ProtocolVersion = 1;
-        internal const string ModVersion = "1.4.0";
+        internal const string ModVersion = "1.4.1";
         internal const int DefaultHttpPort = 18765;
         internal const int MaxPortFallbackAttempts = 10;
         internal const int MaxRequestBodyBytes = 16384;

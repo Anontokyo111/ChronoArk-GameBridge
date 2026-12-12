@@ -2,7 +2,7 @@
 
 让 Agent 读取《超时空方舟》中玩家可见的局面，在授权后通过游戏原生流程行动，并用命令回执核对结果。当前版本面向 Windows x64 和游戏 v1.2.10，测试基线为 Steam build 24139319。
 
-[Steam 创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3854968042) · [Core 和 Connect Lite 1.4.0-beta.2](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/v1.4.0-beta.2) · [DSH NEXT 桌宠 0.2.0](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/companion-v0.2.0)
+[Steam 创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3854968042) · [Core 和 Connect Lite 1.4.1-beta.1](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/v1.4.1-beta.1) · [DSH NEXT 桌宠 0.2.0](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/companion-v0.2.0)
 
 ## 这一回合，谁来打？
 

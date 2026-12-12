@@ -1030,6 +1030,16 @@ public static partial class CommandExecutorDynamicTests
             !StateSerializer.SerializeObject(relic).Contains("battleOnly"), "no inferred status for other items");
     }
 
+    private sealed class TestCasterText : Buff
+    {
+        public override string DescExtended() { return BuffData.Description.Replace("&caster", Usestate_F.Info.Name); }
+    }
+
+    private sealed class TestOtherText : Buff
+    {
+        public override string DescExtended() { throw new Exception("Never call this"); }
+    }
+
     private static void Test_InlineBody()
     {
         Assert(PlayerTooltip.PassiveBody("first<Hard>hidden\npart</Hard>last<Hard>tail") == "firstlast",
@@ -1047,7 +1057,24 @@ public static partial class CommandExecutorDynamicTests
             Assert(PlayerTooltip.InlineBody(ext) == null, "Badge is separate from the main body");
         }
         var json = StateSerializer.SerializeObject(PlayerTooltip.DescribeSkill("test", "heal &a", null, null));
-        Assert(json.Contains("TEMPLATE_DESCRIPTION_TRY_VIEW_NATIVE"), "Base templates advertise native lookup");
+        Assert(json.Contains("TEMPLATE_DESCRIPTION_TRY_VIEW_NATIVE") && json.Contains("\"partial\":true"),
+            "Base templates advertise native lookup");
+        Assert(PlayerTooltip.HasTemplate("额外恢复 &heal_amount2。") &&
+            !PlayerTooltip.HasTemplate("AT&T &amp; A & B"), "mod tokens and ordinary ampersands");
+        var direct = typeof(B_Taunt).GetMethod("DescExtended", Type.EmptyTypes).GetMethodBody().GetILAsByteArray();
+        var debug = new byte[] { 0 }.Concat(direct.Take(37)).Concat(new byte[] { 10, 43, 0, 6, 42 }).ToArray();
+        Assert(PassiveStatusText.DirectReturn(debug).SequenceEqual(direct), "Debug local return");
+        debug[40] = 1;
+        Assert(PassiveStatusText.DirectReturn(debug).Length == 43, "Reject branch skipping local load");
+        Assert(PassiveStatusText.Substitute("优先攻击&target。", typeof(B_Taunt), "甲") == "优先攻击甲。",
+            "Verified native caster substitution");
+        Assert(PassiveStatusText.Substitute("&target", typeof(Buff), "甲") == "&target" &&
+            PassiveStatusText.Substitute("&target", typeof(B_Taunt), "") == "&target",
+            "Do not guess semantics or missing names");
+        Assert(PassiveStatusText.Substitute("&caster &a", typeof(TestCasterText), "乙") == "乙 &a",
+            "Third party literal can differ");
+        Assert(PassiveStatusText.Substitute("&caster", typeof(TestOtherText), "乙") == "&caster",
+            "Do not invoke or interpret other callbacks");
     }
 
     private static void Test_SkillEffectSummary()
