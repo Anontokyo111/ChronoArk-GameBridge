@@ -108,6 +108,7 @@ public sealed class DesktopPet : Window {
         }
         actor.Set(c);if(c.source!="NOTICE")avatar.Send(c);
         if(c.source=="AVATAR" && !String.IsNullOrWhiteSpace(c.speech))Remember("Agent   "+c.speech);
+        if(c.source=="NOTICE" && !String.IsNullOrWhiteSpace(c.speech))Remember("提示   "+c.speech);
         speech.Text=c.speech;
         bubble.Visibility=(quiet && c.source!="NOTICE") || String.IsNullOrEmpty(c.speech)?Visibility.Hidden:Visibility.Visible;
     }

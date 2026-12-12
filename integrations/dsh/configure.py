@@ -24,7 +24,7 @@ def configure(client, slot):
     target=HERE/"DSH-Plugin"
     target.mkdir(exist_ok=True)
     name="@local/chronoark-companion"
-    plugin={"name":name, "type":"module","private":True,"version":"0.2.0","exports":{".":"./index.mjs"},
+    plugin={"name":name, "type":"module","private":True,"version":"0.2.1","exports":{".":"./index.mjs"},
             "dsh":{"bundle":{"patch":"./cordis.patch.yml"}}}
     cfg={"python":str(python),"clientApp":str(app),"playSlot":slot,"companion":str(HERE),"desktop":True}
     patch=[{"insert":[{"id":"chronoark-companion","name":name,"inject":["tools","sessionController"],"config":cfg}]}]

@@ -4,6 +4,8 @@
 
 请先备份存档。在游戏里手动载入目标档，按 F8 核对存档名，再按 F9 允许本机程序控制。按 F8 撤销。操作可能消耗资源、自动保存。不要同时运行两个写入客户端。无法确定动作结果时查询 bridge_result，禁止自动重发。
 
+遇到问题时，Agent 可以根据工具返回的提示在聊天中说明受阻步骤。需要手动处理时，请先接管，完成后明确告诉 Agent 重新观察。使用配套桌宠时可直接点「交还并继续」。结果未知时请保留当前会话，先核对原命令，避免重复消费。
+
 ## Windows x64 quick start
 
 Install a maintained 64-bit Python 3.11 runtime with the Windows py launcher. Extract to a new writable folder and run Setup.cmd. Setup installs hash-pinned wheels from PyPI into a local .venv and runs an offline MCP self-test. Press Enter for read-only tools or type a slot such as Save3. Add the generated chronoark entry to the existing mcpServers section in your host. The output is saved in chronoark-mcp.json. Install in a fresh directory when upgrading or moving the client.

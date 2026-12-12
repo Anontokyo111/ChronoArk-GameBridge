@@ -24,7 +24,7 @@ export async function apply(ctx, config) {
     const asking = event.event === 'question'
     const text = asking
       ? '【桌宠提问，玩家已接管】只用 bridge_health 和 bridge_observe 读取当前游戏，禁止提交任何游戏动作，不要释放当前会话。使用 bridge_express 简短回答并在聊天里答疑，答完等待交还。玩家问：' + event.question
-      : '【桌宠交还并继续】玩家已点击交还。仅使用 bridge_ 工具，先检查 bridge_health，再完整 bridge_observe。必须丢弃旧计划和旧 revision，核对玩家操作后的变化。如果已接管、会话改变、结果未知或此前已要求停止则停止。仅继续原来明确授权的未完成游玩目标，不要重新开局或重复已完成操作；若没有未完成目标则报告当前局面。上一条已核实的命令 ' + (event.last || '无')
+      : '【桌宠交还并继续】玩家已点击交还。仅使用 bridge_ 工具，先检查 bridge_health，再完整 bridge_observe。必须丢弃旧计划和旧 revision，核对玩家操作后的变化。如果已接管、会话改变、结果未知或此前已要求停止则停止。仅继续原来明确授权的未完成游玩目标，不要重新开局或重复已完成操作；若没有未完成目标则报告当前局面。上一条已核对的命令（含执行前拒绝，核对原回执后再决定） ' + (event.last || '无')
     let deliveredOK = false
     try {
       const result = await ctx.sessionController.prompt({

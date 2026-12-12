@@ -10,7 +10,7 @@ APP = ("bridge_mcp","agent_view","agent_observation","bridge_client","governance
 
 def build(path):
     files = {f"app/{name}.py": ROOT/(name+".py") for name in APP}
-    for module in ("__init__", "outcomes", "reconciliation", "requests", "results", "settlement", "transport"):
+    for module in ("__init__", "feedback", "outcomes", "reconciliation", "requests", "results", "settlement", "transport"):
         name = "bridge_control/"+module+".py"
         files["app/"+name] = ROOT/name
     files.update({"app/tools/check_mcp.py": ROOT/"tools/check_mcp.py",

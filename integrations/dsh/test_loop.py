@@ -26,7 +26,9 @@ partial class Preview {
   int phase=0, ticks=0;
   timer.Tick+=(s,e)=>{
    if(++ticks>200)throw new TimeoutException("phase "+phase);
-   if(phase==0 && Get<Button>("ask").IsEnabled){
+   if(phase==0 && Get<Button>("ask").IsEnabled && Get<TextBlock>("speech").Text=="画面变了，我会先重新查看。"){
+    Assert(Get<Border>("bubble").IsVisible);
+    Assert(Get<TextBlock>("history").Text.Contains("画面变了"));
     Click("ask");Get<TextBox>("input").Text="HP?";phase++;
    }else if(phase==1 && Get<string>("mode")=="draining"){
     Assert(!Get<Button>("submit").IsEnabled && !Get<Button>("pilot").IsEnabled);
@@ -87,6 +89,7 @@ async function expectPrompt(mode) {
 try{
   assert.equal((await call('health')).humanControl,false)
   const before=await observe()
+  await assert.rejects(call('choices',{session_id:game,revision:'obsolete',command_type:'camp_open'}),/GB_HELP\[refresh\]/)
   assert.match(await expectPrompt('steer'),/HP\?/)
   assert.equal((await call('health')).humanControl,true)
   writeFileSync('changed','1')

@@ -14,6 +14,7 @@ def build(path):
     with ZipFile(path,"x",ZIP_DEFLATED) as z:
         for name in FILES:
             z.write(BASE/name,prefix+name)
+        z.write(ROOT/"bridge_control/feedback.py", prefix+"companion_feedback.py")
         z.write(ROOT/"LICENSE",prefix+"LICENSE")
         z.writestr(prefix+"Configure.cmd",b'@echo off\r\npy -3.11 -I -X utf8 "%~dp0configure.py"\r\npause\r\n')
 

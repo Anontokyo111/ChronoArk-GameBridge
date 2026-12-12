@@ -75,6 +75,11 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.calls.append(self.path)
+        if self.path == "/world-snapshot" and getattr(self.server, "unavailable", False):
+            self.send_response(503)
+            self.end_headers()
+            self.wfile.write(b'{}')
+            return
         state = dict(sessionId=self.server.session, sequence=1, stateHash="H")
         responses = {
             "/health": dict(state, ok=True, schemaVersion=1, protocolVersion=1, humanControl=self.server.human),
@@ -85,6 +90,8 @@ class Fixture(BaseHTTPRequestHandler):
             "/result/known": dict(commandId="known", status="OUTCOME_UNKNOWN"),
             "/result/bad": dict(commandId="other"),
         }
+        if self.path == "/result/stale" and hasattr(self.server, "rejection"):
+            responses[self.path] = self.server.rejection
         self.send_response(200 if self.path in responses else 404)
         self.end_headers()
         self.wfile.write(json.dumps(responses.get(self.path, {"errorCode": "NOT_FOUND"})).encode())
@@ -95,6 +102,14 @@ class Fixture(BaseHTTPRequestHandler):
             return self.send_error(405)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.sent.append(body)
+        if body["commandId"] == "stale":
+            self.server.rejection = dict(commandId="stale", commandType=body["commandType"],
+                status="REJECTED", errorCode="STALE_STATE", ok=False, protocolVersion=1,
+                requestFingerprint="original", executionStage="VALIDATING", worldSnapshot={"sessionId":"A"})
+            self.send_response(409)
+            self.end_headers()
+            self.wfile.write(json.dumps(self.server.rejection).encode())
+            return
         self.send_response(200)
         self.end_headers()
         self.wfile.write(json.dumps(dict(commandId=body["commandId"], commandType=body["commandType"],
@@ -119,11 +134,12 @@ class StdioTest(unittest.TestCase):
                 asyncio.run(asyncio.wait_for(self.exercise(http, play), timeout=30))
             finally:
                 http.shutdown()
-            self.assertEqual(http.calls.count("POST"), int(play))
+            self.assertEqual([item["commandId"] for item in http.sent], ["stale", "cmd-1"] if play else [])
+            self.assertEqual(http.calls.count("POST"), 2 * int(play))
 
     async def exercise(self, http, play):
         script = Path(__file__).resolve().parents[1] / "bridge_mcp.py"
-        config = StdioServerParameters(command=sys.executable, args=[str(script), "--port", str(http.server_port)])
+        config = StdioServerParameters(command=sys.executable, args=["-X", "utf8", str(script), "--port", str(http.server_port)])
         if play:
             config.args.extend(["--play-slot", "Save3"])
         async with stdio_client(config) as streams, ClientSession(*streams) as client:
@@ -144,6 +160,10 @@ class StdioTest(unittest.TestCase):
 
             self.assertTrue((await call("health"))["humanControl"])
             world = dict(session_id="A", scene="world")
+            http.unavailable = True
+            self.assertIn("GB_HELP[connection]", await call("observe", error=True, **world))
+            http.unavailable = False
+            self.assertEqual((await call("health"))["sessionId"], "A")
             initial = await call("observe", **world)
             rev = initial["revision"]
             if play:
@@ -155,18 +175,31 @@ class StdioTest(unittest.TestCase):
                 catalog = await call("choices", session_id="A", revision=action["revision"], command_type="camp_open")
                 self.assertEqual(catalog["payloads"], [{}])
                 await call("act", error=True, **dict(action, payload={"x": 3}))
-                await call("act", error=True, **dict(action, revision="older"))
+                error = await call("act", error=True, **dict(action, revision="older"))
+                self.assertIn("GB_HELP[refresh]", error)
+                self.assertIn("画面变了", error)
                 http.slot = 0
                 self.assertIn("SAVE_SLOT", await call("act", error=True, **action))
                 http.slot = 2
+                rejected = await call("act", **dict(action, command_id="stale"))
+                self.assertEqual(rejected["feedback"]["kind"], "refresh")
+                original = dict(session_id="A", command_id="stale")
+                self.assertTrue((await call("result", **original))["verifiedNotStarted"])
+                http.rejection["requestFingerprint"] = "different"
+                self.assertFalse((await call("result", **original))["verifiedNotStarted"])
+                action["revision"] = (await call("observe", **world))["revision"]
                 reply = await call("act", **action)
                 self.assertEqual(reply["governanceState"], "RECONCILIATION_REQUIRED")
+                self.assertEqual(reply["feedback"]["kind"], "unknown")
+                self.assertFalse(reply["feedback"]["autoRetry"])
+                self.assertEqual((await call("health"))["feedback"]["commandId"], "cmd-1")
                 self.assertEqual(http.sent[0]["expectedStateHash"], "H")
                 self.assertFalse((await call("reconcile", session_id="A", command_id="cmd-1"))["cleared"])
                 await call("observe", **world)
                 await call("act", error=True, **action)
                 blocked = await call("act", **dict(action, command_id="cmd-2"))
                 self.assertEqual(blocked["httpStatus"], 403)
+                self.assertEqual(blocked["feedback"]["commandId"], "cmd-1")
                 return
             self.assertEqual(initial["view"]["world"]["sceneMode"], "camp")
             self.assertEqual((await call("observe", since=rev, **world))["changed"], {})

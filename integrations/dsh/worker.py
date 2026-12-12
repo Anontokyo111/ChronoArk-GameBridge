@@ -16,6 +16,13 @@ import uuid
 
 sys.path.insert(0, os.environ.get("GB_CONNECT_APP") or str(Path(__file__).resolve().parents[2]))
 from bridge_mcp import create_server
+try:
+    from bridge_control.feedback import MESSAGES, explain, tool_help
+except ModuleNotFoundError as exc:
+    if exc.name != "bridge_control.feedback":
+        raise
+    # Companion can be upgraded before Connect. Old clients cannot certify rejections.
+    from companion_feedback import MESSAGES, explain, tool_help
 from mcp.server.mcpserver.exceptions import ToolError
 
 
@@ -221,8 +228,11 @@ async def run(options):
             if last_action:
                 check = await call("bridge_result", dict(session_id=game, command_id=last_action))
                 receipt = check.get("result") or {}
-                if check["httpStatus"] != 200 or not receipt.get("ok") or receipt.get("status") not in (
-                        "SUCCEEDED", "SUCCEEDED_AWAITING_MODAL_CHOICE"):
+                succeeded = receipt.get("ok") is True and receipt.get("status") in (
+                    "SUCCEEDED", "SUCCEEDED_AWAITING_MODAL_CHOICE")
+                rejected = (check.get("verifiedNotStarted") is True and receipt.get("status") == "REJECTED"
+                            and receipt.get("ok") is False and receipt.get("commandId") == last_action)
+                if check["httpStatus"] != 200 or not (succeeded or rejected):
                     raise ValueError("上个动作待核实，未续玩")
             # Recheck after potentially slow snapshot and receipt reads.
             h = await call("bridge_health", {})
@@ -262,12 +272,29 @@ async def run(options):
     definitions = [dict(name=t.name, description=t.description, parameters=t.input_schema)
                    for t in await server.list_tools()]
     for definition in definitions:
+        if definition["name"] in ("bridge_act", "bridge_inspect", "bridge_observe", "bridge_health"):
+            definition["description"] += (" 遇到 feedback 或 GB_HELP 请在会话说明受阻步骤和处理方法。"
+                                          "需要接管时等待玩家交还，再完整观察。禁止自动重发。")
         if definition["name"] == "bridge_express":
             definition["parameters"]["properties"]["speech"]["maxLength"] = 32
 
+    notices = {}
+
     def warn(message):
-        with contextlib.suppress(OSError, ValueError):
-            pet.send(dict(source="NOTICE", expression="worried", speech=message[:32]))
+        if pet:
+            with contextlib.suppress(OSError, ValueError):
+                pet.send(dict(source="NOTICE", expression="worried", speech=message[:32]))
+
+    def notify(kind, agent, args):
+        # Never turn remote text, tracebacks or a different conversation's errors into speech.
+        if (not pet or not pet.bound or not game or game != pet.session or owner != agent
+                or args.get("session_id", game) != game or not isinstance(kind, str)
+                or kind not in MESSAGES or kind == "human"):
+            return
+        now = time.monotonic()
+        if now - notices.get(kind, -60) >= 15:
+            notices[kind] = now
+            warn(MESSAGES[kind][0])
 
     try:
         threading.Thread(target=receive, daemon=True).start()
@@ -284,7 +311,10 @@ async def run(options):
                     if req["button"]["action"] == "question":
                         with contextlib.suppress(OSError,ValueError):
                             pet.send(dict(source="DELIVERY",questionId=req["button"].get("questionId"),mode="failed"))
-                    warn(str(exc))
+                    if isinstance(exc, (ToolError, OSError)):
+                        warn(MESSAGES["connection" if isinstance(exc, OSError) else "blocked"][0])
+                    else:
+                        warn(str(exc))
                 continue
             if "delivery" in req:
                 if not pet or req.get("session") != game or req.get("agent") != owner:
@@ -332,6 +362,7 @@ async def run(options):
                             pet.bound = True
                         session = req["args"]["session_id"]
                         if session != game:
+                            notices.clear()
                             last_action = None
                         game = session
                         if not req["args"].get("since") or latest_epoch == epoch:
@@ -354,9 +385,19 @@ async def run(options):
                             value["avatarRole"] = pet.role
                         except (OSError, ValueError, subprocess.SubprocessError) as exc:
                             value["avatarError"] = str(exc)
+                    feedback = value.get("feedback")
+                    if (isinstance(feedback, dict) and name != "bridge_result"
+                            and value.get("sessionId", game) == game):
+                        notify(feedback.get("kind"), agent, req["args"])
                     reply["value"] = value
             except (ToolError, ValueError, OSError) as exc:
-                reply["error"] = str(exc)
+                message = str(exc)
+                kind = next((k for k in MESSAGES if f"GB_HELP[{k}]" in message), None)
+                if not kind:
+                    kind = tool_help(message)
+                    message = explain(message, kind)
+                notify(kind, req.get("agent"), req.get("args") or {})
+                reply["error"] = message
             print(json.dumps(reply), flush=True)
     finally:
         if pet:

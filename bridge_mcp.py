@@ -12,6 +12,7 @@ from mcp.types import ToolAnnotations
 from agent_observation import ObservationCache, observation_scope
 from bridge_client import GameBridgeClient, PROTOCOL_VERSION, compact_decision_view, inspect_visible
 from governance import AUTO_ACTION_TYPES
+from bridge_control.feedback import explain, guidance, receipt_help, rejection_key
 from playagent_runner import RunConditions, action_payloads
 
 
@@ -41,6 +42,7 @@ def create_server(port: int, play_slot: Optional[str] = None):
     guard = RunConditions(allowed_save_slot=int(play_slot[4:]) - 1) if play_slot else None
     current = None
     used_ids = set()
+    last_rejection = None
     if not 1 <= port <= 65535:
         raise ValueError("Invalid GameBridge port")
     client = GameBridgeClient(f"http://127.0.0.1:{port}")
@@ -49,7 +51,10 @@ def create_server(port: int, play_slot: Optional[str] = None):
     server = MCPServer("ChronoArk GameBridge", instructions=(
         "Read health first. Use only player-visible observations. On HUMAN_CONTROL allow "
         "ordinary observation only. After handback request a full view. Never replay an "
-        "OUTCOME_UNKNOWN action. Check its original receipt and refresh the view."
+        "OUTCOME_UNKNOWN action. Check its original receipt and refresh the view. "
+        "On feedback or GB_HELP, explain the affected step and playerMessage in chat. "
+        "Keep the connection open. For manual help wait for takeover and handback. "
+        "Never repeat a write automatically."
     ))
     read = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 
@@ -58,10 +63,18 @@ def create_server(port: int, play_slot: Optional[str] = None):
         with lock:
             try:
                 yield
-            except OSError as exc:
-                raise ToolError("Bridge unavailable. Check game and local port, then read bridge_health.") from exc
-            except RuntimeError as exc:
-                raise ToolError("Observation unavailable. Check bridge_health and current scene.") from exc
+            except ToolError as exc:
+                raise ToolError(explain(str(exc))) from exc
+            except (OSError, RuntimeError, ValueError) as exc:
+                if client.governance.state.value == "RECONCILIATION_REQUIRED":
+                    raise ToolError(explain("Check original command ID.", "unknown")) from exc
+                raise ToolError(explain("Bridge unavailable. Check game and local port.")) from exc
+
+    def pending_feedback(session_id, code):
+        pending = next((p for p in client.governance.pending_unknown_commands.values()
+                        if p.session_id and p.session_id == session_id), None)
+        return guidance("unknown", code, pending.command_id if pending else None,
+                        pending.command_type if pending else None)
 
     def health_now():
         nonlocal current
@@ -95,7 +108,15 @@ def create_server(port: int, play_slot: Optional[str] = None):
     def bridge_health() -> dict:
         """Get sessionId, protocolVersion, schemaVersion, inBattle humanControl and writeSlot. When requiresPlayerGrant is true, only the player can grant control with F8 then F9."""
         with request():
-            return dict(health_now(), mcpPlaySlot=play_slot, governanceState=client.governance.state.value)
+            gov = client.governance
+            data = dict(health_now(), mcpPlaySlot=play_slot, governanceState=gov.state.value)
+            if gov.state.value == "RECONCILIATION_REQUIRED":
+                data["feedback"] = pending_feedback(data.get("sessionId"), "RECONCILIATION_REQUIRED")
+            elif gov.state.value == "SAFE_STOP":
+                data["feedback"] = guidance("blocked", gov.last_stop_reason)
+            elif data.get("ok") is not True:
+                data["feedback"] = guidance("connection", "HEALTH_UNAVAILABLE")
+            return data
 
     @server.tool(annotations=read)
     def bridge_observe(session_id: str, scene: Literal["world", "battle"],
@@ -125,7 +146,13 @@ def create_server(port: int, play_slot: Optional[str] = None):
             check(session_id)
             if status == 200 and body.get("commandId") != command_id:
                 raise ToolError("Receipt identity mismatch")
-            return {"httpStatus": status, "result": body}
+            data = {"httpStatus": status, "result": body}
+            if status == 200 and last_rejection and body.get("status") == "REJECTED":
+                data["verifiedNotStarted"] = last_rejection == rejection_key(
+                    body, session_id, command_id, last_rejection[2])
+            if status != 200 or body.get("status") == "OUTCOME_UNKNOWN":
+                data["feedback"] = guidance("unknown", body.get("errorCode") or "OUTCOME_UNKNOWN", command_id)
+            return data
 
     @server.tool(annotations=read)
     def bridge_inspect(session_id: str, revision: str,
@@ -144,9 +171,15 @@ def create_server(port: int, play_slot: Optional[str] = None):
             if required[scope] is None or (scope == "buff" and buff_index is None):
                 raise ToolError("Missing target for inspection scope")
             try:
-                return inspect_target(client, view, scope, native, option_id=option_id,
+                data = inspect_target(client, view, scope, native, option_id=option_id,
                                       slot_index=slot_index, instance_id=instance_id,
                                       actor_id=actor_id, buff_index=buff_index)
+                tip = data.get("tooltip") or {}
+                if data["httpStatus"] != 200 or tip.get("partial"):
+                    code = tip.get("errorCode") or "INCOMPLETE_TOOLTIP"
+                    kind = "refresh" if code in ("STALE_STATE", "STALE_MODAL_STATE") else "inspect"
+                    data["feedback"] = guidance(kind, code)
+                return data
             except ValueError as exc:
                 raise ToolError(str(exc)) from exc
 
@@ -180,7 +213,7 @@ def create_server(port: int, play_slot: Optional[str] = None):
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     def bridge_act(session_id: str, revision: str, command_id: str, command_type: str, payload: dict) -> dict:
         """Submit one advertised action with its exact payload and a fresh unique command_id. Observe again after each attempt. Never repeat an uncertain action."""
-        nonlocal current
+        nonlocal current, last_rejection
         with request():
             view = observed(session_id, revision, write=True)
             if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", command_id) or command_id in used_ids:
@@ -200,13 +233,24 @@ def create_server(port: int, play_slot: Optional[str] = None):
                 gov.clear_safe_stop("reobserved_after_stale_state", f"{receipt['expectedSequence']}:{receipt['expectedStateHash']}")
             current = None
             used_ids.add(command_id)
+            last_rejection = None
             status, result = client.submit_action(
                 command_type, receipt["expectedBattleId"], receipt["expectedSequence"],
                 receipt["expectedStateHash"], payload=payload, command_id=command_id,
                 expected_session_id=session_id)
             # Snapshot history remains available through bridge_result.
             summary = {k: v for k, v in result.items() if k not in ("snapshot", "worldSnapshot")}
-            return {"httpStatus": status, "result": summary, "governanceState": gov.state.value}
+            data = {"httpStatus": status, "result": summary, "governanceState": gov.state.value}
+            if gov.state.value == "AUTONOMOUS" and status in (200, 409):
+                last_rejection = rejection_key(result, session_id, command_id, command_type)
+            feedback = receipt_help(result, gov.state.value, command_id, command_type,
+                                    verified_rejection=last_rejection is not None)
+            if gov.state.value == "RECONCILIATION_REQUIRED":
+                # A blocked later attempt must refer back to the original uncertain intent.
+                feedback = pending_feedback(session_id, feedback["code"])
+            if feedback:
+                data["feedback"] = feedback
+            return data
 
     @server.tool(annotations=read)
     def bridge_reconcile(session_id: str, command_id: str) -> dict:
@@ -222,8 +266,11 @@ def create_server(port: int, play_slot: Optional[str] = None):
                 cleared, _ = client.reconcile_pending(command_id)
             else:
                 cleared, _, _ = client.reconcile_world_pending(command_id)
-            return {"commandId": command_id, "cleared": cleared,
+            data = {"commandId": command_id, "cleared": cleared,
                     "governanceState": client.governance.state.value}
+            if not cleared:
+                data["feedback"] = guidance("unknown", "RECONCILIATION_REQUIRED", command_id)
+            return data
 
     return server
 

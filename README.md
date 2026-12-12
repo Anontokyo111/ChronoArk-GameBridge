@@ -2,7 +2,13 @@
 
 让 Agent 读取《超时空方舟》中玩家可见的局面，在授权后通过游戏原生流程行动，并用命令回执核对结果。当前版本面向 Windows x64 和游戏 v1.2.10，测试基线为 Steam build 24139319。
 
-[Steam 创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3854968042) · [Core 和 Connect Lite 1.4.1-beta.1](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/v1.4.1-beta.1) · [DSH NEXT 桌宠 0.2.0](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/companion-v0.2.0)
+[Steam 创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3854968042) · [Core 和 Connect Lite 1.4.1-beta.2](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/v1.4.1-beta.2) · [DSH NEXT 桌宠 0.2.1](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/companion-v0.2.1)
+
+## 遇到问题时
+
+Connect Lite 1.4.1-beta.2 和桌宠 0.2.1 新增玩家协助提示。游戏里的 Core 仍为 1.4.1。已有玩家只需在结束接管后更新客户端及可选桌宠，重新配置宿主。
+
+画面过期时 Agent 可重新观察。遇到背包满、弹窗或寻路障碍，可以按提示接管，处理后点「交还并继续」。上一条命令结果不明时请保留原会话，先查回执，避免重复消费。普通 MCP 宿主可通过 `feedback` 和 `GB_HELP` 获取处理建议，是否显示在聊天中取决于宿主与 Agent。详见[桌宠使用说明](integrations/dsh/COMPANION.md)。
 
 ## 这一回合，谁来打？
 
@@ -99,4 +105,4 @@ From a clean Git checkout, build Core with `py -3.11 tools/package_v14.py`. To b
 
 The local manifest specifies private visibility for a new Workshop test. Check the visibility in the editor before any submission. This package does not publish anything automatically.
 
-桌宠源码测试请在安装项目 MCP 依赖、Node.js 和 .NET Framework 的 Windows 环境执行 `py -3.11 integrations/dsh/check.py`。使用 `py -3.11 tools/package_companion.py dist/GameBridge-Companion-0.2.0.zip` 生成独立压缩包。
+桌宠源码测试请在安装项目 MCP 依赖、Node.js 和 .NET Framework 的 Windows 环境执行 `py -3.11 integrations/dsh/check.py`。使用 `py -3.11 tools/package_companion.py dist/GameBridge-Companion-0.2.1.zip` 生成独立压缩包。

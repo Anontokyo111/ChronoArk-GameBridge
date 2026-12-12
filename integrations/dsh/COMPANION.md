@@ -1,14 +1,20 @@
-# GameBridge Companion · DSH NEXT 0.2.0 公开测试版
+# GameBridge Companion · DSH NEXT 0.2.1 公开测试版
 
-本机 WPF 桌宠。需要 Windows x64、已配置的 Connect Lite 和支持 tools、sessionController 的 DSH NEXT。无需另开模型账号。桌宠只显示当前 Agent 的公开消息，游戏决策由 DSH 会话完成。
+本机 WPF 桌宠。需要 Windows x64、已配置的 Connect Lite 和支持 tools、sessionController 的 DSH NEXT。无需另开模型账号。桌宠显示当前 Agent 的公开消息和本地操作提示，游戏决策由 DSH 会话完成。
 
 1. 先运行 GameBridge-Connect 里的 Setup.cmd，自检通过后，解压 GameBridge-Companion 到与 GameBridge-Connect 同级的位置。在 DSH NEXT 中只启用一个 GameBridge 入口，避免与其他原生插件或 MCP 重复。
 2. 双击 Configure.cmd，输入打算使用的槽名，例如 Save3。脚本只生成本地 DSH-Plugin 目录。目录不在一起时可运行 `py -3.11 configure.py --client "D:\Games\GameBridge-Connect" --slot Save3`。
 3. 在支持本地插件安装的 DSH NEXT 中选择生成的 DSH-Plugin。生成的配置引用绝对路径，移动文件后需重新生成。卸载时先在宿主移除插件，再删除桌宠目录。
 4. 在聊天中输入「调用 bridge_health 和完整 bridge_observe 读取本局，通过 bridge_express 说说当前队伍状态。保留会话供我提问。」确认有明确的游玩目标后，在游戏里核对存档，按 F8 和 F9 放行。F8 撤销。
-5. 鼠标移到角色上会显示控制栏，右键可选「始终显示控制栏」。接管期间控制栏会保持可见。点提问或双击形象进入接管，待当前动作结束后发送。游戏不会暂停。桌宠只保留本窗口最近五条问答，完整聊天由 DSH 保存。提问会发送给当前模型，请勿填写敏感信息。投递失败先核对聊天是否收到。交还后仅继续未完成目标。若显示只读，结束接管不会自动续玩。
+5. 鼠标移到角色上会显示控制栏，右键可选「始终显示控制栏」。接管期间控制栏会保持可见。点提问或双击形象进入接管，待当前动作结束后发送。游戏不会暂停。桌宠只保留本窗口最近五条问答及提示，完整聊天由 DSH 保存。提问会发送给当前模型，请勿填写敏感信息。投递失败先核对聊天是否收到。交还后仅继续未完成目标。若显示只读，结束接管不会自动续玩。
 
 接管后请在原 DSH 会话交还。只读状态下，如果仍在开场、标题或选档界面且没有加载存档，可以结束本次接管，不会自动续玩。遇到已切换存档、上次命令结果不明或由其他客户端发起的接管，桌宠会保留接管状态。请在交还后再升级插件。
+
+## 需要帮忙时
+
+遇到背包已满、路径受阻或技能说明暂时不可读，桌宠会提示处理方法。相同类别在 15 秒内只提醒一次。点接管，等到显示由你操作，再手动处理。完成后点「交还并继续」，Agent 会先重新观察。游戏不会因为提示而暂停。若显示结果待核实，请先在原会话查明上一条动作，避免重复购买、领奖或升级。
+
+建议同时更新 Connect 和桌宠。只更新桌宠时，旧 Connect 不提供完整的分类提示和执行前拒绝证明，部分交还仍会被拦截。
 
 ## 可选 Live2D
 
@@ -24,4 +30,4 @@
 
 ### Gemini 双子星
 
-[双子星离线演示](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/companion-v0.2.0)可以独立体验。0.2.0 公开插件还不能加载该分层立绘。请勿把预览网页当成 `.model3.json` 文件导入。
+[双子星离线演示](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/companion-v0.2.0)可以独立体验。0.2.1 公开插件还不能加载该分层立绘。请勿把预览网页当成 `.model3.json` 文件导入。

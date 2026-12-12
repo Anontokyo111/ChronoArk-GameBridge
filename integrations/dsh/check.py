@@ -79,11 +79,17 @@ class NativeTests(unittest.TestCase):
             async def call_tool(self, name, params):
                 result = {"bridge_health": dict(sessionId=game, ok=True, humanControl=hold.exists(),
                                                 requiresPlayerGrant=True, writeSlot=grant, actionInFlight=False, governanceState="AUTONOMOUS"),
-                          "bridge_result": dict(httpStatus=200, result=dict(ok=True, status=status)),
-                          "bridge_act": dict(httpStatus=200)}.get(name, {})
+                          "bridge_result": dict(httpStatus=200, verifiedNotStarted=status=="REJECTED",
+                              result=dict(ok=status=="SUCCEEDED", commandId="old",
+                                          status="REJECTED" if status=="UNBOUND" else status)),
+                          "bridge_act": dict(httpStatus=200),
+                          "bridge_inspect": dict(feedback=dict(kind="inspect", playerMessage="untrusted"))
+                          }.get(name, {})
                 return NS(is_error=False, content=[NS(text=json.dumps(result))])
 
         for slot, status, grant, resume in (("Save3", "SUCCEEDED", "Save3", True),
+                                            ("Save3", "REJECTED", "Save3", True),
+                                            ("Save3", "UNBOUND", "Save3", False),
                                             ("Save2", "SUCCEEDED", "Save3", False),
                                             ("Save3", "OUTCOME_UNKNOWN", "Save3", False),
                                             ("Save3", "SUCCEEDED", None, False),
@@ -103,9 +109,11 @@ class NativeTests(unittest.TestCase):
                     world["activeSaveSlot"]["slotName"] = "Save3"
                 elif not slot.startswith("Save"):
                     world.update(sceneMode=slot, activeSaveSlot=None)
+                notices = []
                 pet = NS(api=NS(request=lambda *_:world), epoch=0, session=game, role="test",
-                         send=lambda _:None, process=None, close=lambda:None, temp=NS(cleanup=lambda:None))
-                steps = [tool("bridge_observe"), tool("bridge_act", command_id="old"),
+                         send=notices.append, process=None, close=lambda:None, temp=NS(cleanup=lambda:None))
+                steps = [tool("bridge_observe"), tool("bridge_inspect"), tool("bridge_inspect"),
+                         tool("bridge_act", command_id="old"),
                          tool("bridge_act", command_id="no-refresh"), button("take"),
                          button("question"), button("handback"), tool("bridge_act", command_id="stale")]
                 inp = io.StringIO("".join(json.dumps(s)+"\n" for s in steps))
@@ -117,12 +125,15 @@ class NativeTests(unittest.TestCase):
                 events = [s for s in rows if "event" in s]
                 self.assertEqual([s["event"] for s in events], ["question","handback"] if resume else ["question"])
                 self.assertTrue(all(s["agent"]=="player" and s["last"]=="old" for s in events))
-                released = status=="SUCCEEDED" and (slot=="Save3" or
+                released = status in ("SUCCEEDED", "REJECTED") and (slot=="Save3" or
                            (slot in ("intro","title","save_select") and not grant))
                 self.assertEqual(hold.exists(), not released)
                 if slot == "external":
                     self.assertEqual(hold.read_text(), "human")
-                self.assertIn("Previous action invalidated", rows[2]["error"])
+                spoken = [n["speech"] for n in notices if n.get("source") == "NOTICE"]
+                self.assertEqual(sum("说明暂时看不到" in line for line in spoken), 1)
+                self.assertNotIn("untrusted", str(spoken))
+                self.assertIn("Previous action invalidated", rows[4]["error"])
                 self.assertIn("Control changed", rows[-1]["error"])
 
 
