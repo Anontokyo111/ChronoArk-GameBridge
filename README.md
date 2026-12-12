@@ -1,6 +1,14 @@
-# Chrono Ark GameBridge · Public Beta candidate
+# Chrono Ark GameBridge · Public Beta
 
-让 Agent 读取《超时空方舟》中玩家可见的局面，在授权后通过游戏原生流程行动，并用命令回执核对结果。当前候选面向 Windows x64 和游戏 v1.2.10，测试基线为 Steam build 24139319。
+让 Agent 读取《超时空方舟》中玩家可见的局面，在授权后通过游戏原生流程行动，并用命令回执核对结果。当前版本面向 Windows x64 和游戏 v1.2.10，测试基线为 Steam build 24139319。
+
+[Steam 创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3854968042) · [Core 和 Connect Lite 1.4.0-beta.2](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/v1.4.0-beta.2) · [DSH NEXT 桌宠 0.2.0](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/companion-v0.2.0)
+
+## 选择接入方式
+
+- **MCP 宿主**　安装 Core 与 Connect Lite，按下方流程配置。
+- **DSH NEXT 桌宠**　安装 Core 与 Connect Lite，再按[桌宠说明](integrations/dsh/COMPANION.md)配置原生插件。不要同时注册另一份 GameBridge MCP。默认形象「小桥」无需外部素材。可加载自备的 Live2D 模型和运行库。
+- **中途提问**　鼠标悬停后点「提问」，等正在执行的动作结束再发送。接管不会暂停游戏。交还后，Agent 会收到在原会话重新观察并继续未完成目标的请求。实际行为取决于模型和授权状态。
 
 ## 从只读开始
 
@@ -42,10 +50,12 @@ Report issues with a redacted scene description, game build, action type and err
 
 Original GameBridge code is provided under the [MIT License](LICENSE). Harmony, Python and bundled dependencies retain their respective licenses. The source distribution does not contain the game, decompiled game code, save files, research archives or avatar assets. Build against your own copy of Chrono Ark.
 
-本仓库包含 Core 和 MCP 客户端。DSH 原生插件及 Live2D 桌宠暂不随此测试版分发。游戏与第三方组件权利归各自权利人所有。
+本仓库包含 Core、MCP 客户端和选装的 DSH 原生桌宠。桌宠包不含第三方模型、Cubism Core 或运行库。游戏与第三方组件权利归各自权利人所有。
 
 ## Packaging
 
 From a clean Git checkout, build Core with `py -3.11 tools/package_v14.py`. To build the code-only installer, run `py -3.11 tools/package_lite.py dist/Connect-Lite.zip` after creating the dist directory. The latter command requires a new output filename. The Windows dependency file pins one wheel per package for CPython 3.11 x64. Run the installed setup again to change the slot, then replace the host configuration entry.
 
 The local manifest specifies private visibility for a new Workshop test. Check the visibility in the editor before any submission. This package does not publish anything automatically.
+
+桌宠源码测试请在安装项目 MCP 依赖、Node.js 和 .NET Framework 的 Windows 环境执行 `py -3.11 integrations/dsh/check.py`。使用 `py -3.11 tools/package_companion.py dist/GameBridge-Companion-0.2.0.zip` 生成独立压缩包。
