@@ -12,3 +12,7 @@
 独立模型包选取模型入口及引用文件，保留原始字节和上游 LICENSE，增附安装说明。`deepseek-answer.png` 使用该包重新渲染并加入桌宠界面和实测答复。模型及该预览图按 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) 分享，不适用代码的 MIT 许可。转载需保留署名和许可，标明改动，仅可非商业使用，改编须以同一协议分享。商业使用请另行取得相应权利人授权。未分发 Cubism Core。
 
 GPT 龙娘来自 [ycwycw2020 的独立项目](https://github.com/ycwycw2020/GPT_Dragon_girl_transformation#素材与授权)。未将该项目的模型、美术或截图收入 GameBridge。
+
+## 双子星 · Gemini
+
+`gemini-preview.png` 是项目离线演示的实际截图。形象使用项目提供的分层立绘，演示包将图层、口型与离线动作数据内嵌在网页中。角色美术仅供本演示预览，不在代码的 MIT 授权范围内。与 Google 无官方关联。

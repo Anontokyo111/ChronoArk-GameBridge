@@ -21,3 +21,7 @@
 1. 先准备上述运行环境。选择 [DS 鲸鱼娘独立包](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/download/companion-v0.2.0/DS-Whale-Girl-CC-BY-NC-SA-4.0.zip) 时请先阅读[非商业许可和署名](../../docs/screenshots/NOTICE.md)。解压完整目录，右键桌宠选择「载入本地模型…」，打开 `c_0120.model3.json`。如需自动切换，把 `GB_MODEL_DEEPSEEK` 设为此文件绝对路径。
 2. 如已获准使用 [GPT 龙娘](https://github.com/ycwycw2020/GPT_Dragon_girl_transformation#素材与授权)，可从本地原项目选择 `outputs/live2d-model-v4/dragon-working.model3.json`，或把 `GB_MODEL_GPT` 设为该文件绝对路径。请保留原文件夹结构，无需启动其他桌宠程序。
 3. 设置环境变量后完全退出并重启 DSH NEXT，右键选「跟随 Agent」。自动匹配取决于宿主报告的模型名。未识别或加载失败时仍可使用内置形象。切换形象不会更改会话使用的 AI 服务。
+
+### Gemini 双子星
+
+[双子星离线演示](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/companion-v0.2.0)可以独立体验。0.2.0 公开插件还不能加载该分层立绘。请勿把预览网页当成 `.model3.json` 文件导入。

@@ -51,6 +51,14 @@
 
 <br clear="right">
 
+### 双子星 · Gemini 离线预览
+
+[下载离线演示](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/download/companion-v0.2.0/GameBridge-Gemini-Offline-Preview.zip)，解压后用浏览器打开 `Gemini.html`。点角色打招呼，试试庆祝、失落、惊讶和鞠躬，或者切到面部特写看六种表情。
+
+![双子星的庆祝动作与预览控制面板](docs/screenshots/gemini-preview.png)
+
+这是分层立绘预览。「跟随事件」仅回放内置示例，不连接游戏或 DSH NEXT。桌宠适配尚未发布，不能通过 Live2D 模型入口加载。角色美术仅供本演示预览，未按代码的 MIT 许可授权。非 Google 官方产品。
+
 ## 数据和边界
 
 - 默认仅开放观察与被动查看。主动悬停和行动需要游戏内授权。角色、手牌和当前场景等观察会交给你选择的宿主，云端模型可能收到这些内容。
