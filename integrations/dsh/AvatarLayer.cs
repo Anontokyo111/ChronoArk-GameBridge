@@ -56,6 +56,10 @@ internal sealed class AvatarLayer : IDisposable {
         Report(Environment.GetEnvironmentVariable("GB_AGENT_ROLE"));
         Select(selected);
     }
+    // A host update changes only the automatic choice. Preserve a manual avatar.
+    public void ReportModel(ModelInfo model){
+        if(model!=null)Report(model.family);
+    }
     public void Report(string role){
         reported=Array.IndexOf(roles,role)>0?role:"gemini";
         options[0].Header="跟随 Agent  ·  "+labels[Array.IndexOf(roles,reported)];

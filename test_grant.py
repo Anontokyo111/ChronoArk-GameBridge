@@ -57,6 +57,11 @@ class Listener(BaseHTTPRequestHandler):
         cid = request["commandId"]
         result = dict(commandId=cid, commandType=request["commandType"], protocolVersion=1,
                       ok=not s.unknown, status="OUTCOME_UNKNOWN" if s.unknown else "SUCCEEDED")
+        from bridge_control.requests import build_authorized_request
+        from bridge_control.settlement import _settlement_fingerprint
+        req = build_authorized_request(request["commandType"], request["expectedBattleId"],
+                                       request["expectedSequence"], request["expectedStateHash"], request["payload"])
+        result["requestFingerprint"] = _settlement_fingerprint(req, journal=True)
         s.history["/result/" + cid] = result
         self.reply(200, result)
 
@@ -72,7 +77,15 @@ class GrantTransportTest(unittest.TestCase):
         self.folder.mkdir()
 
     def listen(self, port):
-        server = ThreadingHTTPServer(("127.0.0.1", port), Listener)
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", port), Listener)
+        except OSError as exc:
+            if port != 18765 or getattr(exc, "winerror", None) not in (10013, 10048):
+                raise
+            # Exercise the same grant protocol on a spare supported port while Unity owns the default.
+            server = ThreadingHTTPServer(("127.0.0.1", 18774), Listener)
+        if port == 18765:
+            self.default_url = f"http://127.0.0.1:{server.server_port}"
         self.addCleanup(server.server_close)
         server.history, server.keys, server.unknown = {}, [], False
         server.health_peers, server.post_peers, server.close_health = [], [], False
@@ -93,7 +106,7 @@ class GrantTransportTest(unittest.TestCase):
 
     def test_connect_failure_has_no_reservation_but_read_timeout_locks(self):
         s = self.listen(18765)
-        a, b = GameBridgeClient(), GameBridgeClient()
+        a, b = GameBridgeClient(self.default_url), GameBridgeClient(self.default_url)
         self.assertTrue(a.health()["ok"])
         with patch.object(transport.http.client.HTTPConnection, "connect", side_effect=ConnectionRefusedError):
             self.assertEqual(self.act(a, "offline")[1]["errorCode"], "TRANSPORT_NOT_SENT")
@@ -114,7 +127,7 @@ class GrantTransportTest(unittest.TestCase):
     def test_closed_health_socket_never_reconnects_with_credentials(self):
         s = self.listen(18765)
         s.close_health = True
-        client = GameBridgeClient()
+        client = GameBridgeClient(self.default_url)
         self.assertEqual(self.act(client, "closed")[0], 403)
         self.assertEqual(client.inspect_tooltip(view="native")[0], 403)
         self.assertEqual(s.post_peers, [])
@@ -123,7 +136,7 @@ class GrantTransportTest(unittest.TestCase):
 
     def test_history_ids_are_session_wide_but_locks_are_slot_local(self):
         s = self.listen(18765)
-        a, b = GameBridgeClient(), GameBridgeClient()
+        a, b = GameBridgeClient(self.default_url), GameBridgeClient(self.default_url)
         self.assertTrue(self.act(a, "shared")[1]["ok"])
         self.grant(s, s.health["sessionId"], "Save2")
         self.assertEqual(self.act(b, "shared")[1]["errorCode"], "COMMAND_ID_ALREADY_USED")
@@ -142,7 +155,7 @@ class GrantTransportTest(unittest.TestCase):
 
     def test_legacy_collision_cannot_clear_with_another_slots_receipt(self):
         s = self.listen(18765)
-        a = GameBridgeClient()
+        a = GameBridgeClient(self.default_url)
         self.assertTrue(self.act(a, "same")[1]["ok"])
         self.grant(s, s.health["sessionId"], "Save2")
         s.unknown = True
@@ -151,7 +164,7 @@ class GrantTransportTest(unittest.TestCase):
         with journal.connection() as db:
             db.execute("UPDATE actions SET id=?, pending=replace(pending, ?, ?) WHERE id=?",
                        ("same", "pending", "same", "pending"))
-        self.assertFalse(GameBridgeClient().reconcile_world_pending("same")[0])
+        self.assertFalse(GameBridgeClient(self.default_url).reconcile_world_pending("same")[0])
         self.assertEqual(self.act(a, "blocked")[0], 403)
 
     def test_default_fallback_and_switch(self):
@@ -198,10 +211,10 @@ class GrantTransportTest(unittest.TestCase):
 
     def test_second_client_reconciles_original_then_both_can_write(self):
         s = self.listen(18765)
-        a = GameBridgeClient()
+        a = GameBridgeClient(self.default_url)
         s.unknown = True
         self.assertEqual(self.act(a, "original")[1]["status"], "OUTCOME_UNKNOWN")
-        b = GameBridgeClient()
+        b = GameBridgeClient(self.default_url)
         for client in (a, b):
             self.assertEqual(self.act(client, "blocked")[0], 403)
             self.assertEqual(client.governance.pending_unknown_command_ids, {"original"})
@@ -219,7 +232,7 @@ class GrantTransportTest(unittest.TestCase):
         rec.update(worldSnapshot=dict(sessionId=s.health["sessionId"], activeSaveSlot=dict(slotName="Save1", index=0)))
         self.assertFalse(b.reconcile_world_pending("original")[0])
         rec.pop("worldSnapshot")
-        self.assertTrue(GameBridgeClient().reconcile_world_pending("original")[0])
+        self.assertTrue(GameBridgeClient(self.default_url).reconcile_world_pending("original")[0])
         s.unknown = False
         self.assertTrue(self.act(b, "next")[1]["ok"])
         self.assertTrue(self.act(a, "again")[1]["ok"])
@@ -228,7 +241,7 @@ class GrantTransportTest(unittest.TestCase):
     def test_session_and_slot_scope_survive_regrant(self):
         s = self.listen(18765)
         session = s.health["sessionId"]
-        a = GameBridgeClient()
+        a = GameBridgeClient(self.default_url)
         s.unknown = True
         self.act(a, "unknown")
         s.unknown = False
@@ -262,8 +275,8 @@ class GrantTransportTest(unittest.TestCase):
     def test_second_writer_wins_between_evaluation_and_send(self):
         s = self.listen(18765)
         s.unknown = True
-        a = GameBridgeClient()
-        b = GameBridgeClient()
+        a = GameBridgeClient(self.default_url)
+        b = GameBridgeClient(self.default_url)
         a._before_send_hook = lambda: self.act(b, "winner")
         self.assertEqual(self.act(a, "loser")[0], 403)
         self.assertEqual(a.governance.pending_unknown_command_ids, {"winner"})
@@ -271,11 +284,11 @@ class GrantTransportTest(unittest.TestCase):
 
     def test_process_loss_after_send_before_classification(self):
         s = self.listen(18765)
-        a = GameBridgeClient()
+        a = GameBridgeClient(self.default_url)
         a._before_complete_hook = lambda: self.fail("crash")
         with self.assertRaisesRegex(AssertionError, "crash"):
             self.act(a, "interrupted")
-        b = GameBridgeClient()
+        b = GameBridgeClient(self.default_url)
         self.assertEqual(self.act(b, "blocked")[0], 403)
         self.assertTrue(b.reconcile_world_pending("interrupted")[0])
         self.assertTrue(self.act(b, "next")[1]["ok"])

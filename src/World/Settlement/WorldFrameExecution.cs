@@ -78,6 +78,11 @@ namespace ChronoArkGameBridge
             if (completed.Receipt != null)
             {
                 var verification = completed.Receipt.verification ?? new CommandVerificationDto();
+                // Early rejections and interrupted probes have no custom settlement diff.
+                // Only copy the bounded inventory trace, never raw native objects or payloads.
+                if (request.commandType == "use_inventory_item" && trigger != null && trigger.detail != null &&
+                    trigger.detail.Contains("ITEM_CONTROL_BOUND") && string.IsNullOrEmpty(verification.diffSummary))
+                    verification.diffSummary = trigger.detail;
                 verification.diffSummary = string.IsNullOrEmpty(verification.diffSummary)
                     ? timing : verification.diffSummary + " | " + timing;
                 completed.Receipt.verification = verification;
@@ -223,11 +228,15 @@ namespace ChronoArkGameBridge
                 }
 
                 CustomSettleDecision decision = null;
-                if (cancelledWalk && gridProven && request.payload != null &&
+                // WalkPath dispatches a tile interaction only on ARRIVED. A collision
+                // before dispatch must not wait for a chooser that cannot open.
+                bool stoppedBeforeInteraction = shortStop && request.commandType == "overworld_interact_tile" &&
+                    job.TriggeredEvent == null && !job.BossBattleStarted && !job.ImmediateConfirm;
+                if ((cancelledWalk || stoppedBeforeInteraction) && gridProven && request.payload != null &&
                     request.payload.x.HasValue && request.payload.y.HasValue && !job.CampFacilityApproach)
                     decision = EvaluateDeadlineWalk(trigger.beforeSnapshot, snapshot, deadline, true, true,
                         request.payload.x.Value, request.payload.y.Value, job.PathDistance, job.Detail,
-                        request.commandType == "overworld_interact_tile");
+                        request.commandType == "overworld_interact_tile", stoppedBeforeInteraction ? job.PathStopReason : null);
                 else if ((!shortStop && !cancelledWalk || gridProven || shortStopBattle) && trigger.customSettleEvaluator != null)
                     decision = trigger.customSettleEvaluator(snapshot != null && WorldStateReader.IsValidStateHash(snapshot.stateHash)
                         ? snapshot : null, deadline || (shortStop && gridProven) || (cancelledWalk && gridProven));

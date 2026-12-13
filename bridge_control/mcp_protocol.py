@@ -1,4 +1,5 @@
 """MCP wire projection and selectors. Never use the lossy wire view to authorize actions."""
+from collections import Counter
 import json
 
 from governance import AUTO_ACTION_TYPES
@@ -19,6 +20,7 @@ def candidates(view, guard):
     actions = view.get("actions") or {}
     labels = {(a["commandType"], encode(a["payload"])): a.get("label")
               for a in actions.get("world") or [] if a.get("enabled") and "payload" in a}
+    counts = Counter((command, label) for (command, _), label in labels.items())
     table = {}
     choices = []
     for command in sorted(AUTO_ACTION_TYPES - {"equip_reconcile_verify"}):
@@ -27,6 +29,12 @@ def candidates(view, guard):
                 continue
             key = f"c{len(table)}"
             label = labels.get((command, encode(payload)))
+            if label and counts[command, label] > 1:
+                # Only expose public positional indices, never the hidden item/skill key.
+                slots = [f"{k}={payload[k]}" for k in ("itemIndex", "equipSlot", "optionIndex", "slotIndex", "charIndex")
+                         if type(payload.get(k)) is int]
+                if slots:
+                    label += " (" + ", ".join(slots) + ")"
             if command in ("play_card", "exchange_card", "use_fixed_ability"):
                 label = ("#" + str(payload["cardInstanceId"]) if "cardInstanceId" in payload
                          else str(payload["actorId"]))
@@ -41,6 +49,26 @@ def candidates(view, guard):
             table[key] = (command, payload, label)
             choices.append(dict(id=key, commandType=command, label=label))
     return table, choices
+
+
+def step_context(view, table, command_type, payload):
+    """Use only the visible choice label, never raw payloads or hidden item keys."""
+    label = next((label for cmd, args, label in table.values()
+                  if cmd == command_type and args == payload), command_type)
+    world = view.get("world") or {}
+    stage = (view.get("map") or {}).get("stageKey") or (world.get("runMeta") or {}).get("stageKey")
+    scene = "battle" if view["kind"] == "battle" else world.get("sceneMode")
+    scene = {"overworld": "大地图", "battle": "战斗", "camp": "营地", "dialogue": "对话",
+             "select_skill": "选择技能", "reward": "奖励"}.get(scene, scene or "游戏")
+    scene = f"{stage} {scene}" if stage else scene
+    verb = {"play_card": "出牌", "exchange_card": "换牌", "camp_open": "打开营地",
+            "end_turn": "结束回合", "use_fixed_ability": "使用固定技能",
+            "overworld_move_tile": "移动", "use_inventory_item": "使用物品"}.get(command_type)
+    if command_type == "use_inventory_item" and label.startswith("Use "):
+        label = "使用" + label[4:].replace(" on ", " → ", 1)
+    elif verb and (label == command_type or label.startswith("#") or "=" in label):
+        label = verb if label == command_type else f"{verb} {label}"
+    return dict(sceneLabel=scene, actionLabel=label, summary=f"{scene} · {label}", commandType=command_type)
 
 
 def _clean(value):

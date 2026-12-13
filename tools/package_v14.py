@@ -17,10 +17,19 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def check_shipping(data):
+    # AssemblyDescription is serialized as UTF-8 in the CLR custom attribute blob.
+    if b"DEV_QA_AUTO_GRANT" in data or b"QaBinding" in data:
+        raise ValueError("Dev-QA DLL cannot ship. Rebuild with default build.ps1 first.")
+
+
 def check_workshop(files):
     expected = {MOD + "/" + path for path in (*FILES, "LICENSE.GameBridge.txt")}
     if set(files) != expected:
         raise ValueError("Unexpected or missing workshop files")
+    for name, data in files.items():
+        if name.endswith(".dll"):
+            check_shipping(data)
     meta = json.loads(files[MOD + "/ChronoArkMod.json"])
     if (meta.get("id") != MOD or meta.get("Visibility") != "Private"
             or meta.get("OnlyUploadFiles", False) is not False
@@ -35,6 +44,9 @@ def package():
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
+    existing = ROOT / "dist" / MOD / "Assemblies/ChronoArkGameBridge.dll"
+    if existing.exists():
+        check_shipping(existing.read_bytes())
     if git("status", "--porcelain", "--", "src", "*.ps1", "ChronoArkMod.json", "release/cover.png", "LICENSE", "tools/package_v14.py"):
         raise SystemExit("Uncommitted build inputs")
     parser = argparse.ArgumentParser()
@@ -53,13 +65,13 @@ def package():
     check_workshop(files)
     manifest = (ROOT / FILES[0]).read_bytes()
     meta = json.loads(manifest)
-    if (meta["id"], meta["Version"]) != (MOD, "1.4.1") or files[MOD + "/" + FILES[0]] != manifest:
+    if (meta["id"], meta["Version"]) != (MOD, "1.4.2") or files[MOD + "/" + FILES[0]] != manifest:
         raise SystemExit("Unexpected manifest. Rebuild first.")
     if any(not data or (path.endswith(".dll") and not data.startswith(b"MZ"))
            for path, data in files.items()):
         raise SystemExit("Invalid build output")
     commit = git("rev-parse", "HEAD")
-    target = ROOT / "dist" / ("GameBridge-1.4.1-" + commit[:8] + ".zip")
+    target = ROOT / "dist" / ("GameBridge-1.4.2-" + commit[:8] + ".zip")
     with zipfile.ZipFile(target, "w") as archive:
         for path, data in files.items():
             archive.writestr(zipfile.ZipInfo(path), data, compress_type=zipfile.ZIP_DEFLATED)

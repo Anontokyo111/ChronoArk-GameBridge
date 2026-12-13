@@ -326,16 +326,25 @@ namespace ChronoArkGameBridge
                     && !ReadSelectedPartyKeys(ui).SequenceEqual(selected));
         }
 
-        private WorldTriggerResult ExecPreRunToggleDifficulty(WorldSnapshotDto before)
+        private WorldTriggerResult ExecPreRunToggleDifficulty(WorldSnapshotDto before, string target = null)
         {
             CharSelectMainUIV2 ui = WorldStateReader.FindActive<CharSelectMainUIV2>();
             if (ui == null) return WorldTriggerResult.Reject(409, "CHAR_SELECT_NOT_ACTIVE", "CharSelectMainUIV2 is not active.", before);
             var save = SaveManager.NowData;
-            int expected = save.GameOptions.Difficulty == 0 ? 2 : 0;
-            ui.DifficultyChange();
-            return VerifyTransition(before, "DifficultyChange", "PRE_RUN_DIFFICULTY_CHANGED", "PRE_RUN_DIFFICULTY_UNVERIFIED",
+            var state = WorldStateReader.ReadDifficulty(ui);
+            if (before.sceneMode != "pre_run_char_select" || before.preRun == null || before.preRun.difficulty == null ||
+                state.current == null || state.current != before.preRun.difficulty.current || !WindowActive(ui))
+                return WorldTriggerResult.Reject(409, "DIFFICULTY_UNAVAILABLE", "Difficulty is unavailable.", before);
+            bool satisfied = target == state.current;
+            if (!satisfied && !state.canChange)
+                return WorldTriggerResult.Reject(409, "DIFFICULTY_LOCKED", "Difficulty cannot be changed.", before);
+            target = target ?? (state.current == "normal" ? "expert" : "normal");
+            int expected = target == "normal" ? 0 : 2;
+            if (!satisfied) ui.DifficultyChange();
+            return VerifyTransition(before, target, satisfied ? "ALREADY_SATISFIED" : "PRE_RUN_DIFFICULTY_CHANGED", "PRE_RUN_DIFFICULTY_UNVERIFIED",
                 "REVERSIBLE", "REOBSERVE_AND_DECIDE", latest =>
                     WindowActive(ui) && ReferenceEquals(WorldStateReader.FindActive<CharSelectMainUIV2>(), ui)
+                    && latest.preRun != null && latest.preRun.difficulty != null && latest.preRun.difficulty.current == target
                     && ReferenceEquals(SaveManager.NowData, save) && save.GameOptions.Difficulty == expected);
         }
 

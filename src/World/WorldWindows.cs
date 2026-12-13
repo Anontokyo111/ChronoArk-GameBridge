@@ -253,8 +253,8 @@ namespace ChronoArkGameBridge
                 else if (rewardUi != null)
                 {
                     snap.sceneMode = "reward";
-                    if (snap.runMeta != null && snap.runMeta.stageKey == EndgameSanctuaryActions.StageKey)
-                        snap.endgameInputInstance = rewardUi.GetInstanceID();
+                    // Bind every close decision to its owner, including identical successor rewards.
+                    snap.endgameInputInstance = rewardUi.GetInstanceID();
                     snap.rewardDetail = ReadRewardDetail(rewardUi);
                     snap.rewardDetail.inventoryUsedSlots = snap.inventoryUsedSlots;
                     snap.rewardDetail.inventoryMaxSlots = snap.inventoryMaxSlots;
@@ -268,6 +268,9 @@ namespace ChronoArkGameBridge
                         snap.endgameInputInstance = rewardUi.GetInstanceID();
                         PublishCreditConfirmation(snap, CreditConfirmReady(rewardUi));
                     }
+                    else if (snap.rewardDetail.cancelConfirmOpen)
+                        PublishRewardCancel(snap, RewardCancelButton(rewardUi, false) != null,
+                            RewardCancelButton(rewardUi, true) != null);
                     else PopulateRewardActions(snap);
                 }
                 else if (popup is ArkPartsUI)

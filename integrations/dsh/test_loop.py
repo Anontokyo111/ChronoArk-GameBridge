@@ -116,7 +116,8 @@ def run():
         base=Path(tmp)
         (base/"Loop.cs").write_text(DRIVER,encoding="utf8")
         (base/"worker.py").write_text(WORKER,encoding="utf8")
-        (base/"index.mjs").write_bytes((HERE/"index.mjs").read_bytes())
+        for name in ("index.mjs", "tools.json"):
+            (base/name).write_bytes((HERE/name).read_bytes())
         subprocess.run([fw/"csc.exe","/nologo","/platform:x64","/main:LoopEntry","/codepage:65001",
                         "/out:Loop.exe","/r:System.Xaml.dll","/r:System.Web.Extensions.dll",*refs,
                         *(HERE/n for n in ("DesktopPet.cs","Actor.cs","AvatarLayer.cs","Beacon.cs","PreviewCheck.cs")),"Loop.cs"],
@@ -124,6 +125,8 @@ def run():
         subprocess.run(["node","--input-type=module","-e",HOST,sys.executable,HERE.parents[1]],cwd=tmp,
                        env=dict(os.environ,LOCALAPPDATA=tmp,COMPANION_SRC=str(HERE),GB_AVATAR="gemini"),
                        timeout=40,check=True)
+        if list((base / "ChronoArkGameBridge" / "companion").glob("cues-*")):
+            raise AssertionError("Desktop worker left temporary cue directories")
         # Check process termination separately from Windows releasing its image.
         pid = int((base / "loop.pid").read_text())
         try:

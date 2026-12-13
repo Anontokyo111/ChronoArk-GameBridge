@@ -9,7 +9,7 @@ namespace ChronoArkGameBridge
     {
         internal const int SchemaVersion = 1;
         internal const int ProtocolVersion = 1;
-        internal const string ModVersion = "1.4.1";
+        internal const string ModVersion = "1.4.2";
         internal const int DefaultHttpPort = 18765;
         internal const int MaxPortFallbackAttempts = 10;
         internal const int MaxRequestBodyBytes = 16384;
@@ -55,6 +55,7 @@ namespace ChronoArkGameBridge
                 sb.Append("|or=").Append(p.operatorReason ?? string.Empty);
                 if (p.itemKey != null) sb.Append("|ik=").Append(p.itemKey.Length).Append(':').Append(p.itemKey);
                 if (p.optionLabel != null) sb.Append("|ol=").Append(p.optionLabel.Length).Append(':').Append(p.optionLabel);
+                if (p.difficulty != null) sb.Append("|df=").Append(p.difficulty.Length).Append(':').Append(p.difficulty);
                 if (p.drawOperationId != null || p.drawCandidateSetId != null
                     || p.drawCandidateId != null || p.drawVersion != null)
                 {
@@ -148,6 +149,7 @@ namespace ChronoArkGameBridge
         public int? slotIndex { get; set; }
         public int? equipSlot { get; set; }
         public string characterKey { get; set; }
+        public string difficulty { get; set; }
         public string mode { get; set; }
 
         // Directional movement parameters (overworld_move_direction)
@@ -509,6 +511,11 @@ namespace ChronoArkGameBridge
     internal sealed class HealthDto
     {
         public bool requiresPlayerGrant;
+#if DEV_QA_AUTO_GRANT
+        public readonly bool devQaBuild = true;
+#else
+        public readonly bool devQaBuild = false;
+#endif
         public string writeSlot;
         public string grantId;
         public bool ok = true;

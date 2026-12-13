@@ -80,6 +80,10 @@ class RecoveryWorkflow:
                 )
                 if classified.kind == ResultClassification.UNKNOWN:
                     return False
+                # A local SAFE_STOP cannot protect another adapter. Preserve the
+                # shared reservation until the operator resolves an unknown receipt.
+                if self.journal and report.recorded_result.get("status") == "OUTCOME_UNKNOWN":
+                    return False
                 v = _factored_verification(report.recorded_result)
                 if v is not None and v.get("evidenceType") == "WORLD_SETTLED_HANDOFF":
                     snap = report.observed_snapshot
@@ -216,6 +220,9 @@ class RecoveryWorkflow:
         valid, unlocked, and has no unresolved decision blind spot or Draw write lock.
         """
         with self._lock:
+            # A fresh observation cannot release another adapter's write interlock.
+            if self.journal is not None:
+                return False
             pending = self.pending_unknown_commands.get(command_id)
             if (pending is None or pending.expected_battle_id or not pending.command_type
                     or pending.command_type in BATTLE_ACTION_TYPES or pending.payload_hash is None):

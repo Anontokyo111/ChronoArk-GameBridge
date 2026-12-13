@@ -54,6 +54,7 @@ _TRAVEL_INTERACTIONS = frozenset(("dialogue", "field_event_select", "event", "se
                                   "select_item", "select_skill", "reward", "modal_popup",
                                   "store", "event_minigame", "enforce", "enforce_complete"))
 _WORLD_ACTION_SETTLEMENT_EVIDENCE = {
+    "pre_run_set_difficulty": ("PRE_RUN_DIFFICULTY_CHANGED", "ALREADY_SATISFIED"),
     "camp_item_select": ("CAMP_ITEM_CONSUMED",),
     "discard_inventory_item": ("INVENTORY_ITEM_DISCARDED",),
     "reward_claim_item": ("REWARD_ITEM_CLAIMED", "ANVIL_RELIC_DELIVERED"),
@@ -94,9 +95,9 @@ _TURN_MODAL_EVIDENCE = {
 }
 
 
-def _settlement_fingerprint(req):
+def _settlement_fingerprint(req, *, journal=False):
     # Mirror BridgeProtocol.ComputeRequestFingerprint for the settlement command vocabulary.
-    if req.action_type not in (*_DIRECT_SETTLEMENT_EVIDENCE,
+    if not journal and req.action_type not in (*_DIRECT_SETTLEMENT_EVIDENCE,
                                *_ENDGAME_WORLD_EVIDENCE, *_SHARED_ENDGAME_WORLD_EVIDENCE, *_STAGE_ROUTE_PHASES,
                                "gift_item_confirm", "wait_turn", "reward_claim_all"):
         return None
@@ -132,7 +133,7 @@ def _settlement_fingerprint(req):
                 return None
             value = f"{len(value.encode('utf-16-le')) // 2}:{value}"
         parts.append(f"|{short}={value if value is not None else ''}")
-    for short, key in (("ik", "itemKey"), ("ol", "optionLabel")):
+    for short, key in (("ik", "itemKey"), ("ol", "optionLabel"), ("df", "difficulty")):
         value = req.payload.get(key)
         if value is not None:
             if type(value) is not str:
@@ -315,7 +316,7 @@ def _settlement_result(body, command, fingerprint, battle_id, modal, http_status
     if command in _WORLD_ACTION_SETTLEMENT_EVIDENCE or kind == _REWARD_PARTIAL_INVENTORY_FULL:
         partial_full = kind == _REWARD_PARTIAL_INVENTORY_FULL
         facts = v.get("provenFacts")
-        reversible = command in _TRAVEL_EVIDENCE or kind in ("ARK_BEDROOM_EXIT_SETTLED", "ARK_DEPARTURE_HALL_ENTERED")
+        reversible = command == "pre_run_set_difficulty" or command in _TRAVEL_EVIDENCE or kind in ("ARK_BEDROOM_EXIT_SETTLED", "ARK_DEPARTURE_HALL_ENTERED")
         matches_command = command == "reward_claim_all" if partial_full else kind in _WORLD_ACTION_SETTLEMENT_EVIDENCE[command]
         if (not matches_command
                 or http_status != 200 or status != "SUCCEEDED" or body.get("ok") is not True
@@ -327,6 +328,14 @@ def _settlement_result(body, command, fingerprint, battle_id, modal, http_status
                 or any(v.get(k) is not None for k in ("handoff", "battleTerminal", "giftClaim"))
                 or (session is not None and not _settlement_window(body, v, False, session, submitted_version))):
             return invalid
+        if command == "pre_run_set_difficulty":
+            world = body.get("worldSnapshot")
+            pre = world.get("preRun") if isinstance(world, dict) else None
+            difficulty = pre.get("difficulty") if isinstance(pre, dict) else None
+            if (not isinstance(difficulty, dict) or world.get("sceneMode") != "pre_run_char_select"
+                    or difficulty.get("current") not in ("normal", "expert")
+                    or payload_hash != normalize_payload_hash({"difficulty": difficulty["current"]})):
+                return invalid
         if command in _TRAVEL_EVIDENCE and kind.endswith(("_BATTLE_STARTED", "_INTERACTION_OPENED")):
             world = body.get("worldSnapshot")
             if not isinstance(world, dict) or not _settlement_window(body, v, False, session, submitted_version):

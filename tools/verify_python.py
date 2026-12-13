@@ -3,8 +3,10 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -25,7 +27,9 @@ def main():
     output = Path(sys.argv[1])
     suite = unittest.defaultTestLoader.discover(str(ROOT))
     start = time.monotonic()
-    result = unittest.TextTestRunner(verbosity=2, resultclass=Report).run(suite)
+    # Offline mocks must never pick up the running player's grant or journal.
+    with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, LOCALAPPDATA=root):
+        result = unittest.TextTestRunner(verbosity=2, resultclass=Report).run(suite)
     passed = sorted(result.passed)
     required = {"test_real_csharp_receipts_match_python_schema",
                 "test_csharp_settlement_contract_matches_governance"}

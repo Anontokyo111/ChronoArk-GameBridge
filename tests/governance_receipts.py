@@ -1,5 +1,8 @@
 from copy import deepcopy
+import os
+import tempfile
 import unittest
+from unittest.mock import patch
 import bridge_client
 import governance
 from tests.governance_support import (
@@ -47,6 +50,47 @@ class PartyMpReceiptTests(unittest.TestCase):
         gate = governance.GovernanceGate()
         gate.complete_command(self.command_id, self.command_type, None, 500, partial)
         self.assertEqual(gate.state, governance.GovernanceState.SAFE_STOP)
+
+    def reserve_shared(self, action, payload):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.enterContext(patch.dict(os.environ, LOCALAPPDATA=tmp.name))
+        gate = governance.GovernanceGate()
+        gate.bind_journal("s", "Save3")
+        lease = gate.evaluate_action(action, payload, command_id=self.command_id, expected_session_id="s",
+                                     expected_sequence=100, expected_state_hash="h100", acquire_lease=True)
+        self.assertTrue(lease.allowed)
+        self.assertTrue(gate.reserve_action(("s", "Save3"), self.command_id, lease.lease_token, None))
+        return gate, lease.lease_token
+
+    def assert_shared_lock(self, gate):
+        self.assertIn(self.command_id, gate.journal.pending())
+        self.assertIsNone(gate.journal.resolution())
+        other = governance.GovernanceGate()
+        other.bind_journal("s", "Save3")
+        self.assertEqual(other.state, governance.GovernanceState.RECONCILIATION_REQUIRED)
+        decision = other.evaluate_action("event_choose", {"optionIndex": 1}, command_id="next", acquire_lease=True)
+        self.assertFalse(decision.allowed)
+        self.assertIsNone(other.active_command)
+
+    def test_partial_safe_stop_keeps_shared_reservation(self):
+        gate, token = self.reserve_shared(self.command_type, {})
+        partial = self.receipt("CONFIRMED_PARTIAL_EFFECT")
+        partial["requestFingerprint"] = gate.active_command.request_fingerprint
+        gate.complete_command(self.command_id, self.command_type, None, 504, partial, lease_token=token)
+        self.assertEqual(gate.state, governance.GovernanceState.SAFE_STOP)
+        self.assert_shared_lock(gate)
+
+    def test_ready_world_cannot_archive_shared_event(self):
+        gate, token = self.reserve_shared("event_choose", {"optionIndex": 0})
+        gate.mark_transport_unknown(self.command_id, None, "TRANSPORT_DROP", lease_token=token)
+        client = bridge_client.GameBridgeClient(governance_gate=gate)
+        client.world_snapshot_checked = lambda: (200, dict(
+            sessionId="s", activeSaveSlot=dict(slotName="Save3", index=2), sequence=101,
+            stateHash="h101", decisionReadiness="READY", sceneMode="overworld", writeProtection={}))
+        self.assertFalse(client.archive_world_pending(self.command_id, "re-observed"))
+        self.assertFalse(gate.archived_history_unknown)
+        self.assert_shared_lock(gate)
 
     def test_http_ok_cannot_certify_wrong_or_missing_native_evidence(self):
         for field, value in (

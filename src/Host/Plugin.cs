@@ -5,7 +5,7 @@ using UnityEngine;
 
 namespace ChronoArkGameBridge
 {
-    [PluginConfig("ChronoArkGameBridge", "LocalResearch", "1.4.1")]
+    [PluginConfig("ChronoArkGameBridge", "LocalResearch", "1.4.2")]
     public sealed class Plugin : ChronoArkPluginMonoBehaviour
     {
         private const float SampleIntervalSeconds = 0.5f;
@@ -103,6 +103,8 @@ namespace ChronoArkGameBridge
                 Log("Native battle terminal observation unavailable: " + BattleTerminalSettlement.InstallationError);
             if (!BattleSwapObservation.Install())
                 Log("Native exchange branch observation unavailable: " + BattleSwapObservation.InstallationError);
+            try { EquipIteratorObservation.Install(); }
+            catch (Exception ex) { Log("Equipment iterator observation unavailable: " + ex.GetBaseException().Message); }
             try { WorldActionExecutor.InstallHopeContinueObserver(); }
             catch (Exception ex) { Log("Native Hope Mode Continue observation unavailable: " + ex.GetBaseException().Message); }
             grant = new PlayerGrant(outputDir, sessionId);
@@ -192,6 +194,11 @@ namespace ChronoArkGameBridge
         private void Update()
         {
             if (grant != null && httpServer != null && httpServer.IsRunning) grant.Tick();
+#if DEV_QA_AUTO_GRANT
+            if (grant != null && httpServer != null && httpServer.IsRunning && commandExecutor != null &&
+                !commandExecutor.HumanControl && !commandExecutor.IsActionInFlight && grant.Slot == null)
+                grant.TryQaGrant(WorldStateReader.ReadActiveSaveSlot());
+#endif
             dispatcher.Drain();
         }
 
@@ -312,6 +319,8 @@ namespace ChronoArkGameBridge
             shuttingDown = true;
             OnDisable();
             BattleSwapObservation.Uninstall();
+            try { EquipIteratorObservation.Uninstall(); }
+            catch (Exception ex) { Log("Equipment observer cleanup failed: " + ex.GetBaseException().Message); }
             try { WorldActionExecutor.UninstallHopeContinueObserver(); }
             catch (Exception ex) { Log("Native Hope Mode Continue observer cleanup failed: " + ex.GetBaseException().Message); }
             BattleTerminalSettlement.Uninstall();

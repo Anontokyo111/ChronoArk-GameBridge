@@ -206,6 +206,40 @@ namespace ChronoArkGameBridge
                 "确认领取 " + snap.rewardDetail.items[0].stackCount + " 信用点"));
         }
 
+        // UI2_RewardInven/RewardCancel has two distinct native click sequences.
+        // Never guess from child order or localized labels.
+        internal static Button RewardCancelButton(RewardInven ui, bool abandon)
+        {
+            if (ui == null || ui.CancelWindow == null || !ui.CancelWindow.activeInHierarchy ||
+                !ui.GetThisActive_NonUI || !ReferenceEquals(WorldActionExecutor.SingleActiveReward(), ui)) return null;
+            Button match = null;
+            foreach (var button in ui.CancelWindow.GetComponentsInChildren<Button>())
+            {
+                if (!button.isActiveAndEnabled || !button.IsInteractable()) continue;
+                var click = button.onClick;
+                if (click.GetPersistentEventCount() != (abandon ? 2 : 1) ||
+                    click.GetPersistentTarget(0) != ui ||
+                    click.GetPersistentMethodName(0) != (abandon ? "SelfDestroy" : "Delete") ||
+                    abandon && (click.GetPersistentTarget(1) != ui ||
+                        click.GetPersistentMethodName(1) != "LayoutUpdate_void")) continue;
+                if (match != null) return null;
+                match = button;
+            }
+            return match;
+        }
+
+        internal static void PublishRewardCancel(WorldSnapshotDto snap, bool back, bool abandon)
+        {
+            if (back)
+                snap.availableWorldActions.Add(MakeAction("world_cancel_ui", "Return to Rewards",
+                    "Keep the remaining rewards available"));
+            if (abandon && snap.rewardDetail.itemCount > 0)
+                snap.availableWorldActions.Add(MakeAction("reward_close", "Abandon Remaining Rewards",
+                    "Permanently forfeit all remaining rewards",
+                    new Dictionary<string, object> { { "mode", WorldActionExecutor.AbandonRewards } }));
+            if (snap.availableWorldActions.Count == 0) snap.decisionReadiness = "TRANSITIONING";
+        }
+
         private static void PopulateRewardActions(WorldSnapshotDto snap)
         {
             if (snap.rewardDetail != null && snap.rewardDetail.itemCount > 0)
@@ -228,7 +262,9 @@ namespace ChronoArkGameBridge
                         new Dictionary<string, object> { { "itemIndex", item.index } }));
                 }
             }
-            snap.availableWorldActions.Add(MakeAction("reward_close", "Close Reward", "Close reward screen"));
+            snap.availableWorldActions.Add(MakeAction("reward_close", "Close Reward",
+                snap.rewardDetail != null && snap.rewardDetail.itemCount > 0
+                    ? "Open the confirmation for unclaimed rewards" : "Close reward screen"));
         }
     }
 }

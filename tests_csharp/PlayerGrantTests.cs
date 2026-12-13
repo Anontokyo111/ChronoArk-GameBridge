@@ -18,6 +18,10 @@ public static partial class CommandExecutorDynamicTests
         string file = Path.Combine(dir, "control-18765.key");
         try
         {
+            Assert(!new HealthDto().devQaBuild && !(bool)JObject.FromObject(new HealthDto())["devQaBuild"],
+                "shipping health must report production");
+            Assert(typeof(PlayerGrant).GetMethod("TryQaGrant", System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic) == null, "no QA grant path in production");
             Assert(!grant.Accepts(null) && !grant.Accepts("") && !grant.Accepts("key"), "read only");
             grant.Grant(active);
             var record = JObject.Parse(File.ReadAllText(file));
@@ -121,8 +125,10 @@ public static partial class CommandExecutorDynamicTests
         try
         {
             var keys = new List<string>();
-            foreach (int port in new[] {18765, 18766})
+            // Use only listeners we actually own, including when the game holds the default port.
+            for (int i = 0; i < 2; i++)
             {
+                int port = 0;
                 var hist = new CommandHistoryStore(null);
                 var exec = new CommandExecutor(disp, null, null, null, hist,
                     (ms, fr) => WithTurnModal(MakeSnap(105, "h105", false, "MODAL_SKILL_SELECT_OPEN", new List<int> { 2 }),
@@ -133,17 +139,19 @@ public static partial class CommandExecutorDynamicTests
                         return CommandExecutor.TriggerOutcome.Success(MakeSnap(100, "h100", true, "READY", new List<int> { 1, 2 }));
                     }, 1000, 15, scriptedProgressOverride: BoundUse);
                 var server = new LocalHttpServer(disp, exec, hist, null, () => new HealthDto { httpPort = port }, null, null, null,
-                    msg => Console.WriteLine(msg), () => slot) { Grant = new PlayerGrant(dir, "instance-" + port) };
+                    msg => Console.WriteLine(msg), () => slot) { Grant = new PlayerGrant(dir, "instance-" + i) };
                 servers.Add(server);
-                Assert(server.Start(18765) && server.BoundPort == port, "expected actual port " + port);
+                Assert(server.Start(18765), "start test listener");
+                port = server.BoundPort;
+                Assert(port >= 18765 && (i == 0 || port > servers[0].BoundPort), "distinct fallback port");
                 server.Grant.Grant(slot);
                 var record = JObject.Parse(File.ReadAllText(Path.Combine(dir, "control-" + port + ".key")));
                 keys.Add((string)record["token"]);
                 CheckPersistentGrant(port, (string)record["token"]);
             }
-            Assert(GrantPost(18766, keys[0]) == 403 && GrantPost(18765, keys[1]) == 403, "wrong instance");
+            Assert(GrantPost(servers[1].BoundPort, keys[0]) == 403 && GrantPost(servers[0].BoundPort, keys[1]) == 403, "wrong instance");
             servers[1].Grant.Revoke();
-            Assert(GrantPost(18766, keys[1]) == 403 && GrantPost(18765, keys[0]) == 200, "isolated revoke");
+            Assert(GrantPost(servers[1].BoundPort, keys[1]) == 403 && GrantPost(servers[0].BoundPort, keys[0]) == 200, "isolated revoke");
         }
         finally
         {

@@ -11,6 +11,45 @@ namespace ChronoArkGameBridge
     {
         // ==================== Inventory & Character Sheet ====================
 
+        // ItemObject.PadUse2 IL_010c checks every layout, including stale entries.
+        private static readonly Type[] ItemSelectionOwners = {
+            typeof(RandomEventUI), typeof(RewardInven), typeof(UI_RedHammer), typeof(UI_Midas),
+            typeof(UI_Enchant), typeof(UI_Identify), typeof(ArkPartsUI), typeof(UI_CreateItem),
+            typeof(CampAnvilEvent), typeof(UseNecklaceUI), typeof(BuyWindow), typeof(StoreIdentifyUI)
+        };
+
+        internal static bool PadSelectsItem()
+        {
+            return GamepadManager.TypeExist(ItemSelectionOwners);
+        }
+
+        private static bool ActiveItemSelector()
+        {
+            return ItemSelectionOwners.Any(type => UnityEngine.Object.FindObjectsOfType(type)
+                .OfType<Behaviour>().Any(owner => owner.isActiveAndEnabled &&
+                    (!(owner is UI) || !((UI)owner).Destoryed)));
+        }
+
+        internal static bool CanInvokeFieldItem(bool book, bool padSelector, Func<bool> activeOwner)
+        {
+            return !padSelector || (book && !activeOwner());
+        }
+
+        internal static void InvokeFieldBook(Func<bool> use, Action settle, ref string detail)
+        {
+            // Mouse IL_04ef..050d and pad IL_0394..03b2 share this exact branch.
+            detail += "; ITEM_USE_ENTERED";
+            if (!use())
+            {
+                detail += "; ITEM_USE_RETURNED_FALSE";
+                return;
+            }
+            // The six consumable skill books queue their selector through DelayInput.
+            detail += "; SKILL_SELECTION_QUEUED";
+            settle();
+            detail += "; INVENTORY_USE_RETURNED";
+        }
+
         private WorldTriggerResult ExecUseInventoryItem(WorldSnapshotDto before, CommandPayload p)
         {
             if (!p.itemIndex.HasValue)
@@ -91,9 +130,43 @@ namespace ChronoArkGameBridge
             int usesBefore = target != null ? CountMapItemUses(save, item) : 0;
             string detail = "itemIndex=" + itemIndex + (requiresTarget ? "; charIndex=" + charIndex : "");
 
-            // The normal mouse handler needs Input.GetMouseButtonDown. The gamepad
-            // handler executes the same field branch without sampling live input.
-            itemControl.PadUse2();
+            bool book = !requiresTarget && opensSkillChooser && IsConsumableSkillBook(MapConsumeScript(item));
+            bool padOwner = PadSelectsItem();
+            detail += "; ITEM_CONTROL_BOUND; PAD_INPUT_OWNER=" + (padOwner ? "selector" : "inventory");
+            if (!CanInvokeFieldItem(book, padOwner, ActiveItemSelector))
+            {
+                var blocked = WorldTriggerResult.Reject(409, "PAD_INPUT_OWNER", "An item selector owns input.", before);
+                blocked.detail = detail;
+                return blocked;
+            }
+            try
+            {
+                if (book)
+                {
+                    if (!ReferenceEquals(itemControl.MyManager, manager) || itemControl.MySlot == null ||
+                        itemControl.MySlot.Number != itemIndex || (UIManager.NowActiveUI != null &&
+                            UIManager.NowActiveUI.isActiveAndEnabled && !UIManager.NowActiveUI.Destoryed))
+                    {
+                        var blocked = WorldTriggerResult.Reject(409, "ITEM_CONTROL_UNAVAILABLE", "Book input is not bound.", before);
+                        blocked.detail = detail + "; BOOK_INPUT_BLOCKED";
+                        return blocked;
+                    }
+                    InvokeFieldBook(item.Use, () => manager.UseItem(manager, itemIndex), ref detail);
+                }
+                else
+                {
+                    detail += "; PAD_USE_ENTERED";
+                    itemControl.PadUse2();
+                    detail += "; PAD_USE_RETURNED";
+                }
+            }
+            catch (Exception)
+            {
+                var unknown = WorldTriggerResult.OutcomeUnknown(504, "OUTCOME_UNKNOWN",
+                    "Native inventory use interrupted.", before);
+                unknown.detail = detail;
+                return unknown;
+            }
             // Item/reward pickers are instantiated in the native call. Skill pickers can
             // be queued and are bound by their exact source callback when they appear.
             UI openedModal = FindMapInventoryModal(modal);
@@ -227,7 +300,7 @@ namespace ChronoArkGameBridge
 
         private static MapInventoryModal MapInventoryModalFor(ItemBase item)
         {
-            if (item is Item_Skill || IsConsumableSkillBook(item as Item_Consume)) return MapInventoryModal.Skill;
+            if (item is Item_Skill || IsConsumableSkillBook(MapConsumeScript(item))) return MapInventoryModal.Skill;
             return ClassifyMapInventoryModal(MapConsumeScript(item), item is Item_Scroll ? item.itemkey : null);
         }
 
@@ -415,10 +488,9 @@ namespace ChronoArkGameBridge
                 "Opened the bound inventory choice window.", detail, modal, evidence);
         }
 
-        private static bool IsConsumableSkillBook(Item_Consume item)
+        internal static bool IsConsumableSkillBook(string script)
         {
-            if (item == null || item.Data == null) return false;
-            switch (item.Data.FieldUse)
+            switch (script)
             {
                 case "SkillBookCharacter":
                 case "SkillBookCharacter_Rare":

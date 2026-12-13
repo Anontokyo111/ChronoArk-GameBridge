@@ -118,6 +118,9 @@ def _fill_world(view: Dict[str, Any], raw: Dict[str, Any]) -> None:
             for row in modal["endingChoice"] if isinstance(row, dict)
         ]
     pre_run = modal.get("preRun")
+    if isinstance(pre_run, dict) and isinstance(pre_run.get("difficulty"), dict):
+        difficulty = pre_run["difficulty"]
+        pre_run["difficulty"] = {key: difficulty.get(key) for key in ("current", "label", "available", "canChange")}
     if isinstance(pre_run, dict) and isinstance(pre_run.get("characters"), list):
         for row in pre_run["characters"]:
             if isinstance(row, dict) and row.get("locked") is True:

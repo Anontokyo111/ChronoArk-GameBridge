@@ -70,6 +70,16 @@ namespace ChronoArkGameBridge
                 cmd == "reward_claim_item") && before.sceneMode != "reward")
                 return WorldTriggerResult.Reject(409, "REWARD_NOT_ACTIVE", "The reward window does not own input.", before);
 
+            if (before.sceneMode == "reward" && before.rewardDetail != null && before.rewardDetail.cancelConfirmOpen)
+            {
+                if (!CanResolveRewardCancel(before, request))
+                    return WorldTriggerResult.Reject(409, "REWARD_CONFIRM_REQUIRED",
+                        "Choose a current confirmation action before changing rewards.", before);
+                return ExecRewardClose(before, cmd == "reward_close");
+            }
+            if (cmd == "reward_close" && !string.IsNullOrEmpty(p.mode))
+                return WorldTriggerResult.Reject(409, "REWARD_CONFIRM_NOT_ACTIVE", "No active reward confirmation.", before);
+
             if ((cmd == "char_stat_upgrade_mp" || cmd == "char_stat_level_up" || cmd == "equip_inventory_item")
                 && string.IsNullOrEmpty(request.expectedStateHash)
                 && request.expectedSequence.HasValue && request.expectedSequence.Value != before.sequence)
@@ -199,6 +209,10 @@ namespace ChronoArkGameBridge
                 (executor, request, before, p) => executor.ExecPreRunToggleChar(before, p)) },
             { "pre_run_random_select", new WorldRoute(FrameMode.WhenAvailable,
                 (executor, request, before, p) => executor.ExecPreRunRandomSelect(before)) },
+            { "pre_run_set_difficulty", new WorldRoute(FrameMode.WhenAvailable,
+                (executor, request, before, p) => p.difficulty == "normal" || p.difficulty == "expert"
+                    ? executor.ExecPreRunToggleDifficulty(before, p.difficulty)
+                    : WorldTriggerResult.Reject(400, "INVALID_DIFFICULTY", "Expected normal or expert.", before)) },
             { "pre_run_toggle_difficulty", new WorldRoute(FrameMode.WhenAvailable,
                 (executor, request, before, p) => executor.ExecPreRunToggleDifficulty(before)) },
             { "pre_run_toggle_mode", new WorldRoute(FrameMode.WhenAvailable,

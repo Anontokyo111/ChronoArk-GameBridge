@@ -42,6 +42,7 @@ public static partial class CommandExecutorDynamicTests
         Run("BuffTooltip_FlagUnresolvedTemplateWithoutRendering", Test_StatusHint);
         Run("BossSkills_ExclusionPrecedesOneTimeAndInvalidatesStaleViews", Test_BossSkillUsage);
         Run("BattleSwap_NormalRequiresReplacement", Test_BattleSwapReplacement);
+        Run("BattleSwap_DelayedBombChain", Test_BattleSwapDelayedChain);
         Run("BattleSwap_EmptyPilesStillRequireReplacement", Test_BattleSwapEmptyPiles);
         Run("BattleSwap_CantDrawRequiresNativeWitness", Test_BattleSwapCantDraw);
         Run("BattleSwap_OracleRequiresBoundNewModal", Test_BattleSwapOracleModal);
@@ -85,6 +86,8 @@ public static partial class CommandExecutorDynamicTests
         Run("Modal_ObserveDelayedSuccessorAfterSkillSelection", Test_SkillChoiceHandoff);
         Run("Tooltip_RejectsMissingOrInvalidSnapshotBinding", Test_TooltipSnapshotBinding);
         Run("Tooltip_CharacterSheetBindsOwnerAndExactSlot", Test_CharacterSheetTooltipBinding);
+        Run("MapInventoryUse_StaleRewardLayout", Test_StaleRewardLayout);
+        Run("PreRun_DifficultyReachability", Test_DifficultyReachability);
         Run("MapInventoryUse_BindsConsumptionToTheOriginalStack", Test_MapInventoryUseStackIdentity);
         Run("MapInventoryUse_RequiresBoundChooserOrTargetReceipt", Test_MapInventoryUseEvidence);
         Run("CharStatSkillEdit_RejectsMissingOrStaleSheetBinding", Test_CharStatSkillEditBinding);
@@ -332,6 +335,59 @@ public static partial class CommandExecutorDynamicTests
         Assert(!WorldActionExecutor.MapInventoryItemConsumed(inventory, 0, item, 1), "moving the original item must not confirm");
         inventory[1] = other;
         Assert(WorldActionExecutor.MapInventoryItemConsumed(inventory, 0, item, 1), "last unit gone from inventory must confirm");
+    }
+
+    private static void Test_StaleRewardLayout()
+    {
+        var layouts = typeof(GamepadManager).GetField("Layouts",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+        var original = layouts.GetValue(null);
+        try
+        {
+            var stale = (PadLayout)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(PadLayout));
+            stale.LayoutType = typeof(RewardInven);
+            layouts.SetValue(null, new List<PadLayout> { stale, null });
+            Assert(WorldActionExecutor.PadSelectsItem(),
+                "native pad branch diverts to selection even for a stale non-top reward layout");
+            Assert(WorldActionExecutor.CanInvokeFieldItem(true, WorldActionExecutor.PadSelectsItem(), () => false)
+                && !WorldActionExecutor.CanInvokeFieldItem(true, true, () => true)
+                && !WorldActionExecutor.CanInvokeFieldItem(false, true, () => false),
+                "only stale selectors allow the book-specific branch");
+            foreach (string script in new[] { "SkillBookCharacter", "SkillBookInfinity", "SkillBookCharacter_Rare",
+                "SkillBookLucy", "SkillBookLucy_Rare", "SkillBookSuport" })
+            {
+                bool book = WorldActionExecutor.IsConsumableSkillBook(script);
+                Assert(WorldActionExecutor.CanInvokeFieldItem(book, WorldActionExecutor.PadSelectsItem(), () => false)
+                    && !WorldActionExecutor.CanInvokeFieldItem(book, true, () => true), script);
+            }
+            Assert(!WorldActionExecutor.IsConsumableSkillBook(null) &&
+                !WorldActionExecutor.IsConsumableSkillBook("SmallChest"), "no fallback for unrelated items");
+            int calls = 0, commits = 0;
+            string detail = "";
+            WorldActionExecutor.InvokeFieldBook(() => { calls++; return true; }, () => commits++, ref detail);
+            Assert(calls == 1 && commits == 1 && detail.Contains("SKILL_SELECTION_QUEUED"),
+                "field book invokes use and native settlement once despite stale layout");
+            WorldActionExecutor.InvokeFieldBook(() => { calls++; return false; }, () => commits++, ref detail);
+            Assert(calls == 2 && commits == 1 && detail.EndsWith("ITEM_USE_RETURNED_FALSE"),
+                "false use neither consumes nor retries");
+            Assert(WorldActionExecutor.EvaluateMapInventoryUse(false, true, false, false, false, false, true, true, detail)
+                .status == CommandStatus.OutcomeUnknown, "no chooser and unchanged stack remain unknown");
+        }
+        finally { layouts.SetValue(null, original); }
+    }
+
+    private static void Test_DifficultyReachability()
+    {
+        foreach (int value in new[] { 0, 2 })
+        {
+            var pre = new PreRunSelectDto { difficulty = WorldStateReader.DescribeDifficulty(value, 2, true) };
+            var world = new WorldSnapshotDto { preRun = pre };
+            WorldStateReader.PopulatePreRunActions(world);
+            var choice = world.availableWorldActions.Single(a => a.commandType == "pre_run_set_difficulty");
+            Assert((string)choice.payload["difficulty"] == (value == 0 ? "expert" : "normal"), "publish opposite goal");
+            Assert(!WorldStateReader.DescribeDifficulty(value, 4, true).canChange &&
+                !WorldStateReader.DescribeDifficulty(value, 2, false).canChange, "native select lock or disabled UI");
+        }
     }
 
     private static void Test_MapInventoryUseEvidence()
@@ -1542,7 +1598,8 @@ public static partial class CommandExecutorDynamicTests
     }
 
     private static CommandResultDto ExecuteSwap(DecisionSnapshotDto before, DecisionSnapshotDto after, out int code,
-        bool cantDraw = false, bool oracleWindow = false, Action<CommandResultDto> checkReplay = null, bool crimsonWindow = false)
+        bool cantDraw = false, bool oracleWindow = false, Action<CommandResultDto> checkReplay = null, bool crimsonWindow = false,
+        Func<DecisionSnapshotDto> poll = null, int? timeoutMs = 500)
     {
         var dispatcher = new MainThreadDispatcher();
         using (var stop = new ManualResetEventSlim(false))
@@ -1552,7 +1609,7 @@ public static partial class CommandExecutorDynamicTests
             try
             {
                 var executor = new CommandExecutor(dispatcher, null, null, null, new CommandHistoryStore(null),
-                    (ms, frames) => after, null, (request, isPlay, ms, frames, tracker) =>
+                    (ms, frames) => poll == null ? after : poll(), null, (request, isPlay, ms, frames, tracker) =>
                     {
                         tracker.SetStage(ExecutionStage.Triggered);
                         var trigger = CommandExecutor.TriggerOutcome.Success(before);
@@ -1563,6 +1620,7 @@ public static partial class CommandExecutorDynamicTests
                     }, 1000, 15);
                 CommandRequest swap = PlayReq("battle-swap", 10);
                 swap.commandType = "exchange_card";
+                swap.timeoutMs = timeoutMs;
                 var receipt = executor.Execute(swap, CancellationToken.None, out code);
                 if (checkReplay != null)
                 {
@@ -1599,6 +1657,25 @@ public static partial class CommandExecutorDynamicTests
         var after = MakeSnap(101, "h101", true, "READY", new List<int>(hand));
         after.state.turnActions = new TurnActionsDto { discardCount = remainingSwaps };
         return after;
+    }
+
+    private static void Test_BattleSwapDelayedChain()
+    {
+        var stabilizing = SwapResult(1, 20, 30, 31);
+        stabilizing.actionReadiness.ready = false;
+        stabilizing.actionReadiness.reason = "STATE_STABILIZING";
+        stabilizing.actionReadiness.stableMs = 86;
+        int code;
+        var early = ExecuteSwap(SwapBaseline(true), stabilizing, out code, timeoutMs: 200);
+        Assert(code == 504 && early.status == CommandStatus.OutcomeUnknown && !early.verification.effectObserved,
+            "explicit deadline must not accept a still stabilizing hand");
+        var ready = SwapResult(1, 20, 30, 31);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var result = ExecuteSwap(SwapBaseline(true), ready, out code, timeoutMs: null,
+            poll: () => clock.ElapsedMilliseconds < 8500 ? stabilizing : ready);
+        Assert(code == 200 && result.status == CommandStatus.Succeeded && result.verification.effectObserved &&
+            result.verification.evidenceType == "EXCHANGE_CARD_VERIFIED" && clock.ElapsedMilliseconds >= 8500,
+            "a default exchange must wait for readiness beyond the previous eight-second limit");
     }
 
     private static void Test_BattleSwapReplacement()

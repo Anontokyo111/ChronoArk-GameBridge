@@ -46,6 +46,8 @@ namespace ChronoArkGameBridge
     internal sealed partial class CommandExecutor
     {
         private const int DefaultPlayCardTimeoutMs = 8000;
+        // Removing the first card can queue several timed bomb effects before the hand stabilizes.
+        private const int DefaultExchangeCardTimeoutMs = 15000;
         private const int PlayCardVictorySettleGraceMs = 4000;
         private const int ProgramMasterSettleGraceMs = 12000;
         private const int DefaultEndTurnTimeoutMs = 15000;

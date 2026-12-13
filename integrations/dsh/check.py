@@ -41,6 +41,54 @@ def run_host(folder, script, timeout=30):
 
 
 class NativeTests(unittest.TestCase):
+    def test_lazy_hung_worker(self):
+        self.check_shutdown("input()\ntime.sleep(60)", """
+            await apply(ctx, {...config, requestTimeoutMs:350})
+            assert.equal(children.length, 0)
+            await assert.rejects(call('bridge_health'), /original receipts/)
+            const stopped = Date.now()
+            assert.ok(warnings.some(s=>s.includes('timed out')))
+            await assert.rejects(call('bridge_health'), /original receipts/)
+        """, manifest=True)
+
+    def test_missing_python_session_survives(self):
+        self.assertTrue(run_host(HERE, """
+            ctx.tools.register({name:'echo', execute:(_, exec)=>exec.agent.id})
+            await apply(ctx, {python:'./missing-python'})
+            await assert.rejects(call('bridge_health'), /original receipts/)
+            assert.equal(await call('echo'), 'owner')
+            close()
+            assert.equal(await tools.echo.execute({}, {agent:{id:'second'}}), 'second')
+            console.log(true)
+        """))
+
+    def test_cold_restart_hot_reload_and_offline_game(self):
+        import socket
+        with socket.socket() as offline:
+            offline.bind(('127.0.0.1', 0))
+            for _ in range(2):
+                self.assertEqual(run_host(HERE, """
+                    for (let i=0; i<2; i++) {
+                        const plugin = await import('./index.mjs?generation='+i)
+                        await plugin.apply(ctx, {...config, port:PORT})
+                        assert.equal(children.length, i)
+                        const health = await call('bridge_health').catch(e=>({error:e.message}))
+                        assert.ok(health.ok===false || /connect|refused|10061|unavailable/i.test(health.error),JSON.stringify(health))
+                        assert.equal(children.length, i+1)
+                        const old = tools.bridge_health
+                        const exited = new Promise(resolve=>children[i].once('exit',resolve))
+                        close()
+                        close()
+                        children[i].ref()
+                        await exited
+                        await assert.rejects(old.execute({}, {agent:{id:'owner'}}), /original receipts/)
+                        // Cordis disposes the old context's registrations.
+                        for (const key of Object.keys(tools)) delete tools[key]
+                    }
+                    console.log(children.length)
+                """.replace('PORT', str(offline.getsockname()[1])), timeout=50), 2)
+
+
     def test_lazy_bundle(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "bundle"
@@ -234,6 +282,59 @@ print(json.dumps(dict(id=req['id'], value=json.loads(input())['delivery'])))
             self.assertIn("sessionController", item["inject"])
             self.assertNotIn("desktop", native_entry(None, path, desktop=True)["insert"][0]["config"])
             self.assertNotIn("desktop", native_entry("Save3", path)["insert"][0]["config"])
+
+    def test_pet_crash_replaced_on_health(self):
+        import asyncio
+        import io
+        from types import SimpleNamespace as NS
+        from unittest.mock import patch
+        import desktop_pet
+        import worker
+
+        children = []
+        spawn = subprocess.Popen
+
+        def start(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            children.append(child)
+            return child
+
+        class Inbox:
+            def get(self):
+                if children:
+                    self_test.assertEqual(children[-1].wait(timeout=5), 17)
+                if len(children) < 2:
+                    return dict(id=len(children), tool="bridge_health", agent="owner", args={})
+                return None
+
+        class Server:
+            def tool(self):
+                return lambda func: func
+
+            async def list_tools(self):
+                return []
+
+            async def call_tool(self, name, params):
+                health = dict(ok=True, sessionId="a"*32, humanControl=False, actionInFlight=False,
+                              governanceState="AUTONOMOUS", writeSlot="Save3")
+                return NS(is_error=False, content=[NS(text=json.dumps(health))])
+
+        self_test = self
+        out = io.StringIO()
+        command = [sys.executable, "-c", "import sys; sys.stdin.readline(); sys.exit(17)"]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, GB_DSH_HOST="0"), \
+                patch.object(worker, "host_inbox", Inbox()), patch.object(worker, "create_server", return_value=Server()), \
+                patch.object(desktop_pet, "CACHE", Path(tmp)), patch.object(desktop_pet, "build", return_value=command), \
+                patch.object(worker.Pet, "follow", return_value=None), patch.object(sys, "stdout", out), \
+                patch.object(subprocess, "Popen", side_effect=start):
+            asyncio.run(worker.run(NS(play_slot="Save3", desktop=True, companion=Path(tmp))))
+        self.assertEqual(len(children), 2)
+        for child in children:
+            child.stdout.close()
+            child.stdin.close()
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual([row["value"]["ok"] for row in rows], [True, True])
+
 
     def test_desktop_lifecycle(self):
         import asyncio

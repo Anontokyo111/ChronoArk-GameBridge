@@ -19,16 +19,74 @@ public sealed class DesktopPet : Window {
     readonly TextBlock title=Label("",12,"#385A74"),speech=Label("",15,"#112840"),
         state=Label("连接中",12,"#89E4D6"),hint=Label("",13,"#486077"),history=Label("",13,"#213F58");
     readonly Button ask=ButtonOf("提问","GameBridgeAsk"),pilot=ButtonOf("连接中","GameBridgePilot"),
-        submit=ButtonOf("发送到当前 DSH 会话","GameBridgeSubmit");
+        submit=ButtonOf("发送到当前会话","GameBridgeSubmit");
     readonly TextBox input=new TextBox{MaxLength=320,MinHeight=68,MaxHeight=145,TextWrapping=TextWrapping.Wrap,
         Padding=new Thickness(8),FontSize=14,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
     readonly Window dialog=new Window{Title="GameBridge · 随时提问",Width=338,ShowInTaskbar=false,
         Topmost=true,SizeToContent=SizeToContent.Height,ResizeMode=ResizeMode.NoResize};
     readonly Border bubble,panel;
+    string host="宿主";
+    Capabilities caps=new Capabilities();
+    readonly Window help=new Window{Title="GameBridge · 需要帮助",Width=385,Topmost=true,
+        ShowActivated=false,ShowInTaskbar=false,SizeToContent=SizeToContent.Height,ResizeMode=ResizeMode.NoResize};
+    readonly TextBlock detail=Label("",15,"#213F58");
+    readonly StackPanel decisions=new StackPanel();
+    readonly Button reopen=ButtonOf("查看受阻步骤","GameBridgeHelp");
+    readonly Button pause=ButtonOf("保持暂停","GameBridgePause");
+    bool resolving;
+    Cue failure;
+    void SetupHelp(){
+        var content=new StackPanel{Margin=new Thickness(16)};
+        content.Children.Add(new ScrollViewer{Content=detail,MaxHeight=240,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
+        content.Children.Add(decisions);
+        AddDecision("已生效/已处理，继续","HUMAN_CONFIRMED_APPLIED");
+        AddDecision("未生效，继续","HUMAN_CONFIRMED_NOT_APPLIED");
+        AddDecision("接受当前局面继续","HUMAN_ACCEPTED_CURRENT_STATE");
+        pause.Click+=(s,e)=>help.Hide();
+        content.Children.Add(pause);
+        help.Content=content;
+        help.Closing+=(s,e)=>{if(!quitting){e.Cancel=true;help.Hide();}};
+        reopen.Visibility=Visibility.Collapsed;
+        reopen.Click+=(s,e)=>ShowHelp();
+    }
+    void AddDecision(string label,string resolution){
+        var b=ButtonOf(label,resolution);
+        b.Margin=new Thickness(0,5,0,5);
+        b.Click+=(s,e)=>{
+            if(!b.IsEnabled || failure==null || !failure.unknown || !failure.canResolve)return;
+            resolving=true;decisions.IsEnabled=false;
+            output.WriteLine(new JavaScriptSerializer().Serialize(new {action="resolve",
+                commandId=failure.commandId,resolution=resolution}));
+        };
+        decisions.Children.Add(b);
+    }
+    void ShowHelp(){
+        if(failure==null)return;
+        if(help.Owner==null)help.Owner=this;
+        var r=SystemParameters.WorkArea;
+        help.Left=Math.Max(r.Left,Math.Min(r.Right-help.Width,Left>r.Left+help.Width?Left-help.Width-10:Left+Width+10));
+        help.Top=Math.Max(r.Top,Math.Min(r.Bottom-475,Top));
+        help.Show();
+    }
+    void Step(Cue c){
+        bool changed=failure==null || failure.commandId!=c.commandId || failure.unknown!=c.unknown;
+        if(changed)resolving=false;
+        failure=String.IsNullOrEmpty(c.commandId)?null:c;
+        reopen.Visibility=failure==null?Visibility.Collapsed:Visibility.Visible;
+        if(failure==null){help.Hide();Refresh();return;}
+        detail.Text=(c.summary??(c.sceneLabel+" · "+c.actionLabel))+"\n"+c.commandType+
+            "\ncommandId  "+c.commandId+"\n"+(c.unknown?"结果未知 · 禁止重试\n":"")+
+            c.errorCode+"  "+c.errorMessage+(String.IsNullOrEmpty(c.note)?"":"\nAgent  "+c.note)+
+            (c.unknown?"\n请核实后选择。确认只解除此锁，不交还控制权。":"")+"\n";
+        pause.Content=c.unknown?"保持暂停":"关闭";
+        decisions.Visibility=c.unknown?Visibility.Visible:Visibility.Collapsed;
+        Refresh();
+        if(changed)ShowHelp();
+    }
     bool pinned,hover;
     readonly DispatcherTimer hideControls=new DispatcherTimer{Interval=TimeSpan.FromSeconds(1.25)};
     void ShowControls(){
-        panel.Visibility=compact || pinned || hover || mode=="human" || mode=="draining" || pending!="" || waiting
+        panel.Visibility=failure!=null || compact || pinned || hover || mode=="human" || mode=="draining" || pending!="" || waiting
             ? Visibility.Visible : Visibility.Hidden;
     }
     readonly DispatcherTimer timer=new DispatcherTimer();
@@ -56,13 +114,17 @@ public sealed class DesktopPet : Window {
         ShowControls();
         bool human=mode=="human",busy=mode=="draining",ready=(human||mode=="agent") && pending=="";
         state.Text=pending!=""?"正在确认控制权…":busy?"等待当前动作结束":mode=="offline"?"连接中断":
-            mode=="unbound"?"等待 DSH 观察游戏":human?"你已接管 · 游戏未暂停":
-            slot==""?"只读 · F8 查看授权":slot+"  ·  Agent 可操作";
-        pilot.Content=human?(slot==""?"结束接管":"交还并继续"):"我要接管";
-        pilot.IsEnabled=ready && !waiting;
+            mode=="unbound"?"等待 "+host+" 观察游戏":human?"你已接管 · 游戏未暂停":
+            failure!=null && failure.unknown?"结果未知 · 等待玩家核实":slot==""?"只读 · F8 查看授权":slot+"  ·  Agent 可操作";
+        pilot.Content=human?(!caps.resume || slot==""?"结束接管":"交还并继续"):"我要接管";
+        pilot.IsEnabled=caps.takeover && ready && !waiting && !(human && failure!=null && failure.unknown);
+        decisions.IsEnabled=!resolving && caps.resolveUnknown && failure!=null && failure.canResolve && mode!="offline";
+        ask.Content=caps.ask?"提问":"对话";
+        input.Visibility=submit.Visibility=caps.ask?Visibility.Visible:Visibility.Collapsed;
+        submit.Content="发送到当前 "+host+" 会话";
         ask.IsEnabled=ready;input.IsReadOnly=waiting;
-        submit.IsEnabled=human && ready && !waiting && input.Text.Trim().Length>0;
-        hint.Text=waiting?"正在发给当前会话…":human?"可以继续提问。关闭此窗口会保留接管。":
+        submit.IsEnabled=caps.ask && human && ready && !waiting && input.Text.Trim().Length>0;
+        hint.Text=!caps.ask?"请回到当前会话继续对话":waiting?"正在发给当前会话…":human?"可以继续提问。关闭此窗口会保留接管。":
             busy?"等待当前动作完成，游戏不会暂停。":"请等待游戏确认接管。";
     }
     void Switch(){
@@ -78,7 +140,7 @@ public sealed class DesktopPet : Window {
     }
     void Ask(){
         if(!ask.IsEnabled)return;
-        if(mode=="agent")Switch();
+        if(caps.ask && mode=="agent")Switch();
         if(dialog.Owner==null)dialog.Owner=this;
         var r=SystemParameters.WorkArea;
         dialog.Left=Math.Max(r.Left,Math.Min(r.Right-dialog.Width,Left>r.Left+dialog.Width?Left-dialog.Width-10:Left+Width+10));
@@ -89,6 +151,20 @@ public sealed class DesktopPet : Window {
         Receive(new Cue{source="NOTICE",speech=message,expression="confused"});
     }
     void Receive(Cue c){
+        if(c.source=="HOST"){
+            host=c.host==null || String.IsNullOrWhiteSpace(c.host.displayName)?"宿主":c.host.displayName;
+            caps=c.capabilities??new Capabilities();
+            avatar.ReportModel(c.model);
+            Refresh();return;
+        }
+        if(c.source=="RESOLUTION_FAILED"){
+            if(failure!=null && failure.commandId==c.commandId){
+                resolving=false;
+                Refresh();Notice("未解锁，请核对授权、存档和原始回执。");
+            }
+            return;
+        }
+        if(c.source=="STEP"){Step(c);return;}
         if(c.source=="IDENTITY"){avatar.Report(c.mode);return;}
         if(c.source=="PILOT"){
             mode=c.mode;slot=c.slot??"";
@@ -103,7 +179,7 @@ public sealed class DesktopPet : Window {
                 Remember("你   "+draft);input.Clear();dialog.Hide();
             }
             Refresh();
-            if(c.mode!="ok")hint.Text="发送未确认，问题已保留。请检查 DSH。";
+            if(c.mode!="ok")hint.Text="发送未确认，问题已保留。请检查 "+host+"。";
             return;
         }
         actor.Set(c);if(c.source!="NOTICE")avatar.Send(c);
@@ -138,6 +214,7 @@ public sealed class DesktopPet : Window {
         ask.Width=64;ask.Background=Ink("#FFE2A8");ask.Margin=new Thickness(6,0,0,0);
         DockPanel.SetDock(ask,Dock.Right);buttons.Children.Add(ask);buttons.Children.Add(pilot);
         dock.Children.Add(buttons);
+        SetupHelp();dock.Children.Add(reopen);
         panel=Card(dock,"#F311263E",10);
         panel.VerticalAlignment=VerticalAlignment.Bottom;grid.Children.Add(panel);
         AutomationProperties.SetAutomationId(input,"GameBridgeQuestion");
@@ -184,7 +261,7 @@ public sealed class DesktopPet : Window {
             avatar.Tick();
             if(!compact && actor.Visibility==Visibility.Visible)actor.InvalidateVisual();
         };
-        timer.Start();Closed+=(s,e)=>{quitting=true;hideControls.Stop();timer.Stop();avatar.Dispose();dialog.Close();};
+        timer.Start();Closed+=(s,e)=>{quitting=true;hideControls.Stop();timer.Stop();avatar.Dispose();help.Close();dialog.Close();};
     }
     void Listen(){
         var json=new JavaScriptSerializer();

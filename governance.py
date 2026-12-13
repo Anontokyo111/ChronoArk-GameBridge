@@ -82,6 +82,7 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
         # Three orthogonal state facts + single-writer active_command lease.
         self.reconciliation_epoch: int = 0
         self.journal = None
+        self.human_resolution = None
         self.pending_unknown_commands: Dict[str, PendingUnknownCommand] = {}
         self._partial_gift_modals = set()
         self.archived_history_unknown: Dict[str, Dict[str, Any]] = {}
@@ -105,12 +106,17 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
                 if not self.journal and self.pending_unknown_commands:
                     raise RuntimeError("Unscoped pending command")
                 self.journal = ActionJournal(session, slot)
+            latest = self.journal.resolution()
+            if latest != self.human_resolution:
+                self._invalidate_pending_approval()
+                self.human_resolution = latest
+                self.reconciliation_epoch += 1
             self.pending_unknown_commands = self.journal.pending()
             for record in self.pending_unknown_commands.values():
                 self.reconciliation_epoch = max(self.reconciliation_epoch, record.reconciliation_epoch)
                 self._invalidate_pending_approval()
 
-    def reserve_action(self, scope, command_id, lease_token, draw_binding):
+    def reserve_action(self, scope, command_id, lease_token, draw_binding, expected_epoch=None, step_context=None):
         with self._lock:
             if not self.journal:
                 return scope is None
@@ -125,7 +131,7 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
                 submitted_state_version=lease.submitted_state_version, payload_hash=lease.payload_hash,
                 request_fingerprint=lease.request_fingerprint, modal_session_id=lease.modal_session_id,
                 session_id=lease.session_id, grant_slot=scope[1])
-            if self.journal.reserve(record):
+            if self.journal.reserve(record, expected_epoch, step_context):
                 return True
             self.pending_unknown_commands = self.journal.pending()
             return False
@@ -347,7 +353,7 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
             issued_epoch=self.reconciliation_epoch,
             lease_token=tok,
             submitted_state_version=state_version,
-            request_fingerprint=_settlement_fingerprint(request),
+            request_fingerprint=_settlement_fingerprint(request, journal=self.journal is not None),
             modal_session_id=request.payload.get("modalSessionId"),
             session_id=session_id,
             payload_hash=request.normalized_payload_hash,
@@ -596,7 +602,8 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
                         )
                     return http_status, response_body
 
-                if lease and self.journal:
+                # A partial effect can stop this gate without resolving the shared unknown.
+                if lease and self.journal and response_body.get("status") != "OUTCOME_UNKNOWN":
                     self.journal.finish(command_id)
                 if classified.kind == ResultClassification.SAFE_STOP:
                     if classified.error_code == "GIFT_CLAIM_UNVERIFIED" and self.active_command:

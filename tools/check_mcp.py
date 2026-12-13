@@ -70,6 +70,14 @@ class TooltipTest(unittest.TestCase):
         self.client.inspect_tooltip.assert_called_once()
 
 
+def fixture_fingerprint(body):
+    from bridge_control.requests import build_authorized_request
+    from bridge_control.settlement import _settlement_fingerprint
+    return _settlement_fingerprint(build_authorized_request(
+        body["commandType"], body.get("expectedBattleId"), body["expectedSequence"],
+        body["expectedStateHash"], body["payload"]), journal=True)
+
+
 class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -93,6 +101,7 @@ class Fixture(BaseHTTPRequestHandler):
         }
         if self.path == "/result/cmd-1" and getattr(self.server, "settled", False):
             responses[self.path] = dict(commandId="cmd-1", commandType="camp_open",
+                                       requestFingerprint=fixture_fingerprint(self.server.sent[-1]),
                                        status="SUCCEEDED", ok=True, protocolVersion=1)
         if self.path == "/result/stale" and hasattr(self.server, "rejection"):
             responses[self.path] = self.server.rejection
@@ -109,7 +118,7 @@ class Fixture(BaseHTTPRequestHandler):
         if body["commandId"] == "stale":
             self.server.rejection = dict(commandId="stale", commandType=body["commandType"],
                 status="REJECTED", errorCode="STALE_STATE", ok=False, protocolVersion=1,
-                requestFingerprint="original", executionStage="VALIDATING", worldSnapshot={"sessionId":"A"})
+                requestFingerprint=fixture_fingerprint(body), executionStage="VALIDATING", worldSnapshot={"sessionId":"A"})
             self.send_response(409)
             self.end_headers()
             self.wfile.write(json.dumps(self.server.rejection).encode())
@@ -279,7 +288,10 @@ class FastFixture(Fixture):
         h = self.server
         if self.path == "/health":
             return self.reply(dict(ok=True, protocolVersion=1, schemaVersion=1, sessionId=h.session,
-                                   inBattle=h.battle, humanControl=h.human))
+                                   inBattle=h.battle, humanControl=h.human or h.hold.exists(),
+                                   actionInFlight=False, activeCommandId=None, writeSlot="Save3", grantId="fixture"))
+        if self.path == "/result/uncertain" and hasattr(h, "receipt"):
+            return self.reply(h.receipt)
         if self.path == "/world-snapshot":
             if h.sent and h.sent[-1]["commandId"].startswith("truncated"):
                 self.send_response(200)
@@ -302,6 +314,7 @@ class FastFixture(Fixture):
             return self.reply(battle_fixture(h.session))
         if self.path == "/result/lock-2":
             return self.reply(dict(commandId="lock-2", commandType="camp_open", ok=True,
+                                   requestFingerprint=fixture_fingerprint(h.sent[-1]),
                                    status="SUCCEEDED", protocolVersion=1))
         self.reply({}, 404)
 
@@ -367,6 +380,20 @@ class FastFixture(Fixture):
                                           beforeStateHash=body["expectedStateHash"], afterSequence=seq+1,
                                           afterStateHash=world["stateHash"],
                                           lifecyclePhase="DIALOGUE_CLOSED" if cid == "talk-3" else "DIALOGUE_ADVANCED"))
+        elif cid == "uncertain":
+            data.update(ok=False, status="OUTCOME_UNKNOWN", requestFingerprint=fixture_fingerprint(body),
+                        worldSnapshot=dict(world))
+            h.receipt = data
+        elif body["commandType"] == "pre_run_set_difficulty":
+            target = body["payload"]["difficulty"]
+            world["preRun"]["difficulty"].update(current=target, label=target.title())
+            world["availableWorldActions"][0]["payload"] = {"difficulty": "normal"}
+            kind = "PRE_RUN_DIFFICULTY_CHANGED"
+            data.update(errorCode=None, worldSnapshot=world, requestFingerprint=fixture_fingerprint(body),
+                        verification=dict(accepted=True, executed=True, effectObserved=True, evidenceType=kind,
+                                          lifecyclePhase=kind, riskTier="REVERSIBLE", retryPolicy="REOBSERVE_AND_DECIDE",
+                                          provenFacts=[kind], beforeSequence=seq, afterSequence=seq+1,
+                                          beforeStateHash=body["expectedStateHash"], afterStateHash=world["stateHash"]))
         elif cid == "deny-1":
             return self.reply(dict(errorCode="PLAYER_GRANT_REQUIRED"), 403)
         elif cid == "human-1":
@@ -392,6 +419,7 @@ class FastProtocolTest(unittest.TestCase):
         self.addCleanup(h.server_close)
         h.sent, h.battle, h.human = [], False, False
         h.session = "a" * 32
+        h.hold = Path(tmp.name) / "ChronoArkGameBridge" / f"human-{h.session}.hold"
         h.camp = dict(commandType="camp_open", payload={}, enabled=True)
         self.reset()
         Thread(target=h.serve_forever, daemon=True).start()
@@ -425,6 +453,105 @@ class FastProtocolTest(unittest.TestCase):
         if not error:
             self.last_text = result.content[0].text
             return json.loads(self.last_text)
+
+    def test_difficulty_choice(self):
+        async def exercise(client):
+            command = "pre_run_set_difficulty"
+            self.http.world.update(sceneMode="pre_run_char_select", preRun=dict(characters=[],
+                difficulty=dict(current="normal", label="Normal", available=["normal", "expert"], canChange=True)),
+                availableWorldActions=[dict(commandType=command, enabled=True, label="Expert", payload=dict(difficulty="expert"))])
+            obs = await self.call(client, "observe", scene="world")
+            self.assertEqual(obs["choices"][0]["commandType"], command)
+            out = await self.call(client, "act", revision=obs["revision"], command_id="difficulty",
+                                  choice_id=obs["choices"][0]["id"])
+            self.assertEqual(self.http.sent[0]["payload"], {"difficulty": "expert"})
+            self.assertEqual(out["nextObservation"]["view"]["modal"]["preRun"]["difficulty"]["current"], "expert")
+        self.run_client(exercise)
+
+    def test_human_resolution(self):
+        self.exercise_resolution(False)
+
+    def test_pet_resolution(self):
+        self.exercise_resolution(True)
+
+    def test_shared_partial_effect_requires_operator(self):
+        self.exercise_resolution(False, partial=True)
+
+    def exercise_resolution(self, pet_button, partial=False):
+        import os
+        from unittest.mock import patch
+        from tools import resolve_unknown
+
+        async def exercise(client):
+            h = self.http
+            async with stdio_client(self.config) as streams, ClientSession(*streams) as peer:
+                await peer.initialize()
+                stale = await self.call(peer, "observe", scene="world")
+                obs = await self.call(client, "observe", scene="world")
+                await self.call(client, "act", revision=obs["revision"], command_id="uncertain", choice_id="c0")
+                if partial:
+                    h.receipt.update(errorCode="REWARD_CLAIM_PARTIAL", verification=dict(
+                        accepted=True, executed=True, effectObserved=False, evidenceType="FACTORED_PARTIAL_EFFECT",
+                        riskTier="IRREVERSIBLE", retryPolicy="DO_NOT_RETRY_SAME_INTENT",
+                        provenFacts=["initial_batch_delivered"], openQuestions=["new_reward_items_appeared_after_claim:count=1"]))
+                h.human = True
+                await self.call(client, "health")
+                h.human = False
+                locked = await self.call(client, "observe", scene="world")
+                self.assertEqual(locked["choices"], [])
+                self.assertEqual((await self.call(peer, "health"))["governanceState"], "RECONCILIATION_REQUIRED")
+                self.assertFalse(any("resolve" in t.name for t in (await client.list_tools()).tools))
+                forged = await self.call(client, "reconcile", command_id="uncertain", resolution="HUMAN_CONFIRMED_APPLIED")
+                self.assertEqual((await self.call(peer, "health"))["governanceState"], "RECONCILIATION_REQUIRED")
+                self.assertFalse(forged["cleared"])  # SDK ignores extra fields, which confer no authority.
+                self.assertEqual((await self.call(client, "reconcile", command_id="uncertain"))["status"], "UNKNOWN")
+                argv = ["resolve_unknown.py", "--port", str(h.server_port), "--session", h.session,
+                        "--slot", "Save3", "--command-id", "uncertain", "--resolution", "HUMAN_ACCEPTED_CURRENT_STATE"]
+                terminal = patch.object(sys.stdin, "isatty", return_value=True)
+                answer = patch("builtins.input", return_value="uncertain")
+                with patch.dict(os.environ, self.config.env), patch.object(sys, "argv", argv), terminal, answer:
+                    if pet_button:
+                        from tools.companion_pet import pet
+                        from bridge_control.journal import ActionJournal
+                        journal = ActionJournal(h.session, "Save3")
+                        bridge = resolve_unknown.GameBridgeClient(f"http://127.0.0.1:{h.server_port}")
+                        card = pet.step_card(journal, bridge.health())
+                        self.assertTrue(card["canResolve"])
+                        self.assertEqual(card["commandId"], "uncertain")
+                        self.assertEqual(card["summary"], "营地 · 打开营地")
+                        self.assertEqual(card["errorCode"], "OUTCOME_UNKNOWN")
+                        pet.resolve_button(bridge, h.session, "Save3", dict(action="resolve",
+                                           commandId=card["commandId"], resolution=argv[-1]))
+                        self.assertEqual(pet.step_card(journal, bridge.health()), {"source": "STEP"})
+                    else:
+                        resolve_unknown.main()
+                self.assertFalse(h.hold.exists())
+                if pet_button:
+                    async with stdio_client(self.config) as fresh_streams, ClientSession(*fresh_streams) as new_peer:
+                        await new_peer.initialize()
+                        observation = await self.call(new_peer, "observe", scene="world")
+                        self.assertTrue(observation["choices"])
+                        await self.call(new_peer, "act", error=True, revision=observation["revision"],
+                                        command_id="uncertain", choice_id=observation["choices"][0]["id"])
+                resolved = await self.call(client, "reconcile", command_id="uncertain")
+                self.assertEqual(resolved["status"], "HUMAN_RESOLVED")
+                self.assertEqual(resolved["observedStateHash"], h.world["stateHash"])
+                self.assertEqual(h.receipt["status"], "OUTCOME_UNKNOWN")
+                await self.call(peer, "act", error=True, revision=stale["revision"], command_id="stale", choice_id="c0")
+                batch = await self.call(peer, "act_batch", revision=stale["revision"], command_id_prefix="old",
+                                        mode="steps", steps=[dict(choice_id="c0")])
+                self.assertEqual(batch["completedSteps"], 0)
+                fresh = await self.call(peer, "observe", scene="world")
+                self.assertEqual(fresh["humanResolution"]["resolution"], "HUMAN_ACCEPTED_CURRENT_STATE")
+                self.assertNotEqual(fresh["revision"], locked["revision"])
+                choice = fresh["choices"][0]["id"]
+                self.assertNotEqual(choice, "c0")
+                await self.call(peer, "act", error=True, revision=fresh["revision"], command_id="uncertain", choice_id=choice)
+                await self.call(peer, "act", error=True, revision=fresh["revision"], command_id="old", choice_id="c0")
+                out = await self.call(peer, "act", revision=fresh["revision"], command_id="new", choice_id=choice)
+                self.assertTrue(out["result"]["ok"])
+                self.assertEqual([r["commandId"] for r in h.sent], ["uncertain", "new"])
+        self.run_client(exercise)
 
     def test_chained_choices(self):
         async def exercise(client):

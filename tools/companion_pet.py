@@ -1,0 +1,157 @@
+"""Standalone Windows companion. No game decisions or prompt injection."""
+import argparse
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import subprocess
+import sys
+import threading
+
+ROOT = Path(__file__).resolve().parents[1]
+if (ROOT / "desktop_pet.py").is_file():  # Companion archive beside Connect
+    sys.path[:0] = [str(ROOT), str(ROOT.parent / "GameBridge-Connect/app")]
+else:
+    sys.path[:0] = [str(ROOT / "integrations/dsh"), str(ROOT)]
+
+import desktop_pet as pet
+from bridge_control.journal import ActionJournal
+
+
+def control(port, session, slot, host, action):
+    if not re.fullmatch("[0-9a-f]{32}", session):
+        raise ValueError("会话无效")
+    journal = ActionJournal(session, slot)
+    hold = journal.path.parent / ("human-" + session + ".hold")
+    marker = f"companion:{host}:{port}:{slot}".encode("ascii")
+
+    def check(human):
+        h = pet.request(port, "/health")
+        if (h.get("ok") is not True or h.get("sessionId") != session
+                or h.get("humanControl") is not human):
+            raise ValueError("控制权已变化")
+        if h.get("writeSlot") not in (None, slot):
+            raise ValueError("授权存档不符")
+        if human and (h.get("actionInFlight") is not False or h.get("activeCommandId")
+                      or journal.pending()):
+            raise ValueError("动作或存档待核对，保留接管")
+
+    if action == "take":
+        check(False)
+        with hold.open("xb") as out:
+            out.write(marker)
+    elif action == "handback":
+        check(True)
+        world = pet.request(port, "/world-snapshot")
+        active = world.get("activeSaveSlot")
+        menu = active is None and world.get("sceneMode") in ("intro", "title", "save_select")
+        matches = (isinstance(active, dict) and active.get("slotName") == slot
+                   and type(active.get("index")) is int and active["index"] == int(slot[4:]) - 1)
+        if world.get("sessionId") != session or not (menu or matches):
+            raise ValueError("存档不符，保留接管")
+        check(True)
+        if hold.read_bytes() != marker:
+            raise ValueError("请在原接管方交还")
+        hold.unlink()
+    else:
+        raise ValueError("未知按钮")
+
+
+def cue(line, session, notes):
+    # Never forward a file's source, button, host, or resolution fields to WPF.
+    try:
+        item = json.loads(line)
+        if not isinstance(item, dict) or item.get("session") != session:
+            return
+        if item.get("source") == "NOTE":
+            cid, note = item["commandId"], item["note"]
+            if (isinstance(cid, str) and isinstance(note, str) and 0 < len(note) <= 120
+                    and len(note.splitlines()) == 1):
+                notes.clear()
+                notes[cid] = note
+        elif item.get("source") == "AVATAR":
+            return pet.public_cue(dict(speech=item.get("speech", ""), motion=item.get("motion", "idle"),
+                                       expression=item.get("expression", "idle")))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return
+
+
+def launch(args):
+    command = pet.build(pet.HERE)
+    declaration = pet.declaration(args.host, args.model)
+    env = dict(os.environ, GB_AGENT_ROLE=declaration["model"]["family"])
+    if args.asset_dir:
+        assets = args.asset_dir.resolve(strict=True)
+        if (assets / "rig.json").is_file():
+            command.append(assets)
+        if (assets / "native/live2d").is_dir():
+            env["GB_CUBISM_LIB"] = str(assets / "native")
+        for role in ("gpt", "deepseek"):
+            models = list((assets / role).glob("*.model3.json"))
+            if len(models) == 1:
+                env["GB_MODEL_" + role.upper()] = str(models[0])
+    h = pet.request(args.port, "/health")
+    if h.get("ok") is not True or not h.get("sessionId"):
+        raise ValueError("游戏未连接")
+    session = h["sessionId"]
+    notes = {}
+    events = queue.Queue()
+    offset = args.cues.stat().st_size if args.cues and args.cues.exists() else 0
+    # WPF exits on stdin EOF. Popen otherwise closes stdout first, while
+    # the button reader holds its lock waiting for WPF to exit.
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as child, closing(child.stdin):
+        def send(data):
+            child.stdin.write((json.dumps(data) + "\n").encode())
+            child.stdin.flush()
+
+        def buttons():
+            for line in child.stdout:
+                events.put(json.loads(line))
+
+        threading.Thread(target=buttons, daemon=True).start()
+        send(declaration)
+        for item in pet.agent(session, args.slot, lambda: True, args.port, notes):
+            if child.poll() is not None:
+                break
+            if item:
+                send(item)
+            while not events.empty():
+                button = events.get_nowait()
+                if button.get("action") == "resolve":
+                    pet.handle_resolution(args.port, session, args.slot, button, send)
+                else:
+                    try:
+                        control(args.port, session, args.slot, args.host, button["action"])
+                    except (OSError, ValueError, RuntimeError):
+                        send(dict(source="NOTICE", speech="切换失败，请核对存档、待确认动作及接管来源。"))
+            if args.cues and args.cues.is_file():
+                with args.cues.open("rb") as stream:
+                    stream.seek(offset if args.cues.stat().st_size >= offset else 0)
+                    for _ in range(32):
+                        line = stream.readline(4096)
+                        if not line.endswith(b"\n") and len(line) < 4096:
+                            break
+                        offset = stream.tell()
+                        event = cue(line, session, notes)
+                        if event:
+                            send(event)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", required=True, choices=pet.HOSTS)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--slot", required=True)
+    parser.add_argument("--port", type=int, default=18765)
+    parser.add_argument("--asset-dir", type=Path)
+    parser.add_argument("--cues", type=Path, help="Optional append-only UTF-8 JSONL")
+    args = parser.parse_args()
+    if not re.fullmatch("Save[1-9][0-9]*", args.slot) or not 1 <= args.port <= 65535:
+        parser.error("Invalid slot or port")
+    launch(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -155,9 +155,10 @@ export async function apply(ctx, config) {
     clearTimeout(timer)
   }
   for (const tool of definitions) {
+    const timeoutMs = tool.name === 'bridge_act_batch' ? 20 * 75000 : 75000
     ctx.tools.register({
       name: tool.name, description: tool.description, parameters: tool.parameters,
-      timeoutMs: tool.name === 'bridge_act_batch' ? 20 * 75000 : 75000,
+      timeoutMs,
       output: { schema: { type: 'object' }, render: (_, value) => [{ type: 'text', text: JSON.stringify(value) }] },
       async execute(args, exec) {
         if (!exec.agent?.id || exec.signal?.aborted) throw new Error('Active DSH session required')
@@ -165,7 +166,17 @@ export async function apply(ctx, config) {
         if (exec.signal?.aborted) throw new Error('DSH request cancelled')
         if (pending.size && ['bridge_act', 'bridge_act_batch'].includes(tool.name)) throw new Error('Bridge busy. Wait and observe again.')
         const model = exec.agent.model?.current?.()?.model
-        return request({ agent: exec.agent.id, model, tool: tool.name, args })
+        // A host deadline alone leaves the pipe and pending write lease alive.
+        const ms = config.requestTimeoutMs
+        const deadline = setTimeout(() => {
+          close()
+          warn('Worker request timed out: ' + tool.name)
+        }, Number.isFinite(ms) && ms > 0 ? ms : timeoutMs)
+        try {
+          return await request({ agent: exec.agent.id, model, tool: tool.name, args })
+        } finally {
+          clearTimeout(deadline)
+        }
       }
     })
   }

@@ -134,6 +134,8 @@ class Pet:
             for item in stream:
                 if not self.process or self.process.poll() is not None:
                     break
+                if item and item["source"] == "STEP" and self.events is not None:
+                    self.send(item)
                 if item and item["source"] == "PILOT":
                     if self.events is not None and item["mode"] in ("offline","draining","human"):
                         self.epoch += 1
@@ -150,6 +152,9 @@ class Pet:
                 self.acks.put(msg)
                 continue
             self.epoch += 1
+            if msg.get("action") == "resolve":
+                self.api.handle_resolution(self.port, self.session, self.slot, msg, self.send)
+                continue
             self.events.put({"button": msg, "session": self.session})
 
     def attach(self, health, model):
@@ -174,7 +179,12 @@ class Pet:
         if self.session != health["sessionId"]:
             raise ValueError("Game session changed. Reconnect the plugin.")
         if role != self.role:
-            self.send(dict(source="IDENTITY", mode=role))
+            if self.events is not None:
+                from bridge_control.journal import ActionJournal
+                self.send(self.api.declaration("dsh", model, integrated=True,
+                                               resolve=bool(self.slot and hasattr(ActionJournal, "step_failure"))))
+            else:
+                self.send(dict(source="IDENTITY", mode=role))
             self.role = role
 
     def close(self):
@@ -279,7 +289,10 @@ async def run(options):
                 rejected = (check.get("verifiedNotStarted") is True and receipt.get("status") == "REJECTED"
                             and receipt.get("ok") is False and receipt.get("commandId") == last_action)
                 if check["httpStatus"] != 200 or not (succeeded or rejected):
-                    raise ValueError("上个动作待核实，未续玩")
+                    from bridge_control.journal import ActionJournal
+                    journal = ActionJournal(game, options.play_slot)
+                    if not hasattr(journal, "resolution") or not journal.resolution(last_action):
+                        raise ValueError("上个动作待核实，未续玩")
             # Recheck after potentially slow snapshot and receipt reads.
             h = await call("bridge_health", {})
             if (h.get("sessionId") != game or h.get("humanControl") is not True

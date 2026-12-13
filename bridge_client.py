@@ -64,7 +64,7 @@ def _command_http_timeout_s(command_type: str, timeout_ms: Optional[int]) -> flo
             # Azar's final play can consume the 30 s cap. Program Master
             # may add 12 s to a witnessed turn, fixed ability or item use.
             settle_ms = {"play_card": 30_000, "end_turn": 27_000, "use_fixed_ability": 20_000,
-                         "use_battle_item": 20_000}.get(command_type, 8_000)
+                         "use_battle_item": 20_000, "exchange_card": 15_000}.get(command_type, 8_000)
         # The trigger dispatch and the final sample can each take 4 s. The
         # last poll may also sleep just before the settlement deadline.
         server_ms = settle_ms + 8_000 + 100
@@ -235,6 +235,8 @@ class GameBridgeClient:
         observed_state_version: Optional[str] = None,
         expected_session_id: Optional[str] = None,
         expected_grant_id: Optional[str] = None,
+        expected_resolution_epoch: Optional[int] = None,
+        step_context: Optional[dict] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         cid = command_id or f"cmd-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
         # Single Authorization Object: construct and freeze the exact final HTTP request FIRST,
@@ -282,7 +284,7 @@ class GameBridgeClient:
                 self._observe_health(200, health)
                 expected_session_id = grant["sessionId"]
             return self._submit_prepared(req_body, req_bytes, expected_session_id, observed_state_version,
-                                         approval_id, approval_brief, http_timeout_s, grant, connection, req_path)
+                                         approval_id, approval_brief, http_timeout_s, grant, connection, req_path, expected_resolution_epoch, step_context)
 
     @staticmethod
     def _not_sent(cid, command_type):
@@ -290,7 +292,7 @@ class GameBridgeClient:
                      "executionStage": "NOT_STARTED", "errorCode": "TRANSPORT_NOT_SENT", "retryable": False}
 
     def _submit_prepared(self, req_body, req_bytes, expected_session_id, observed_state_version,
-                         approval_id, approval_brief, http_timeout_s, grant, connection, req_path):
+                         approval_id, approval_brief, http_timeout_s, grant, connection, req_path, expected_resolution_epoch, step_context):
         cid, command_type = req_body["commandId"], req_body["commandType"]
         timeout_ms = req_body.get("timeoutMs")
         expected_battle_id = req_body["expectedBattleId"]
@@ -356,7 +358,7 @@ class GameBridgeClient:
 
                 # Health and TCP setup cannot dispatch a command. Commit the
                 # reservation only now, before any action bytes can be written.
-                if not self.governance.reserve_action(scope, cid, lease_token, draw_binding):
+                if not self.governance.reserve_action(scope, cid, lease_token, draw_binding, expected_resolution_epoch, step_context):
                     return 403, {"ok": False, "commandId": cid, "commandType": command_type,
                                  "status": "REJECTED", "errorCode": "RECONCILIATION_REQUIRED"
                                  if self.governance.pending_unknown_command_ids else "COMMAND_ID_ALREADY_USED"}

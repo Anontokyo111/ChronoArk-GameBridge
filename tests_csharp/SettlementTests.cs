@@ -168,6 +168,65 @@ public static partial class CommandExecutorDynamicTests
         }
     }
 
+    private static WorldSnapshotDto RewardCancelSnapshot(bool open)
+    {
+        var snap = new WorldSnapshotDto { sceneMode = "reward", sessionId = "same", endgameInputInstance = 12,
+            rewardDetail = new RewardStateDto { itemCount = 1, cancelConfirmOpen = open,
+                items = { new WorldItemDto { index = 4, key = "box", stackCount = 1 } } } };
+        if (open) WorldStateReader.PublishRewardCancel(snap, true, true);
+        snap.stateHash = WorldStateReader.ComputeWorldStateHash(snap);
+        return snap;
+    }
+
+    private static void TestRewardCancelDecision()
+    {
+        var snap = RewardCancelSnapshot(true);
+        var actions = snap.availableWorldActions;
+        Assert(actions.Count == 2 && actions[0].commandType == "world_cancel_ui" &&
+            actions[1].commandType == "reward_close" &&
+            (string)actions[1].payload["mode"] == WorldActionExecutor.AbandonRewards, "only two native choices");
+        var req = new CommandRequest { expectedStateHash = snap.stateHash, payload = new CommandPayload() };
+        foreach (string cmd in new[] { "reward_close", "reward_claim_all", "reward_claim_item", "discard_inventory_item" })
+        {
+            req.commandType = cmd;
+            Assert(!WorldActionExecutor.CanResolveRewardCancel(snap, req), "no implicit abandon or covered input " + cmd);
+        }
+        req.commandType = "world_cancel_ui";
+        Assert(WorldActionExecutor.CanResolveRewardCancel(snap, req), "back keeps loot");
+        req.commandType = "reward_close";
+        req.payload.mode = WorldActionExecutor.AbandonRewards;
+        Assert(WorldActionExecutor.CanResolveRewardCancel(snap, req), "explicit abandon");
+        req.expectedStateHash = null;
+        Assert(!WorldActionExecutor.CanResolveRewardCancel(snap, req), "no unbound abandon");
+        req.expectedStateHash = snap.stateHash;
+        snap.endgameInputInstance++;
+        snap.stateHash = WorldStateReader.ComputeWorldStateHash(snap);
+        Assert(!WorldActionExecutor.CanResolveRewardCancel(snap, req), "identical replacement is stale");
+        actions.Clear();
+        WorldStateReader.PublishRewardCancel(snap, false, false);
+        Assert(actions.Count == 0 && snap.decisionReadiness == "TRANSITIONING", "no speculative buttons");
+    }
+
+    private static void TestRewardCancelTransition()
+    {
+        var before = RewardCancelSnapshot(false);
+        var after = RewardCancelSnapshot(true);
+        Assert(WorldActionExecutor.RewardCancelChanged(before, after) &&
+            WorldActionExecutor.RewardCancelChanged(after, before), "open and dismiss are distinct from closure");
+        Assert(!WorldActionExecutor.RewardCancelChanged(before, before), "no transition");
+        after.endgameInputInstance++;
+        Assert(!WorldActionExecutor.RewardCancelChanged(before, after), "different panel");
+        after.endgameInputInstance--;
+        after.sessionId = "other";
+        Assert(!WorldActionExecutor.RewardCancelChanged(before, after), "different session");
+        after.sessionId = before.sessionId;
+        after.rewardDetail.items[0].stackCount++;
+        Assert(!WorldActionExecutor.RewardCancelChanged(before, after), "quantity changed");
+        after.rewardDetail.items[0].stackCount--;
+        after.rewardDetail.items[0].index++;
+        Assert(!WorldActionExecutor.RewardCancelChanged(before, after), "slot changed");
+    }
+
     private static void TestCreditConfirmation()
     {
         var credit = new WorldItemDto { key = GameDataEditor.GDEItemKeys.Item_Misc_TimeMoney, stackCount = 3 };
@@ -1241,6 +1300,97 @@ public static partial class CommandExecutorDynamicTests
         }
     }
 
+    private static void TestEquipPreSwapListeners()
+    {
+        var sword = Blank<Item_Equip>();
+        var ring = Blank<Item_Equip>();
+        var owner = Blank<EItem.Ilya_Sword_0>();
+        sword.ItemScript = owner;
+        var slots = new List<ItemBase> { sword, null };
+        IP_EquipItem sole;
+        Assert(EquipIteratorObservation.CountListeners(slots, ring, out sole) == 1 &&
+            ReferenceEquals(sole, owner), "Replacing the sword must observe its outgoing listener");
+        var observation = EquipIteratorObservation.ForDispatch(3, ring, slots);
+        Assert(observation != null, "The incoming ring does not own the outgoing sword callback");
+        var routine = owner.ItemEquip(ring);
+        observation.Record(owner, routine, 0, true);
+        slots[0] = ring;
+        observation.SealDispatch();
+        observation.Record(owner, routine, 1, false);
+        Assert(observation.StatusFor(3, ring) == WorldActionExecutor.AsyncEffectStatus.Completed &&
+            observation.StatusFor(3, sword) == WorldActionExecutor.AsyncEffectStatus.UnobservableHandle,
+            "Bind completion to the incoming ring even after removing the listener from the slot");
+        Assert(EquipIteratorObservation.CountListeners(slots, sword, out sole) == 1 &&
+            ReferenceEquals(sole, owner) && EquipIteratorObservation.ForDispatch(3, sword, slots) != null,
+            "An incoming sword is counted once before installation");
+        slots[1] = sword;
+        Assert(EquipIteratorObservation.CountListeners(slots, sword, out sole) == 2 && sole == null &&
+            EquipIteratorObservation.ForDispatch(3, sword, slots) == null,
+            "Even duplicate listener references are two native dispatches");
+        slots[1] = null;
+        Assert(EquipIteratorObservation.CountListeners(slots, null, out sole) == 0 && sole == null,
+            "No listener must keep the synchronous path");
+    }
+
+    private static void TestEquipIteratorBoundCompletion()
+    {
+        object item = new object(), owner = new object(), routine = new object();
+        var observation = new EquipIteratorObservation(3, item, owner);
+        observation.Record(new object(), routine, 0, true);
+        Assert(observation.StatusFor(3, item) == WorldActionExecutor.AsyncEffectStatus.UnobservableHandle,
+            "Another listener cannot start an equip witness");
+        observation.Record(owner, routine, 0, true);
+        observation.SealDispatch();
+        observation.Record(owner, new object(), 1, false);
+        Assert(observation.StatusFor(3, item) == WorldActionExecutor.AsyncEffectStatus.Pending,
+            "An unrelated coroutine ending cannot confirm the listener");
+        observation.Record(owner, routine, 1, false);
+        Assert(observation.StatusFor(3, item) == WorldActionExecutor.AsyncEffectStatus.Completed &&
+            observation.StatusFor(2, item) == WorldActionExecutor.AsyncEffectStatus.UnobservableHandle &&
+            observation.StatusFor(3, new object()) == WorldActionExecutor.AsyncEffectStatus.UnobservableHandle,
+            "Completion belongs to the same character, item and iterator only");
+        foreach (int state in new[] { -1, 0, 2 })
+        {
+            var stale = new EquipIteratorObservation(3, item, owner);
+            stale.Record(owner, routine, 0, true);
+            stale.SealDispatch();
+            stale.Record(owner, routine, state, false);
+            Assert(stale.StatusFor(3, item) == WorldActionExecutor.AsyncEffectStatus.Faulted,
+                "A disposed or mismatched resume must not clear the equipment lock");
+        }
+    }
+
+    private static void TestOvenBoundReward()
+    {
+        var oven = new RE_GoldenOven();
+        var items = new List<ItemBase> { null };
+        Assert(!WorldStateReader.EventOwnsReward(oven, items), "An empty window is not oven delivery");
+        items.Add(Blank<ItemBase>());
+        Assert(WorldStateReader.EventOwnsReward(oven, items), "An oven preview must not hide the real reward");
+        string bread = GameDataEditor.GDEItemKeys.Item_Consume_Bread;
+        string golden = GameDataEditor.GDEItemKeys.Item_Consume_GoldenBread;
+        Assert(WorldActionExecutor.OvenDeliveryMatches(true, 4, 1, golden, 1) &&
+            WorldActionExecutor.OvenDeliveryMatches(false, 4, 4, bread, 2), "Both oven options have exact results");
+        Assert(!WorldActionExecutor.OvenDeliveryMatches(true, 4, 4, golden, 1) &&
+            !WorldActionExecutor.OvenDeliveryMatches(true, 4, 1, bread, 1) &&
+            !WorldActionExecutor.OvenDeliveryMatches(true, 4, 1, golden, 2) &&
+            !WorldActionExecutor.OvenDeliveryMatches(false, 4, 1, bread, 2),
+            "Do not infer delivery from a changed event description, wrong cost, reward type or stack");
+    }
+
+    private static void TestFountainRewardOverEvent()
+    {
+        var fountain = new RE_FountainOblivion();
+        var items = new List<ItemBase> { null };
+        Assert(!WorldStateReader.EventOwnsReward(fountain, null) &&
+            !WorldStateReader.EventOwnsReward(fountain, items), "No reward before the fountain has populated its panel");
+        items.Add(new Item_Passive());
+        Assert(WorldStateReader.EventOwnsReward(fountain, items), "A chosen relic must cover the completed fountain");
+        Assert(!WorldStateReader.EventOwnsReward(new RE_Casinoroulette(), items),
+            "An unrelated event must not acquire priority from the fountain exception");
+        Assert(WorldStateReader.EventOwnsReward(new RE_KeyVending(), null), "Preserve vending result behavior");
+    }
+
     private static void TestStagedItemEventOptions()
     {
         var empty = new List<ItemBase> { null };
@@ -1505,17 +1655,20 @@ public static partial class CommandExecutorDynamicTests
         }
     }
 
-    private static void TestFrameCollision(bool zeroProgress, bool entersBattle = false)
+    private static void TestFrameCollision(bool zeroProgress, bool entersBattle = false, bool interact = false)
     {
         var job = new WorldActionExecutor.LocomotionJob(3000, true);
         int x = zeroProgress ? 1 : 2;
         job.ReadStoppedGrid = () => Tuple.Create(x, 4);
-        using (var h = new WorldFrameHarness("overworld_move_tile", before =>
+        using (var h = new WorldFrameHarness(interact ? "overworld_interact_tile" : "overworld_move_tile", before =>
         {
             var trigger = WorldActionExecutor.WorldTriggerResult.WithLocomotion(before, job);
             trigger.frameSignal = () => Tuple.Create(job.PathStopReason, entersBattle && x == 3);
             trigger.customSettleEvaluator = (after, deadline) => WorldActionExecutor.EvaluatePathMove(after, deadline,
                 true, 3, 4, job.PathStopReason, job.PathDistance, job.Detail);
+            if (interact)
+                trigger.customSettleEvaluator = (after, deadline) => WorldActionExecutor.EvaluateBoundEventOpening(
+                    after, false, false, false, false, false, deadline, job.Detail, true);
             return trigger;
         }))
         {
@@ -1527,6 +1680,7 @@ public static partial class CommandExecutorDynamicTests
             job.Complete(!zeroProgress, false, "stopReason=BLOCKED_BY_COLLISION",
                 zeroProgress ? "PATH_BLOCKED_BY_COLLISION" : null, zeroProgress ? 409 : 200);
             h.Snapshot = FrameSnapshot("overworld", x);
+            h.Snapshot.sequence = 2;
             h.Tick(3, 4110);
             if (entersBattle)
             {
@@ -1544,6 +1698,10 @@ public static partial class CommandExecutorDynamicTests
             Assert(h.Captures == 2 && h.Commands.IsActionInFlight, "wait for the stopped grid to stabilize");
             h.Tick(5, 4361);
             var receipt = h.Receipt();
+            if (interact)
+                Assert(receipt.verification.provenFacts.Contains("target_interaction_not_invoked") &&
+                    receipt.verification.provenFacts.Contains("BLOCKED_BY_COLLISION") &&
+                    receipt.verification.retryPolicy == "REOBSERVE_AND_DECIDE", "no event dispatched");
             Assert(h.HttpStatus == 409 && h.Captures == 3 && receipt.worldSnapshot.overworld.playerX == x &&
                 (zeroProgress ? receipt.errorCode == "PATH_BLOCKED_BY_COLLISION" :
                     receipt.errorCode == "LOCOMOTION_TARGET_NOT_REACHED" &&
@@ -3046,6 +3204,10 @@ public static partial class CommandExecutorDynamicTests
         Run("Frame_TileEventUsesSameBoundChooser", () => TestFrameEventOpening("overworld_interact_tile", false));
         Run("Frame_UnrelatedEventChooserExpiresUnknown", () => TestFrameEventOpening("overworld_interact_nearby", true));
         Run("Frame_EmptyMysticJarOptionIsDisabledAndRejectedBeforeNativeClick", TestEmptyJarOption);
+        Run("Equip_PreSwapListeners", TestEquipPreSwapListeners);
+        Run("Equip_IteratorBoundCompletion", TestEquipIteratorBoundCompletion);
+        Run("Event_FountainRewardOverEvent", TestFountainRewardOverEvent);
+        Run("Event_OvenBoundReward", TestOvenBoundReward);
         Run("Event_OnlySlotDependentNativeButtonsAreBlocked", TestStagedItemEventOptions);
         Run("Event_LockedEquipmentCannotStage", TestLockedEventEquipment);
         Run("Event_EquipmentPreflightRespectsIdentification", TestEquipmentEventIdentification);
@@ -3054,6 +3216,7 @@ public static partial class CommandExecutorDynamicTests
         Run("Frame_EventChooseSettlesAfterOptionTransition", () => TestFrameRandomEvent(false));
         Run("Frame_EventCloseSettlesAfterWindowCloses", () => TestFrameRandomEvent(true));
         Run("Frame_EventOptionNoOpReturnsUnverifiedAtDeadline", () => TestFrameRandomEvent(false, true));
+        Run("Frame_CollisionBeforeTileEventDispatch", () => TestFrameCollision(false, interact: true));
         Run("Frame_CollisionSettlesShortOfTarget", () => TestFrameCollision(false));
         Run("Frame_CollisionSettlesBattleBeforeGridStabilizes", () => TestFrameCollision(false, true));
         Run("Frame_ZeroProgressCollisionIsRejectedWithSettledTile", () => TestFrameCollision(true));
@@ -3324,6 +3487,8 @@ public static partial class CommandExecutorDynamicTests
         Run("FieldWalkWindows_KeepAllInterruptionTypes", TestFieldWalkWindows);
         Run("Reward_ScriptedHandoffRequiresSameContainerAndBattle", TestRewardHandoff);
         Run("Reward_CreditWindowOnlyPublishesOneBoundConfirm", TestCreditConfirmation);
+        Run("Reward_CancelDecisionOwnsInput", TestRewardCancelDecision);
+        Run("Reward_CancelTransitionRequiresSamePanelAndLoot", TestRewardCancelTransition);
         Run("Reward_NoClaimsBehindOtherWindows", TestObscuredReward);
         Run("CharacterSheet_MinimapFadePreservesOnlyTheSheetBinding", () =>
         {

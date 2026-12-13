@@ -2,6 +2,10 @@ using System;
 using System.IO;
 using UnityEngine;
 
+#if DEV_QA_AUTO_GRANT
+[assembly: System.Reflection.AssemblyDescription("DEV_QA_AUTO_GRANT")]
+#endif
+
 namespace ChronoArkGameBridge
 {
     // One local Windows user is the trust boundary. No credential is exposed via HTTP.
@@ -82,6 +86,20 @@ namespace ChronoArkGameBridge
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
+
+#if DEV_QA_AUTO_GRANT
+        // Once per instance. F8 revocation and slot changes must stay effective.
+        private bool attempted;
+        internal void TryQaGrant(ActiveSaveSlotDto active)
+        {
+            if (attempted || Slot != null || prompt != null || active == null ||
+                active.slotName != QaBinding.Slot || active.index < 0 ||
+                active.slotName != "Save" + (active.index + 1)) return;
+            attempted = true;
+            try { Grant(active); }
+            catch (Exception ex) { Revoke(); Debug.LogWarning("[GameBridge] " + ex.Message); }
+        }
+#endif
 
         internal void Tick()
         {

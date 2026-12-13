@@ -120,6 +120,7 @@ AUTO_ACTION_TYPES: Set[str] = {
     "mode_select",
     "pre_run_toggle_char",
     "pre_run_random_select",
+    "pre_run_set_difficulty",
     "pre_run_toggle_difficulty",
     "pre_run_toggle_mode",
     "pre_run_start",

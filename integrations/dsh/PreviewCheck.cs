@@ -32,6 +32,34 @@ partial class Preview {
   Assert(Get<Border>("panel").Visibility==Visibility.Visible);
   typeof(DesktopPet).GetField("hover",flags).SetValue(w,false);
   w.Show();
+  foreach(var name in new[]{"Codex","Antigravity","MCP"}){
+   Send(new Cue{source="HOST",host=new HostInfo{id=name.ToLowerInvariant(),displayName=name},
+        model=new ModelInfo{family="gemini"},capabilities=new Capabilities{takeover=true,resolveUnknown=true}});
+   Send(new Cue{source="PILOT",mode="unbound"});
+   Assert(Get<TextBlock>("state").Text=="等待 "+name+" 观察游戏");
+   Send(new Cue{source="PILOT",mode="human",slot="Save3"});
+   Assert(Get<Button>("pilot").IsEnabled && Get<Button>("submit").Visibility==Visibility.Collapsed);
+   Assert(Get<TextBlock>("hint").Text=="请回到当前会话继续对话");
+   Assert(!Get<Button>("submit").Content.ToString().Contains("DSH"));
+  }
+  var step=new Cue{source="STEP",commandId="cmd",unknown=true,summary="Stage1_1 大地图 · 使用技能书",errorCode="TIMEOUT"};
+  Send(step);
+  Assert(Get<Window>("help").IsVisible && !Get<StackPanel>("decisions").IsEnabled);
+  step.canResolve=true;Send(step);
+  Assert(Get<StackPanel>("decisions").IsEnabled && Get<TextBlock>("detail").Text.Contains(step.summary));
+  Assert(!Get<Button>("pilot").IsEnabled);
+  Click("pause");Assert(!Get<Window>("help").IsVisible && !Get<Button>("pilot").IsEnabled);
+  Click("reopen");
+  foreach(Button b in Get<StackPanel>("decisions").Children){
+   b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+   Assert(!b.IsEnabled);
+   Send(new Cue{source="RESOLUTION_FAILED",commandId="cmd"});
+   Assert(b.IsEnabled);
+  }
+  Send(new Cue{source="STEP"});
+  Send(new Cue{source="HOST",host=new HostInfo{id="dsh",displayName="DSH"},
+       capabilities=new Capabilities{ask=true,resume=true,takeover=true,resolveUnknown=true}});
+  Assert(Get<Button>("submit").Content.ToString()=="发送到当前 DSH 会话");
   Send(new Cue{source="PILOT",mode="agent",slot="Save3"});
   Send(new Cue{source="AVATAR",speech="这回合我想先留一点法力，等你看完再出牌。",expression="happy",motion="wave"});
   Capture("bridge");

@@ -4,6 +4,11 @@ import re
 from zipfile import ZipFile, ZIP_DEFLATED
 import sys
 
+if __package__:
+    from .package_companion import PET
+else:
+    from package_companion import PET
+
 ROOT = Path(__file__).resolve().parents[1]
 ANTIGRAVITY = ("tools/antigravity_setup.py", "integrations/antigravity/plugin.json",
                "integrations/antigravity/README.md", "integrations/antigravity/check.py",
@@ -16,10 +21,15 @@ APP = ("bridge_mcp","agent_view","agent_observation","bridge_client","governance
 def build(path):
     files = {f"app/{name}.py": ROOT/(name+".py") for name in APP}
     files.update({"app/"+name: ROOT/name for name in ANTIGRAVITY})
+    for name in PET:
+        files["app/integrations/dsh/"+name] = ROOT/"integrations/dsh"/name
+    files["app/tools/companion_pet.py"] = ROOT/"tools/companion_pet.py"
     for module in ("__init__", "approvals", "feedback", "journal", "mcp_protocol", "policy", "recovery", "outcomes", "reconciliation", "requests", "results", "settlement", "transport"):
         name = "bridge_control/"+module+".py"
         files["app/"+name] = ROOT/name
-    files.update({"app/tools/check_mcp.py": ROOT/"tools/check_mcp.py",
+    files.update({"app/tools/resolve_unknown.py": ROOT/"tools/resolve_unknown.py",
+                  "app/docs/LIVE_BUG_REGISTRY.md": ROOT/"docs/LIVE_BUG_REGISTRY.md",
+                  "app/tools/check_mcp.py": ROOT/"tools/check_mcp.py",
                   "setup_connect.py": ROOT/"tools/setup_connect.py",
                   "requirements-connect-win311.txt": ROOT/"requirements-connect-win311.txt",
                   "README.md": ROOT/"release/CONNECT.md", "LICENSE": ROOT/"LICENSE"})

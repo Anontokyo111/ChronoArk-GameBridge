@@ -19,7 +19,15 @@ public class Rig { public Layer[] layers; }
 public class Pose { public double lift,squash,tilt,arm,ear,tail,eyes,mouth,dip,sway; }
 public class Track { public string name; public Pose[] frames; }
 public class Library { public int fps; public Track[] tracks; }
+public class HostInfo { public string id,displayName; }
+public class ModelInfo { public string family; }
+public class Capabilities { public bool observe,express,takeover,ask,resume,resolveUnknown; }
 public class Cue {
+    public HostInfo host;
+    public ModelInfo model;
+    public Capabilities capabilities;
+    public string commandId,commandType,sceneLabel,actionLabel,summary,errorCode,errorMessage,note;
+    public bool unknown,canResolve;
     public string session,mode,slot,cueId,questionId;
     // Text rhythm only. No audio, microphone or game events.
     public int[] lips=new int[0];

@@ -350,11 +350,20 @@ namespace ChronoArkGameBridge
         public string costText;
     }
 
+    internal sealed class PreRunDifficultyDto
+    {
+        public string current;
+        public string label;
+        public string[] available;
+        public bool canChange;
+    }
+
     internal sealed class PreRunSelectDto
     {
         public int totalCharacters;
         public int selectedCount;
         public int requiredCount;
+        public PreRunDifficultyDto difficulty;
         public string difficultyText;
         public bool canStart;
         public List<PreRunCharacterDto> characters = new List<PreRunCharacterDto>();

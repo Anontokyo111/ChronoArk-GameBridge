@@ -180,6 +180,8 @@ namespace ChronoArkGameBridge
                     return ExecMidasConvert(before, ui, chosenBtn, expectedStateHash);
                 if (ui.MainScript is RE_KeyVending && chosenBtn == ui.ButtonList[0])
                     return ExecKeyVendingPurchase(before, ui, chosenBtn, expectedStateHash);
+                if (ui.MainScript is RE_GoldenOven)
+                    return ExecOvenChoice(before, ui, chosenBtn, expectedStateHash);
                 TempSaveData run = PlayData.TSavedata;
                 bool opensInquisitionDialogue = optionIndex == 0 && ui.MainScript is RE_TheInquisition &&
                     run != null && !run.BossClear && SaveManager.NowData != null &&
@@ -282,6 +284,48 @@ namespace ChronoArkGameBridge
         private static object EventItemView(WorldItemDto item)
         {
             return Tuple.Create(item.index, item.key, item.stackCount);
+        }
+
+        internal static bool OvenDeliveryMatches(bool golden, int breadBefore, int breadAfter,
+            string rewardKey, int rewardCount)
+        {
+            if (breadBefore < 0 || breadAfter < 0 || string.IsNullOrEmpty(rewardKey)) return false;
+            return golden
+                ? breadBefore - breadAfter == 3 && rewardCount == 1 && rewardKey == GDEItemKeys.Item_Consume_GoldenBread
+                : breadBefore == breadAfter && rewardCount == 2 && rewardKey == GDEItemKeys.Item_Consume_Bread;
+        }
+
+        private static WorldTriggerResult ExecOvenChoice(WorldSnapshotDto before, RandomEventUI ui,
+            Button chosen, string expectedStateHash)
+        {
+            var run = PlayData.TSavedata;
+            var bag = PartyInventory.InvenM;
+            var script = ui.MainScript;
+            var source = ui.MainEventObject;
+            int index = ui.ButtonList.IndexOf(chosen);
+            if (index < 0 || index > 1 || before.sceneMode != "event" || run == null || bag == null ||
+                source == null || !WorldStateReader.IsValidStateHash(expectedStateHash) ||
+                !string.Equals(before.stateHash, expectedStateHash, StringComparison.Ordinal) ||
+                WorldStateReader.FindActive<RewardInven>() != null)
+                return WorldTriggerResult.Reject(409, "OVEN_UNAVAILABLE", "Refresh the active oven before baking.", before);
+            int bread = bag.FindItem(GDEItemKeys.Item_Consume_Bread);
+            if (index == 1 && bread < 3) return RejectEventOption(before, "EVENT_BREAD_REQUIRED");
+            try { chosen.onClick.Invoke(); }
+            catch (Exception ex) { return CampCallFault(before, "OVEN_REWARD_UNVERIFIED", ex); }
+
+            var opened = WorldStateReader.FindActive<RewardInven>();
+            return VerifyTransition(before, "RE_GoldenOven.UseButton" + (index + 1), "OVEN_REWARD_READY",
+                "OVEN_REWARD_UNVERIFIED", "IRREVERSIBLE", "DO_NOT_RETRY_SAME_INTENT", latest =>
+                {
+                    if (latest.sessionId != before.sessionId || latest.sceneMode != "reward" || opened == null ||
+                        !ReferenceEquals(opened, WorldStateReader.FindActive<RewardInven>()) ||
+                        !ReferenceEquals(PlayData.TSavedata, run) || !ReferenceEquals(PartyInventory.InvenM, bag) ||
+                        ui == null || source == null || !ReferenceEquals(ui.MainEventObject, source) ||
+                        !ReferenceEquals(ui.MainScript, script)) return false;
+                    var items = CampAnvilActions.ReadOutcomeItems(latest);
+                    return items != null && items.Count == 1 && OvenDeliveryMatches(index == 1, bread,
+                        bag.FindItem(GDEItemKeys.Item_Consume_Bread), items[0].itemkey, items[0].StackCount);
+                }, new List<string> { index == 1 ? "three_bread_for_one_golden" : "two_bread_reward", "bound_oven_reward" });
         }
 
         private static WorldTriggerResult ExecKeyVendingPurchase(WorldSnapshotDto before, RandomEventUI ui,

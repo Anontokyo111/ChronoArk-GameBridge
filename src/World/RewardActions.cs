@@ -428,14 +428,68 @@ namespace ChronoArkGameBridge
                 "REWARD_ITEM_CLAIM_UNVERIFIED");
         }
 
-        private WorldTriggerResult ExecRewardClose(WorldSnapshotDto before)
+        internal const string AbandonRewards = "abandon_remaining";
+
+        internal static bool CanResolveRewardCancel(WorldSnapshotDto before, CommandRequest request)
         {
-            RewardInven ui = WorldStateReader.FindActive<RewardInven>();
-            if (ui == null) return WorldTriggerResult.Reject(409, "REWARD_NOT_ACTIVE", "RewardInven is not active.", before);
-            ui.Delete();
-            return VerifyTransition(before, "RewardInven.Delete", "REWARD_CLOSED", "REWARD_CLOSE_UNVERIFIED",
-                "REVERSIBLE", "REOBSERVE_AND_DECIDE",
-                latest => !WindowActive(ui) && latest.sceneMode != "reward",
+            string mode = request.payload == null ? null : request.payload.mode;
+            return before.sceneMode == "reward" && before.rewardDetail != null &&
+                before.rewardDetail.cancelConfirmOpen && before.rewardDetail.confirmOnly != true &&
+                before.endgameInputInstance != 0 && WorldStateReader.IsValidStateHash(request.expectedStateHash) &&
+                request.expectedStateHash == before.stateHash &&
+                ((request.commandType == "world_cancel_ui" && string.IsNullOrEmpty(mode)) ||
+                 (request.commandType == "reward_close" && mode == AbandonRewards && before.rewardDetail.itemCount > 0)) &&
+                before.availableWorldActions.Exists(a => a != null && a.enabled && a.commandType == request.commandType);
+        }
+
+        internal static bool RewardCancelChanged(WorldSnapshotDto before, WorldSnapshotDto latest)
+        {
+            var prev = before.rewardDetail;
+            var next = latest.rewardDetail;
+            return latest.sceneMode == "reward" && before.endgameInputInstance != 0 &&
+                latest.endgameInputInstance == before.endgameInputInstance &&
+                !string.IsNullOrEmpty(before.sessionId) && before.sessionId == latest.sessionId &&
+                next != null && next.confirmOnly != true && prev.cancelConfirmOpen != next.cancelConfirmOpen &&
+                prev.itemCount > 0 && prev.itemCount == next.itemCount && prev.items.Count == prev.itemCount &&
+                next.items.Count == next.itemCount && prev.items.Zip(next.items, (a, b) =>
+                    a != null && b != null && a.index == b.index && a.key == b.key &&
+                    a.stackCount == b.stackCount && a.stackCount > 0).All(same => same);
+        }
+
+        private WorldTriggerResult ExecRewardClose(WorldSnapshotDto before, bool abandon = false)
+        {
+            RewardInven ui = SingleActiveReward();
+            var reward = before.rewardDetail;
+            if (ui == null || reward == null || ui.GetInstanceID() != before.endgameInputInstance ||
+                ui.CancelWindow == null || ui.CancelWindow.activeSelf != reward.cancelConfirmOpen ||
+                ui.MyInven == null || ui.MyInven.InventoryItems == null || !ui.GetThisActive_NonUI ||
+                ui.MyInven.InventoryItems.Count(x => x != null) != reward.itemCount)
+                return WorldTriggerResult.Reject(409, "REWARD_NOT_ACTIVE", "Reward owner or items changed.", before);
+
+            var inventory = ui.MyInven;
+            var items = inventory.InventoryItems.ToArray();
+            if (reward.cancelConfirmOpen)
+            {
+                var button = WorldStateReader.RewardCancelButton(ui, abandon);
+                if (button == null)
+                    return WorldTriggerResult.Reject(409, "REWARD_CONFIRM_CHANGED", "Confirmation changed.", before);
+                button.onClick.Invoke();
+            }
+            else ui.Delete();
+
+            if (!abandon && reward.itemCount > 0)
+                return VerifyTransition(before, "RewardInven.Delete",
+                    reward.cancelConfirmOpen ? "REWARD_CONFIRM_DISMISSED" : "REWARD_CONFIRM_OPENED",
+                    "REWARD_CONFIRM_UNVERIFIED", "REVERSIBLE", "REOBSERVE_AND_DECIDE",
+                    latest => RewardCancelChanged(before, latest) && ReferenceEquals(SingleActiveReward(), ui) &&
+                        ReferenceEquals(ui.MyInven, inventory) && inventory.InventoryItems != null &&
+                        inventory.InventoryItems.Count == items.Length &&
+                        items.Zip(inventory.InventoryItems, (a, b) => ReferenceEquals(a, b)).All(same => same));
+
+            return VerifyTransition(before, abandon ? "RewardCancel.SelfDestroy" : "RewardInven.Delete",
+                abandon ? "REWARD_ABANDONED" : "REWARD_CLOSED", "REWARD_CLOSE_UNVERIFIED",
+                abandon ? "IRREVERSIBLE" : "REVERSIBLE", abandon ? "DO_NOT_RETRY_SAME_INTENT" : "REOBSERVE_AND_DECIDE",
+                latest => !WindowActive(ui) && latest.sceneMode != "reward" && latest.sessionId == before.sessionId,
                 new List<string> { "ui_closed:RewardInven" });
         }
     }

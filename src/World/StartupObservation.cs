@@ -109,6 +109,7 @@ namespace ChronoArkGameBridge
                 totalCharacters = ui.CharButtons != null ? ui.CharButtons.Count : 0,
                 selectedCount = filledSlots,
                 requiredCount = 2,
+                difficulty = ReadDifficulty(ui),
                 difficultyText = ui.DifficultyDesc != null ? Clean(ui.DifficultyDesc.text) : null,
                 canStart = ui.ApplyOn || filledSlots >= 2
             };
@@ -217,9 +218,42 @@ namespace ChronoArkGameBridge
             };
         }
 
-        private static void PopulatePreRunActions(WorldSnapshotDto snap)
+        internal static PreRunDifficultyDto DescribeDifficulty(int value, int selectNum, bool enabled)
+        {
+            string current = value == 0 ? "normal" : value == 2 ? "expert" : null;
+            return new PreRunDifficultyDto {
+                current = current, label = value == 0 ? "Normal" : value == 2 ? "Expert" : null,
+                available = current == null ? new string[0] : new[] { "normal", "expert" },
+                canChange = current != null && selectNum != 4 && enabled
+            };
+        }
+
+        private static readonly System.Reflection.FieldInfo SelectCount =
+            typeof(CharSelectMainUIV2).GetField("SelectNum", System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+
+        internal static PreRunDifficultyDto ReadDifficulty(CharSelectMainUIV2 ui)
+        {
+            var save = SaveManager.NowData;
+            var obj = ui.DifficultyObj;
+            var button = obj != null ? obj.GetComponentInParent<Button>() : null;
+            return DescribeDifficulty(save == null ? -1 : save.GameOptions.Difficulty,
+                SelectCount == null ? 4 : (int)SelectCount.GetValue(ui),
+                ui.isActiveAndEnabled && !ui.Destoryed && obj != null && obj.activeInHierarchy &&
+                ui.DifficultyIcon != null && ui.DifficultyDesc != null && obj.GetComponent<SimpleTooltip>() != null &&
+                (button == null || button.isActiveAndEnabled && button.IsInteractable()));
+        }
+
+        internal static void PopulatePreRunActions(WorldSnapshotDto snap)
         {
             if (snap.preRun == null) return;
+            var difficulty = snap.preRun.difficulty;
+            if (difficulty != null && difficulty.canChange)
+                foreach (string target in difficulty.available)
+                    if (target != difficulty.current)
+                        snap.availableWorldActions.Add(MakeAction("pre_run_set_difficulty",
+                            target == "normal" ? "Normal" : "Expert", "Set expedition difficulty",
+                            new Dictionary<string, object> { { "difficulty", target } }));
             for (int i = 0; i < snap.preRun.characters.Count; i++)
             {
                 var ch = snap.preRun.characters[i];

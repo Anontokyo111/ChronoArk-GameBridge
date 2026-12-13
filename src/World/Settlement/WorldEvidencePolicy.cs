@@ -10,6 +10,7 @@ namespace ChronoArkGameBridge
         private static readonly Dictionary<string, string[]> Direct =
             new Dictionary<string, string[]>(StringComparer.Ordinal)
         {
+            { "pre_run_set_difficulty", new[] { "PRE_RUN_DIFFICULTY_CHANGED", "ALREADY_SATISFIED" } },
             { "camp_item_select", new[] { "CAMP_ITEM_CONSUMED" } },
             { "discard_inventory_item", new[] { "INVENTORY_ITEM_DISCARDED" } },
             { "reward_claim_item", new[] { "REWARD_ITEM_CLAIMED", "ANVIL_RELIC_DELIVERED" } },

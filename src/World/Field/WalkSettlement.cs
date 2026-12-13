@@ -327,7 +327,7 @@ namespace ChronoArkGameBridge
 
         internal static CustomSettleDecision EvaluateDeadlineWalk(WorldSnapshotDto before, WorldSnapshotDto latest,
             bool timedOut, bool settled, bool sameField, int targetX, int targetY, float distance, string detail,
-            bool interactionPending = false)
+            bool interactionPending = false, string shortStopReason = null)
         {
             OverworldMapDto start = before == null ? null : before.overworld;
             OverworldMapDto arrived = latest == null ? null : latest.overworld;
@@ -346,22 +346,23 @@ namespace ChronoArkGameBridge
             int finalY = arrived.playerY.Value;
             string tile = "(" + finalX + "," + finalY + ")";
             string mode = interactionPending ? "walk_and_interact" : "walk_path";
+            bool deadline = shortStopReason == null;
             string observed = "movementMode=" + mode + " start=(" + start.playerX.Value + "," + start.playerY.Value + ")" +
-                " observedTile=" + tile + " target=(" + targetX + "," + targetY + ") stopReason=WALK_DEADLINE_REACHED";
+                " observedTile=" + tile + " target=(" + targetX + "," + targetY + ") stopReason=" + (shortStopReason ?? "WALK_DEADLINE_REACHED");
             if (!interactionPending && finalX == targetX && finalY == targetY)
                 return CustomSettleDecision.Succeeded(CommandStatus.Succeeded, "LOCOMOTION_COMPLETED",
                     "Reached the requested map tile " + tile + ".", observed, null, "LOCOMOTION_TILE_REACHED");
 
             bool changedTile = finalX != start.playerX || finalY != start.playerY;
-            var facts = new List<string> { "walk_stop_tile:" + tile, "walk_deadline_reached" };
+            var facts = new List<string> { "walk_stop_tile:" + tile, deadline ? "walk_deadline_reached" : shortStopReason };
             if (interactionPending) facts.Add("target_interaction_not_invoked");
             return new CustomSettleDecision
             {
                 done = true,
                 httpStatusCode = 409,
                 status = CommandStatus.Failed,
-                errorCode = changedTile ? "LOCOMOTION_BUDGET_EXHAUSTED" : "LOCOMOTION_TARGET_NOT_REACHED",
-                message = "Walk deadline reached. Verified stop at " + tile + (interactionPending
+                errorCode = deadline && changedTile ? "LOCOMOTION_BUDGET_EXHAUSTED" : "LOCOMOTION_TARGET_NOT_REACHED",
+                message = (deadline ? "Walk deadline reached." : "Walk stopped short.") + " Verified stop at " + tile + (interactionPending
                     ? " before invoking the requested interaction."
                     : " before reaching the requested tile (" + targetX + "," + targetY + ")."),
                 detail = observed,

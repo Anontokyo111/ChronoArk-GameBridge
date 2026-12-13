@@ -205,7 +205,15 @@ namespace ChronoArkGameBridge
             var foreground = UIManager.NowActiveUI;
             if (buy != null && foreground == buy || store != null && ReferenceEquals(foreground, store)) return true;
             return reward != null && (ReferenceEquals(foreground, reward) || FieldItemEventActions.UsesInputSlot(eventUi) ||
-                eventUi.MainScript is RE_KeyVending);
+                EventOwnsReward(eventUi.MainScript, reward.MyInven != null ? reward.MyInven.InventoryItems : null));
+        }
+
+        // These events remain alive under InventoryManager.Reward. NowActiveUI
+        // can still point at the event even when its options have disappeared.
+        internal static bool EventOwnsReward(RandomEventBaseScript script, List<ItemBase> items)
+        {
+            return script is RE_KeyVending || ((script is RE_FountainOblivion || script is RE_GoldenOven) &&
+                items != null && items.Exists(item => item != null));
         }
     }
 }

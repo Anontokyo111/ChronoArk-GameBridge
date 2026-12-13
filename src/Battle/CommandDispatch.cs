@@ -49,7 +49,8 @@ namespace ChronoArkGameBridge
             bool isEndTurn = command == BattleCommand.EndTurn;
             int preStableMs = isEndTurn ? EndTurnPreStableMs : PlayCardPreStableMs;
             int preStableFrames = isEndTurn ? EndTurnPreStableFrames : PlayCardPreStableFrames;
-            int defaultTimeout = isEndTurn ? DefaultEndTurnTimeoutMs : DefaultPlayCardTimeoutMs;
+            int defaultTimeout = isEndTurn ? DefaultEndTurnTimeoutMs :
+                command == BattleCommand.ExchangeCard ? DefaultExchangeCardTimeoutMs : DefaultPlayCardTimeoutMs;
             int timeoutMs = request.timeoutMs.HasValue
                 ? Math.Max(MinTimeoutMs, Math.Min(MaxTimeoutMs, request.timeoutMs.Value))
                 : defaultTimeout;

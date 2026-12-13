@@ -257,19 +257,10 @@ namespace ChronoArkGameBridge
 
             public int CountAsyncEquipListeners(int charIndex, object incomingEquip)
             {
-                int count = 0;
-                if (IsEquipListAvailable(charIndex))
-                {
-                    var eqList = PlayData.TSavedata.Party[charIndex].Equip;
-                    for (int i = 0; i < eqList.Count; i++)
-                    {
-                        Item_Equip existing = eqList[i] as Item_Equip;
-                        if (existing != null && existing.ItemScript is IP_EquipItem) count++;
-                    }
-                }
-                Item_Equip inc = incomingEquip as Item_Equip;
-                if (inc != null && inc.ItemScript is IP_EquipItem) count++;
-                return count;
+                IP_EquipItem sole;
+                return EquipIteratorObservation.CountListeners(
+                    IsEquipListAvailable(charIndex) ? PlayData.TSavedata.Party[charIndex].Equip : null,
+                    incomingEquip as Item_Equip, out sole);
             }
 
             public bool TryCheckNativeOnDropSlot(int charIndex, object incomingEquip, out bool blocked, out string error)
@@ -310,7 +301,9 @@ namespace ChronoArkGameBridge
                 if (equipInven == null) throw new InvalidOperationException("CharEquipInven unavailable.");
                 ItemBase raw = equipItem as ItemBase;
                 if (raw == null) throw new InvalidOperationException("Item is not ItemBase.");
-                equipInven.AddNewItem(slotIndex, raw);
+                EquipIteratorObservation.Begin(charIndex, raw as Item_Equip, PlayData.TSavedata.Party[charIndex].Equip);
+                try { equipInven.AddNewItem(slotIndex, raw); }
+                finally { EquipIteratorObservation.EndDispatch(); }
             }
 
             public void InvokeNativeInventoryPut(int itemIndex, object item)
@@ -362,19 +355,13 @@ namespace ChronoArkGameBridge
 
             public AsyncEffectObservation ObserveAsyncEquipListeners(int charIndex, object equippedItem)
             {
-                // Verified by IL (CharEquipInven.AddNewItem IL_00a9..IL_00ae):
-                // UIManager.inst.StartCoroutine(cb.ItemEquip(equip)) return handle is discarded (pop).
-                // Therefore, in live Unity without a coroutine hook, async listener completion is genuinely unobservable.
-                // Never fabricate a completed signal!
-                int count = CountAsyncEquipListeners(charIndex, equippedItem);
-                if (count == 0)
-                {
-                    return new AsyncEffectObservation { status = AsyncEffectStatus.None };
-                }
+                // The post-swap equipment list cannot reconstruct the listeners present
+                // at dispatch (it may contain the incoming item and omit the old one).
+                var status = EquipIteratorObservation.Read(charIndex, equippedItem);
                 return new AsyncEffectObservation
                 {
-                    status = AsyncEffectStatus.UnobservableHandle,
-                    detail = "CharEquipInven.AddNewItem discards StartCoroutine handle for " + count + " IP_EquipItem listener(s)."
+                    status = status,
+                    detail = "IP_EquipItem iterator observation: " + status
                 };
             }
 

@@ -14,10 +14,17 @@ VERSIONS = {
     "src/Protocol/CommandModels.cs": ('internal const string ModVersion = "{}";',),
     "tools/package_v14.py": ('(MOD, "{}")', '"GameBridge-{}-"'),
 }
-EXTRA = {"tools/verify.ps1", "tools/verify_python.py", ".github/workflows/verify.yml",
+if __package__:
+    from .package_companion import FILES
+else:
+    from package_companion import FILES
+
+EXTRA = {"tools/companion_pet.py", "tools/package_companion.py", "tools/dsh_next.py", "test_wave2.py",
+         *("integrations/dsh/"+name for name in (*FILES, "PreviewCheck.cs", "check.py", "test_loop.py")),
+         "tools/resolve_unknown.py", "docs/LIVE_BUG_REGISTRY.md", "test_wave1.py", "tools/package_lite.py","tools/verify.ps1", "tools/verify_python.py", ".github/workflows/verify.yml",
          "tests/fixtures/draw_parity.json", "tools/antigravity_setup.py", "tools/sync_public.py"}
 ANTIGRAVITY = "integrations/antigravity"
-PRIVATE = re.compile(rb"(?i)[A-Z]:[\\/]+Users[\\/]|\b7656119[0-9]{10}\b|sk-[A-Za-z0-9_-]{24,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{22,}|BEGIN [A-Z ]*PRIVATE KEY")
+PRIVATE = re.compile(rb"(?i)[A-Z]:[\\/]+Users[\\/]|(?<![A-Za-z0-9._-])/(?:home|Users)/|\b7656119[0-9]{10}\b|sk-[A-Za-z0-9_-]{24,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{22,}|BEGIN [A-Z ]*PRIVATE KEY")
 
 
 def git(root, *args):
@@ -87,10 +94,18 @@ def compare(public, stage=False):
     for name in sorted(managed):
         data = inject(name, read(ROOT, name), source, target)
         original = read(public, name) if name in released else None
-        if PRIVATE.search(data):
-            raise ValueError("Private content requires review: " + name)
         if normalized(data) != normalized(original):
             changes[name] = data
+    # Include unchanged public files outside the managed inputs in both modes.
+    candidate = {}
+    for name in sorted(released | changes.keys()):
+        if name.lower().endswith(".dll"):
+            raise ValueError("DLL in public candidate: " + name)
+        data = changes[name] if name in changes else read(public, name)
+        if PRIVATE.search(data):
+            raise ValueError("Private content requires review: " + name)
+        if stage:
+            candidate[name] = data
     folder = ROOT / "dist/public-sync"
     folder.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(dir=folder))
@@ -101,8 +116,7 @@ def compare(public, stage=False):
                                "after": digest(b)} for n,b in changes.items()})
     if stage:
         dest = out / "candidate"
-        for name in sorted(released | changes.keys()):
-            data = changes[name] if name in changes else read(public, name)
+        for name, data in candidate.items():
             path = dest / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)

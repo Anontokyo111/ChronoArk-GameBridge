@@ -1,4 +1,4 @@
-"""Local presentation adapter for DSH. No game policy or model downloads."""
+"""Local presentation adapter for GameBridge hosts. No game policy or model downloads."""
 import hashlib
 from http.client import HTTPConnection, HTTPException
 import json
@@ -10,9 +10,21 @@ import sys
 import time
 
 HERE = Path(__file__).resolve().parent
-CACHE = Path(os.environ["LOCALAPPDATA"]) / "ChronoArkGameBridge" / "companion"
+CACHE = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "ChronoArkGameBridge" / "companion"
 MOTIONS = "idle tilt nod shake wave celebrate defeat surprise bow".split()
 EXPRESSIONS = "idle thinking confident confused worried happy".split()
+
+
+HOSTS = {"dsh": "DSH", "antigravity": "Antigravity", "codex": "Codex", "mcp": "MCP"}
+
+
+def declaration(host, model, *, integrated=False, resolve=True):
+    # A standalone process cannot inject prompts, even when launched for DSH.
+    live = integrated and host == "dsh"
+    return dict(source="HOST", host=dict(id=host, displayName=HOSTS[host]),
+                model=dict(family=role_for(model)),
+                capabilities=dict(observe=True, express=True, takeover=True, ask=live,
+                                  resume=live, resolveUnknown=resolve))
 
 
 def role_for(model):
@@ -26,7 +38,7 @@ def role_for(model):
 
 def public_cue(data):
     speech = data["speech"]
-    if (len(speech)>32 or any(c in speech for c in "<>\r\n") or data["motion"] not in MOTIONS
+    if (not isinstance(speech, str) or len(speech)>32 or any(c in speech for c in "<>\r\n") or data["motion"] not in MOTIONS
             or data["expression"] not in EXPRESSIONS or
             (not speech.strip() and data["motion"] == data["expression"] == "idle")):
         return None
@@ -51,8 +63,39 @@ def granted(h, slot):
     return bool(slot) and (not h.get("requiresPlayerGrant") or h.get("writeSlot") == slot)
 
 
-def agent(session, slot, bound, port=18765):
-    previous = None
+def step_card(journal, health, note=""):
+    failure = journal.step_failure()
+    if not failure:
+        return dict(source="STEP")
+    session, slot = journal.scope
+    allowed = (failure["unknown"] and health.get("ok") is True and health.get("sessionId") == session
+               and health.get("writeSlot") == slot and health.get("actionInFlight") is False
+               and not health.get("activeCommandId"))
+    return dict(failure, source="STEP", canResolve=allowed, note=note)
+
+
+def resolve_button(client, session, slot, button):
+    # Called exclusively from the child window stdout reader. No cue or MCP route.
+    from tools.resolve_unknown import resolve_unknown
+    if button.get("action") != "resolve":
+        raise ValueError("Not a resolution")
+    return resolve_unknown(client, session, slot, button["commandId"], button["resolution"])
+
+
+def handle_resolution(port, session, slot, button, send):
+    from bridge_client import GameBridgeClient
+    try:
+        resolve_button(GameBridgeClient(f"http://127.0.0.1:{port}"), session, slot, button)
+    except (ValueError, RuntimeError, OSError, HTTPException, KeyError, TypeError):
+        send(dict(source="RESOLUTION_FAILED", commandId=button.get("commandId")))
+    else:
+        send(dict(source="NOTICE", speech="已记录人工确认。请重新观察，不要重发原命令。"))
+
+
+def agent(session, slot, bound, port=18765, notes=None):
+    from bridge_control.journal import ActionJournal
+    journal = ActionJournal(session, slot) if slot and hasattr(ActionJournal, "step_failure") else None
+    previous = last_card = None
     while True:
         try:
             h = request(port, "/health")
@@ -67,12 +110,23 @@ def agent(session, slot, bound, port=18765):
                 mode = "human" if h.get("actionInFlight") is False else "draining"
             current = (mode, slot if granted(h,slot) else "")
         except (ValueError, OSError):
+            h = {}
             current = ("offline", "")
         if current != previous:
             yield dict(source="PILOT", session=session, mode=current[0], slot=current[1])
             previous = current
         else:
             yield None
+        if journal:
+            try:
+                card = step_card(journal, h)
+                if notes and card.get("commandId") in notes:
+                    card["note"] = notes[card["commandId"]]
+            except (ValueError, RuntimeError, OSError):
+                card = dict(last_card or {"source": "STEP"}, canResolve=False)
+            if card != last_card:
+                yield card
+                last_card = card
         time.sleep(.3)
 
 
@@ -80,7 +134,7 @@ def build(directory):
     sources = [HERE/name for name in ("Actor.cs","AvatarLayer.cs","Beacon.cs","DesktopPet.cs")]
     key = hashlib.sha256(b"".join(p.read_bytes() for p in sources)).hexdigest()[:16]
     CACHE.mkdir(parents=True,exist_ok=True)
-    exe = CACHE / ("DshPet-" + key + ".exe")
+    exe = CACHE / ("BridgePet-" + key + ".exe")
     if not exe.exists():
         fw = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319"
         refs = ["/r:" + str(fw / "WPF" / (lib + ".dll")) for lib in

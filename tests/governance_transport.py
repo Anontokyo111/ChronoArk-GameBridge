@@ -30,6 +30,8 @@ class CommandHttpTimeoutTests(unittest.TestCase):
         for action, timeout_ms, server_s in (
             ("play_card", None, 38.06),
             ("end_turn", None, 35.06),
+            ("exchange_card", None, 23.06),
+            ("exchange_card", 25_000, 33.06),
             ("use_fixed_ability", None, 28.06),
             ("use_battle_item", None, 28.06),
             ("select_modal_skill", None, 16.06),

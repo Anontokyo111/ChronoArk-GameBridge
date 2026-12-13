@@ -31,3 +31,7 @@ Antigravity 可能将服务命名为 `chronoark-gamebridge_chronoark-gamebridge`
 
 - 一旦出现 `HUMAN_CONTROL` 或 humanControl 为真，立即停止行动，简报当前局面和未决命令，等待玩家明确交还。交还后重查会话、存档、授权和未决状态，完整观察后再决策。
 - 超时、`OUTCOME_UNKNOWN` 或 RECONCILIATION_REQUIRED 时停止写入。用原始 command_id（重启后查 health 的 feedback.commandId）查 `bridge_result`，必须在原会话、原槽位用 `bridge_reconcile(session_id, command_id)` 对账。404 或未 cleared 时保持暂停。禁止清锁、盲重试或换 ID 重发。确认解除后重新观察。
+
+- 玩家点击界面后若收到 `GB_HELP[refresh]` 且已确认未执行，丢弃旧批次和选择，重读健康及不带 since 的完整观察，按新画面继续。无需请玩家反复确认。
+- 真正受阻时只说清当前一步和一个可行操作。例如“技能书使用结果还不确定，请先查看背包和选技窗口，暂时别再点书。”普通问答或交还控制权不会解锁。
+- 原回执仍为未知且玩家已核实后，向玩家提供填好实际参数的命令，由玩家本人在本地终端运行 `python tools/resolve_unknown.py --session SESSION --slot SaveN --command-id ID --resolution HUMAN_ACCEPTED_CURRENT_STATE`，非默认端口补 `--port PORT`。仅在玩家明确接受现状时用此值，明确已生效或未生效分别用 `HUMAN_CONFIRMED_APPLIED`、`HUMAN_CONFIRMED_NOT_APPLIED`。Agent 禁止代为执行或确认。核对 HUMAN_RESOLVED 后完整观察，用新 ID 作新决策，保留旧回执。
