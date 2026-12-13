@@ -77,11 +77,11 @@ export async function apply(ctx, config) {
   for (const tool of definitions) {
     ctx.tools.register({
       name: tool.name, description: tool.description, parameters: tool.parameters,
-      timeoutMs: 75000,
+      timeoutMs: tool.name === 'bridge_act_batch' ? 20 * 75000 : 75000,
       output: { schema: { type: 'object' }, render: (_, value) => [{ type: 'text', text: JSON.stringify(value) }] },
       async execute(args, exec) {
         if (!exec.agent?.id || exec.signal?.aborted) throw new Error('Active DSH session required')
-        if (pending.size && tool.name === 'bridge_act') throw new Error('Bridge busy. Wait and observe again.')
+        if (pending.size && ['bridge_act', 'bridge_act_batch'].includes(tool.name)) throw new Error('Bridge busy. Wait and observe again.')
         const model = exec.agent.model?.current?.()?.model
         return request({ agent: exec.agent.id, model, tool: tool.name, args })
       }

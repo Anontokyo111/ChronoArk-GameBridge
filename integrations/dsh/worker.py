@@ -139,7 +139,10 @@ class Pet:
 
 async def run(options):
     port = getattr(options, "port", 18765)
-    server = create_server(port, options.play_slot)
+    writes = ("bridge_act", "bridge_act_batch")
+    epoch = 0
+    server = create_server(port, options.play_slot, interrupted=lambda: bool(
+        options.desktop and pet and pet.epoch != epoch))
     inbox = queue.Queue()
     pet = Pet(options.companion, inbox if options.desktop else None, options.play_slot, port) if options.companion else None
     latest_epoch = None
@@ -274,7 +277,7 @@ async def run(options):
     definitions = [dict(name=t.name, description=t.description, parameters=t.input_schema)
                    for t in await server.list_tools()]
     for definition in definitions:
-        if definition["name"] in ("bridge_act", "bridge_inspect", "bridge_observe", "bridge_health"):
+        if definition["name"] in (*writes, "bridge_inspect", "bridge_observe", "bridge_health"):
             definition["description"] += (" 遇到 feedback 或 GB_HELP 请在会话说明受阻步骤和处理方法。"
                                           "需要接管时等待玩家交还，再完整观察。禁止自动重发。")
         if definition["name"] == "bridge_express":
@@ -335,9 +338,9 @@ async def run(options):
                     name, agent = req["tool"], req["agent"]
                     if owner and owner != agent and name not in ("bridge_health", "bridge_result"):
                         raise ToolError("GameBridge is active in another DSH session.")
-                    if name in ("bridge_act", "bridge_inspect", "bridge_choices", "bridge_reconcile") and owner != agent:
+                    if name in (*writes, "bridge_inspect", "bridge_choices", "bridge_reconcile") and owner != agent:
                         raise ToolError("Observe the current scene first.")
-                    if pet and options.desktop and name in ("bridge_act", "bridge_inspect", "bridge_choices"):
+                    if pet and options.desktop and name in (*writes, "bridge_inspect", "bridge_choices"):
                         if game != req["args"].get("session_id"):
                             raise ToolError("Game session changed. Read bridge_health and observe the current session.")
                         if latest_epoch is None and action_epoch == pet.epoch:
@@ -350,12 +353,19 @@ async def run(options):
                             raise ToolError("Game session changed")
                         pet.attach(health, req.get("model"))
                     epoch = pet.epoch if pet else 0
-                    if name == "bridge_act":
+                    if name in writes:
                         action_epoch = epoch
                         latest_epoch = None
                     value = await call(name, req["args"])
-                    if name == "bridge_act" and value.get("httpStatus") != 403:
-                        last_action = req["args"].get("command_id")
+                    if name in writes:
+                        if name == "bridge_act" and value.get("httpStatus") != 403:
+                            last_action = req["args"].get("command_id")
+                        for receipt in value.get("receipts", []):
+                            if receipt.get("httpStatus") != 403:
+                                last_action = receipt["result"].get("commandId") or value.get("offendingCommandId")
+                        if value.get("nextObservation") and (not pet or pet.epoch == epoch):
+                            latest_epoch = epoch
+                            action_epoch = None
                     if name == "bridge_observe":
                         if agent != owner:
                             latest_epoch = None

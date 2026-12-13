@@ -32,7 +32,7 @@ class NativeTests(unittest.TestCase):
                 names = json.loads(result.stdout)
                 expected = {"bridge_health", "bridge_observe", "bridge_result", "bridge_inspect", "bridge_release"}
                 if slot:
-                    expected.update({"bridge_choices", "bridge_act", "bridge_reconcile"})
+                    expected.update({"bridge_choices", "bridge_act", "bridge_act_batch", "bridge_reconcile"})
                 self.assertEqual(set(names), expected)
 
     def test_write_needs_owner(self):

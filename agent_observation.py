@@ -43,8 +43,9 @@ class ObservationCache:
         self._view = deepcopy(view)
         return revision
 
-    def observe(self, view, scope, since=None):
-        revision = _revision(view)
+    def observe(self, view, scope, since=None, *, binding=None):
+        # A lossy transport projection must still bind its full candidate identities.
+        revision = _revision(view if binding is None else binding)
         previous = self._view
         if since is not None and since == self._revision and scope == self._scope and previous is not None:
             result = {

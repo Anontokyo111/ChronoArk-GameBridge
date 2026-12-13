@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SETUP = ROOT / "tools/antigravity_setup.py"
 NAME = "chronoark-gamebridge"
 READ = {"bridge_health", "bridge_observe", "bridge_inspect", "bridge_result"}
-PLAY = READ | {"bridge_act", "bridge_choices", "bridge_reconcile"}
+PLAY = READ | {"bridge_act", "bridge_act_batch", "bridge_choices", "bridge_reconcile"}
 
 
 async def handshake(path, exercise=None, env=None):
@@ -54,9 +54,14 @@ class MockBridge(BaseHTTPRequestHandler):
             self.server.peer = self.client_address
             self.reply(self.server.health)
         elif self.path == "/world-snapshot":
-            self.reply(dict(sessionId=self.server.health["sessionId"], sceneMode="camp",
-                            stateHash="H", sequence=1, activeSaveSlot=dict(index=1, slotName="Save2"),
-                            availableWorldActions=[dict(enabled=True, commandType="camp_open", payload={})]))
+            n = len(self.server.posts)
+            actions = [dict(enabled=True, commandType="camp_open", payload={})]
+            if n:
+                actions = [dict(enabled=True, commandType="overworld_move_tile", payload=dict(x=x, y=4))
+                           for x in ([1, 2] if n % 2 else [2, 1])]
+            self.reply(dict(sessionId=self.server.health["sessionId"], sceneMode="overworld" if n else "camp",
+                            stateHash=f"H{n}", sequence=1+n, activeSaveSlot=dict(index=1, slotName="Save2"),
+                            availableWorldActions=actions))
         else:
             self.reply({}, 404)
 
@@ -66,6 +71,9 @@ class MockBridge(BaseHTTPRequestHandler):
         if (self.path != "/action" or self.client_address != self.server.peer
                 or self.headers.get("X-GameBridge-Control") != self.server.token):
             return self.reply({}, 403)
+        self.server.bound.append((body["expectedSequence"], body["payload"]))
+        if body["commandId"] == "revoke-1":
+            self.server.health.update(writeSlot=None, grantId=None)
         self.reply(dict(ok=True, protocolVersion=1, commandId=body["commandId"],
                         commandType=body["commandType"], status="SUCCEEDED"))
 
@@ -115,9 +123,9 @@ class PluginTests(unittest.TestCase):
             port = server.server_port
             slot = "Save2" if play else None
             session = uuid.uuid4().hex
-            server.posts = []
+            server.posts, server.bound = [], []
             server.health = dict(ok=True, sessionId=session, protocolVersion=1, schemaVersion=1,
-                                 humanControl=False, requiresPlayerGrant=True, httpPort=port,
+                                 humanControl=False, inBattle=False, requiresPlayerGrant=True, httpPort=port,
                                  writeSlot=slot, grantId=uuid.uuid4().hex)
             flags = ["--port", str(port)]
             if play:
@@ -148,13 +156,28 @@ class PluginTests(unittest.TestCase):
                     self.assertEqual(options["payloads"], [{}])
                     receipt = await call("bridge_act", **args, command_id="test", payload=options["payloads"][0])
                     self.assertEqual(receipt["result"]["status"], "SUCCEEDED")
+                    batch = await call("bridge_act_batch", session_id=session, mode="steps",
+                                       command_id_prefix="fallback", revision=receipt["nextObservation"]["revision"],
+                                       steps=[dict(command_type="overworld_move_tile", match=dict(x=x, y=4))
+                                              for x in (1, 2)])
+                    self.assertEqual(batch["completedSteps"], 2, batch)
+                    self.assertEqual(batch["stoppedReason"], "COMPLETED")
+                    self.assertEqual([r["result"]["commandId"] for r in batch["receipts"]],
+                                     ["fallback-1", "fallback-2"])
+                    self.assertEqual(server.bound, [(1, {}), (2, {"x": 1, "y": 4}), (3, {"x": 2, "y": 4})])
+                    revoked = await call("bridge_act_batch", session_id=session, mode="steps",
+                                         command_id_prefix="revoke", revision=batch["nextObservation"]["revision"],
+                                         steps=[dict(command_type="overworld_move_tile", match=dict(x=1))] * 2)
+                    self.assertEqual(revoked["stoppedReason"], "PLAYER_GRANT_REQUIRED")
+                    self.assertEqual(revoked["completedSteps"], 1)
+                    self.assertNotIn("nextObservation", revoked)
 
             Thread(target=server.serve_forever, daemon=True).start()
             try:
                 asyncio.run(asyncio.wait_for(handshake(self.entry, exercise, {"LOCALAPPDATA": str(self.home)}), 30))
             finally:
                 server.shutdown()
-            self.assertEqual(server.posts, ["/action"] if play else [])
+            self.assertEqual(server.posts, ["/action"] * 4 if play else [])
 
     def test_read_only(self):
         self.exercise(False)

@@ -25,7 +25,7 @@ Connect Lite 1.4.1-beta.2 和桌宠 0.2.1 新增玩家协助提示。游戏里�
 - **DSH NEXT 桌宠**　安装 Core 与 Connect Lite，再按[桌宠说明](integrations/dsh/COMPANION.md)配置原生插件。不要同时注册另一份 GameBridge MCP。默认形象「小桥」无需外部素材。可加载自备的 Live2D 模型和运行库。
 - **中途提问**　鼠标悬停后点「提问」，等正在执行的动作结束再发送。接管不会暂停游戏。交还后，Agent 会收到在原会话重新观察并继续未完成目标的请求。实际行为取决于模型和授权状态。
 
-Google Antigravity 原生插件由 `tools/antigravity_setup.py` 安装，包含 `chronoark-play` 技能和 `rules/AGENTS.md`。stdio MCP 默认提供四个只读工具，指定 `--play-slot SaveN` 后提供七个工具。首次安装或切换模式后，在 **Customizations → MCP Servers** 中将 `chronoark-gamebridge` 关闭再开启一次。
+Google Antigravity 原生插件由 `tools/antigravity_setup.py` 安装，包含 `chronoark-play` 技能和 `rules/AGENTS.md`。stdio MCP 默认提供四个只读工具，指定 `--play-slot SaveN` 后提供八个工具（含 choice_id、nextObservation 与 bridge_act_batch）。首次安装或切换模式后，在 **Customizations → MCP Servers** 中将 `chronoark-gamebridge` 关闭再开启一次。
 
 Antigravity 实际宿主经备用端口连接模拟 Bridge，MCP 验证 5/5 步通过。Unity 实机游玩证据来自 Python MCP SDK 和 DSH NEXT。详见 [MCP 文档](docs/MCP.md)。
 

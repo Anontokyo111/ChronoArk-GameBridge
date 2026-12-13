@@ -39,7 +39,7 @@ py -3.11 -m venv dist/mcp-env
 
 默认安装到 `~/.gemini/config/plugins/chronoark-gamebridge`，包含 `chronoark-play` 技能和 `rules/AGENTS.md`，由 **Customizations → Installed** 管理。技能和规则在下一轮对话自动发现。首次安装或切换模式后，在 **Customizations → MCP Servers** 中将 `chronoark-gamebridge` 关闭再开启一次，加载 `mcp_config.json`。
 
-stdio MCP 默认提供四个只读工具，加 `--play-slot SaveN` 后提供七个工具。默认端口为 `18765`，游戏改用备用端口时请指定实际值。切换前先撤销授权、完成对账并关闭旧会话。安装器检查工具集合，游戏连接请在宿主中调用 `bridge_health` 验证。
+stdio MCP 默认提供四个只读工具，加 `--play-slot SaveN` 后提供八个工具。默认端口为 `18765`，游戏改用备用端口时请指定实际值。切换前先撤销授权、完成对账并关闭旧会话。安装器检查工具集合，游戏连接请在宿主中调用 `bridge_health` 验证。
 
 插件服务可能显示为 `chronoark-gamebridge_chronoark-gamebridge`。使用发现的工具和 `chronoark-play` 技能。详见[插件与 Connect 安装说明](../integrations/antigravity/README.md)和 [Antigravity 插件文档](https://antigravity.google/docs/plugins/)。
 
@@ -49,7 +49,7 @@ stdio MCP 默认提供四个只读工具，加 `--play-slot SaveN` 后提供七�
 
 - 默认提供四项工具，用于健康检查、观察、提示、查回执。原生提示可能短暂调用游戏 UI 预览。
 - 允许游玩时在宿主启动参数追加 `--play-slot` 和 `Save3`，替换为玩家授权的槽名。此模式会实际消费道具、改变进度并可能触发自动保存。测试请先备份并核对云同步状态。
-- 适配器只发布自动许可范围内的动作。需要人工确认的流程交给玩家。加载目标存档后按 F8，再按 F9 授权。按 F8 撤销，切档或退出也会撤销。在实际监听的本机端口（`18765..18774`），客户端先通过 `/health` 核对端口、会话、槽位和授权 ID，再在同一条 HTTP Keep-Alive 连接上提交携带凭据的 POST。请同时更新核心和客户端。
+- 适配器只发布自动许可范围内的动作。需要人工确认的流程交给玩家。加载目标存档后按 F8，再按 F9 授权。按 F8 撤销，切档或退出也会撤销。在实际监听的本机端口（`18765..18774`），客户端先通过 `/health` 核对端口、会话、槽位和授权 ID，再在同一条 HTTP Keep-Alive 连接上提交携带凭据的 POST。本次加速只改客户端，兼容 Workshop Core 1.4.1。
 - 同一 Windows 用户的新版客户端共享 `%LOCALAPPDATA%\ChronoArkGameBridge\actions.sqlite3`。连接成功后、发送动作前登记会话、授权槽位、命令 ID 和对账所需信息。确定结果后只保留已用 ID。**同一游戏会话内，即使切档也不能复用命令 ID。** 挂起记录跨进程保留，MCP 适配器重启后仍锁定原会话与原槽位。新会话或其他槽位可使用新 ID。旧记录若存在跨槽位重号，不能仅凭该 ID 的历史回执解除保护。共享锁只约束使用该客户端的程序，建议每局只运行一个写入客户端。
 
 ## 给 Agent 的操作说明
@@ -65,10 +65,21 @@ stdio MCP 默认提供四个只读工具，加 `--play-slot SaveN` 后提供七�
 | hand | instance_id |
 | fixed | actor_id |
 | buff | actor_id 和从零开始的 buff_index |
+| inventory | slot_index 填当前世界物品 index 或战斗物品 itemIndex，存在 instanceId 时必须传 instance_id。item_source 默认 inventory，主动栏填 active。只读当前 revision 的缓存，省略 native。未鉴定时 text 为空。 |
 
-4. 游玩模式下，按观察里的 commandType 调用 `bridge_choices(session_id, revision, command_type)` 展开这个动作的合法参数。返回值只对应这份观察，局面可能继续变化。不要自行拼装其他目标。
-5. 调用 `bridge_act`，传 session_id、revision、唯一 command_id、command_type 和原样复制的 payload。先记录命令 ID，建议使用 UUID。每次只交一个动作，宿主超时建议至少 60 秒。收到 SUCCEEDED_AWAITING_MODAL_CHOICE 时重新观察并处理新弹窗。SUCCEEDED 只表示本次操作已验证，战斗胜负请查 verification.battleTerminal 与后续结算页。
+4. 游玩模式下直接读取同级 `choices`。每次全量替换候选，即使 view 采用差量也一样。短号只绑定当前 session_id 与 revision。每次用全新 command_id 调用 `bridge_act(session_id, revision, command_id, choice_id="c0")`，按实际候选替换 c0。需要核对完整参数时仍可调用 `bridge_choices(session_id, revision, command_type)`，原样复制一项给旧接口 `bridge_act(session_id, revision, command_id, command_type, payload)`。两种传法互斥。
+5. 默认 `include_observe=true`。核对 httpStatus、result、governanceState 后，直接使用成功回执中的 `nextObservation` 完整替换观察与候选，稳态每步一次工具调用。指定 false 可省去回读。回读失败时 OBSERVATION_UNAVAILABLE 保留已确认的回执，禁止重发。SUCCEEDED_AWAITING_MODAL_CHOICE 计入已完成步数并立即结束批次，直接使用 nextObservation 的 revision 和 choices 处理弹窗。没有新观察或出现 observationError 时，保留原回执，重查健康和完整观察。SUCCEEDED 只证明本步动作成功，胜负另查 verification.battleTerminal 与后续结算页。
 6. 遇到超时或 OUTCOME_UNKNOWN，停止写入。适配器重启后，在原游戏会话和原授权槽位调用 `bridge_health`，从 `feedback.commandId` 找回原命令 ID。仍可观察并通过 `bridge_result(session_id, command_id)` 核对原回执。使用原 ID 调用 `bridge_reconcile(session_id, command_id)` 只读对账。HTTP 404 不能证明动作失败。证据不足时保留挂起记录，禁止换 ID 重试。确认已解除保护后重新观察，再决定下一步。
+
+### 观察大小和短批次
+
+紧凑视图按 columns 与 rows 对齐读取。候选中的 #101 → enemy0 表示手牌 instanceId 为 101、目标为 enemy0，对应参数 cardInstanceId 和 targetActorId。伤、疗为公开预览，inspect 表示缺少简述。敌人只显示公开倒计时，9+ 不能用于推断隐藏顺序。省略的描述和未知值不得臆测。8,192 字节是常见场景的 UTF-8 文本目标，大型地图和大量候选可能超出，不截断合法候选。
+
+`bridge_act_batch(session_id, revision, command_id_prefix, mode, ...)` 只用于获准且无需临场判断的动作。前缀使用 1–77 位英文字母、数字、下划线或连字符，预留全新命令 ID，如 `trip-1`、`trip-2`。每一步独立授权、登记和核对回执，成功后重新观察。不要并发写入。
+
+- `mode="dialogue_advance"` 默认 max_steps=12，范围 1–20。允许唯一的 dialogue_advance 与可选的 dialogue_skip 并存，只提交 dialogue_advance。跳过已开启、分支、不可读选择、弹窗或场景变化立即停止。
+- `mode="steps"` 传入 1–6 项，例如 `[{"choice_id":"c0"},{"command_type":"play_card","match":{"cardInstanceId":101,"targetActorId":"enemy0"}}]`。仅第一项可用短号。match 按当前候选的载荷字段或 label 严格匹配，必须唯一。无参数动作可传空对象。禁止位置索引复用。后续物品步骤还必须在 match 中指定可见的 instanceId，例如 `{"itemSource":"inventory","itemIndex":0,"instanceId":101}`。每步按新观察核对实例，实例 ID 只用于匹配，不加入 Core 载荷。世界背包没有实例 ID 时按单步操作。每步都要满足同一会话、场景与操作权限。
+- 返回 completedSteps、totalPlanned、stoppedReason、receipts，视情况附 offendingCommandId 和 nextObservation。核对每一项，停止后不自动续跑。未知结果用确切的分步 ID 对账。宿主超时应覆盖整批等待时间，超时后先查原命令和治理状态。
 
 ## 2026-12-12 隔离档实机记录
 
@@ -84,6 +95,7 @@ R55 的参数由 SDK 调用方从 MCP 观察表展开。R56 将这一步转到�
 
 R56 的 049-inspect 在弹窗期间拒绝手牌并返回下一步说明，066-inspect 在完成选择后读到同实例正文。065-inspect 保留约翰固定能力的原生拒绝并返回 partial=true 的普通说明。普通说明未认定为完整原生正文。
 
+本机记录位于 `dist/noon/round55` 及 `dist/noon/round56`，各含 audit.json 和仅含接口记录与测试结果的证据包。两轮均校验 Steam Cloud 已关、游戏已退出、检查点文件及备份，退出后各自逐文件核对 49 份存档和原 Mod。离线 Python 231 项与 MCP 专项 5 项通过。未知回执保护与错槽拒绝使用模拟服务验证。
 
 ## DSH NEXT 命令行
 
@@ -110,4 +122,4 @@ py -3.11 -X utf8 tools/dsh_next.py --play-slot Save3 --log dist/dsh-run.jsonl "�
 
 用量按 DSH status.usage 分步累加，不推算金额。两个会话都完成退出。选技窗口挡住手牌时收到一次 409，随后改查选项并在窗口关闭后成功查看手牌。虚弱烟雾使法力 4→3、手牌 5→4，四敌均出现虚弱和中毒。模型战报把扣血概括为全部 4 点，实际神枪手从 44 到 39，其余三名从 71 到 67。按目标在首张牌后停止，未评估完整战斗胜率。
 
-用独立只读 MCP 查询 13 条历史并与命令指纹核对。通过两份 DSH 会话中的工具输出补齐 16 条截短记录后，复核 13 份请求均在对应观察的候选范围内。游戏正常退出，49 份存档和原 Mod 校验一致。
+用独立只读 MCP 查询 13 条历史并与命令指纹核对。通过两份 DSH 会话中的工具输出补齐 16 条截短记录后，复核 13 份请求均在对应观察的候选范围内。游戏正常退出，49 份存档和原 Mod 校验一致。证据在本机 dist/dsh/DSH-NEXT-R57.zip，存档清单单独位于 dist/noon/round57。

@@ -156,7 +156,7 @@ class StdioTest(unittest.TestCase):
             tools = (await client.list_tools()).tools
             expected = {"bridge_health", "bridge_observe", "bridge_result", "bridge_inspect"}
             if play:
-                expected.update({"bridge_act", "bridge_reconcile", "bridge_choices"})
+                expected.update({"bridge_act", "bridge_act_batch", "bridge_reconcile", "bridge_choices"})
             self.assertEqual({t.name for t in tools}, expected)
 
             async def call(name, error=False, **args):
@@ -191,6 +191,7 @@ class StdioTest(unittest.TestCase):
                 self.assertIn("SAVE_SLOT", await call("act", error=True, **action))
                 http.slot = 2
                 rejected = await call("act", **dict(action, command_id="stale"))
+                self.assertNotIn("nextObservation", rejected)
                 self.assertEqual(rejected["feedback"]["kind"], "refresh")
                 original = dict(session_id="A", command_id="stale")
                 self.assertTrue((await call("result", **original))["verifiedNotStarted"])
@@ -242,6 +243,424 @@ class StdioTest(unittest.TestCase):
             await call("observe", error=True, **world)
             fresh = await call("observe", session_id="B", scene="world", since=rev)
             self.assertEqual(fresh["view"]["receipt"]["sessionId"], "B")
+
+
+def battle_fixture(session):
+    def actor(i, enemy=False):
+        return dict(id=("enemy" if enemy else "ally") + str(i), name="调查员" + str(i), hp=23, maxHP=42,
+                    healingGauge=32, shield=3, cantHeal=False, taunt=False, overload=1, dead=False,
+                    buffs=[dict(name="虚弱", stacks=2, debuff=True, category="weakening"),
+                           dict(name="不可见", hidden=True)],
+                    queuedActions=[dict(castSpeed=i+1, skillName="不可见"), dict(castSpeed=999999)] if enemy else None)
+
+    hand = [dict(instanceId=100+i, handIndex=i, owner="ally0", key=f"S_Test_{i}", name=f"疾风斩{i}",
+                 baseCost=2, instanceCost=2, displayedCost=2, previewDamage=12, masked=False,
+                 keywords=["迅速"], icons=[dict(name="迅速", text="仅在详情读取" * 20)]) for i in range(8)]
+    state = dict(sessionId=session, sequence=4, stateHash="1234567890abcdef", battleId="B", inBattle=True,
+                 mana=dict(current=4, maximum=6), partyShield=3, turn=3, hand=hand,
+                 allies=[actor(i) for i in range(4)], enemies=[actor(i, True) for i in range(3)],
+                 deck=dict(remainingCards=[dict(key=f"S_Test_{i}", name=f"疾风斩{i}", owner="ally0", count=1)
+                                           for i in range(12)]))
+    actions = dict(ready=True, canEndTurn=True, canWait=True,
+                   swaps=[dict(cardInstanceId=h["instanceId"], enabled=True) for h in hand],
+                   cards=[dict(cardInstanceId=h["instanceId"], valid=True, feasible=True, supported=True,
+                               targetMode="single_char", validTargetIds=["enemy0", "enemy1", "enemy2"],
+                               requiresTarget=True) for h in hand])
+    return dict(state=state, availableActions=actions, actionReadiness=dict(ready=True))
+
+
+class FastFixture(Fixture):
+    def reply(self, value, status=200):
+        self.send_response(status)
+        self.end_headers()
+        self.wfile.write(json.dumps(value).encode())
+
+    def do_GET(self):
+        h = self.server
+        if self.path == "/health":
+            return self.reply(dict(ok=True, protocolVersion=1, schemaVersion=1, sessionId=h.session,
+                                   inBattle=h.battle, humanControl=h.human))
+        if self.path == "/world-snapshot":
+            if h.sent and h.sent[-1]["commandId"].startswith("truncated"):
+                self.send_response(200)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b"{")
+                return
+            if h.sent and h.sent[-1]["commandId"] == "read-failure":
+                return self.reply({}, 503)
+            return self.reply(h.world)
+        if self.path == "/decision-snapshot":
+            if hasattr(h, "decision"):
+                return self.reply(h.decision)
+            if hasattr(h, "item"):
+                item = h.item
+                state = dict(sessionId=h.session, battleId="B", inBattle=True, sequence=h.world["sequence"],
+                             stateHash=h.world["stateHash"], battleItems=dict(inventory=[item]))
+                action = dict(item, itemSource="inventory", valid=True, feasible=True, requiresTarget=False)
+                return self.reply(dict(state=state, availableActions=dict(ready=True, battleItems=[action])))
+            return self.reply(battle_fixture(h.session))
+        if self.path == "/result/lock-2":
+            return self.reply(dict(commandId="lock-2", commandType="camp_open", ok=True,
+                                   status="SUCCEEDED", protocolVersion=1))
+        self.reply({}, 404)
+
+    def do_POST(self):
+        h = self.server
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        h.sent.append(body)
+        cid = body["commandId"]
+        world = h.world
+        seq = world["sequence"]
+        world.update(sequence=seq+1, stateHash=f"H{seq+1}")
+        data = dict(protocolVersion=1, commandType=body["commandType"], commandId=cid,
+                    ok=True, status="SUCCEEDED")
+        from types import SimpleNamespace
+        from bridge_control.settlement import _settlement_fingerprint
+        if hasattr(h, "decision"):
+            opening = body["commandType"] == "exchange_card"
+            h.decision["state"].update(sequence=seq+1, stateHash=world["stateHash"])
+            if opening:
+                option = dict(optionId="item_1", optionIndex=0, interactable=True)
+                h.decision.update(actionReadiness=dict(ready=False, reason="BATTLE_ITEM_CHOICE_OPEN"),
+                                  modalSelection=dict(modalType="SelectItemUI", modalSessionId="items",
+                                                      modalRevision=1, optionsComplete=True, options=[option]),
+                                  availableActions=dict(ready=False, modalActions=[option]))
+                data.update(status="SUCCEEDED_AWAITING_MODAL_CHOICE", modalType="SelectItemUI")
+            else:
+                h.decision = dict(state=h.decision["state"], availableActions=dict(ready=True))
+        if body["commandType"] == "use_battle_item" or hasattr(h, "decision"):
+            if cid == "swap-1":
+                h.item["instanceId"] = 202
+            if cid == "absent-1":
+                h.item.pop("instanceId")
+            req = SimpleNamespace(action_type=body["commandType"], expected_sequence=seq,
+                                  expected_state_hash=body["expectedStateHash"], expected_battle_id="B",
+                                  payload=body["payload"])
+            data.update(errorCode=None, requestFingerprint=_settlement_fingerprint(req),
+                        snapshot=getattr(h, "decision", None) or dict(state=dict(sessionId=h.session, battleId="B", inBattle=True,
+                                                 sequence=seq+1, stateHash=world["stateHash"])),
+                        verification=dict(accepted=True, executed=True, effectObserved=True,
+                                          evidenceType={"exchange_card": "EXCHANGE_CARD_VERIFIED",
+                                                        "select_modal_skill": "MODAL_CHOICE_VERIFIED",
+                                                        "use_battle_item": "BATTLE_CONSUMABLE_USED"}[body["commandType"]],
+                                          beforeSequence=seq,
+                                          beforeStateHash=body["expectedStateHash"], afterSequence=seq+1,
+                                          afterStateHash=world["stateHash"]))
+        elif body["commandType"] == "dialogue_advance":
+            if cid == "talk-3":
+                world.pop("dialogue")
+                world.update(sceneMode="camp", availableWorldActions=[h.camp])
+            elif cid == "skip-1":
+                world["dialogue"]["skipActive"] = True
+            elif cid == "popup-1":
+                world["selectButtons"] = dict(title="选择")
+            elif cid == "branch-1":
+                world["dialogue"].update(isChoice=True, choices=[dict(index=0, text="选择")])
+            else:
+                world["dialogue"]["lineRevision"] = seq+1
+            req = SimpleNamespace(action_type=body["commandType"], expected_sequence=seq,
+                                  expected_state_hash=body["expectedStateHash"], expected_battle_id=None, payload={})
+            data.update(errorCode=None, worldSnapshot=world, requestFingerprint=_settlement_fingerprint(req),
+                        verification=dict(accepted=True, executed=True, effectObserved=True,
+                                          evidenceType="DIALOGUE_PROGRESSED", beforeSequence=seq,
+                                          beforeStateHash=body["expectedStateHash"], afterSequence=seq+1,
+                                          afterStateHash=world["stateHash"],
+                                          lifecyclePhase="DIALOGUE_CLOSED" if cid == "talk-3" else "DIALOGUE_ADVANCED"))
+        elif cid == "deny-1":
+            return self.reply(dict(errorCode="PLAYER_GRANT_REQUIRED"), 403)
+        elif cid == "human-1":
+            h.human = True
+        elif cid == "modal-1":
+            world["selectButtons"] = dict(title="选择", options=[dict(label="继续")])
+        elif cid == "lock-2":
+            data.update(ok=False, status="OUTCOME_UNKNOWN")
+        elif cid == "switch-1":
+            h.battle = True
+        elif cid == "ambiguous-1":
+            world["availableWorldActions"] = [h.camp, h.camp]
+        elif cid == "missing-1":
+            world["availableWorldActions"] = []
+        self.reply(data)
+
+
+class FastProtocolTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        h = self.http = HTTPServer(("127.0.0.1", 0), FastFixture)
+        self.addCleanup(h.server_close)
+        h.sent, h.battle, h.human = [], False, False
+        h.session = "a" * 32
+        h.camp = dict(commandType="camp_open", payload={}, enabled=True)
+        self.reset()
+        Thread(target=h.serve_forever, daemon=True).start()
+        self.addCleanup(h.shutdown)
+        self.config = StdioServerParameters(command=sys.executable, env={"LOCALAPPDATA": tmp.name},
+            args=["-B", "-X", "utf8", str(Path(__file__).resolve().parents[1] / "bridge_mcp.py"),
+                  "--port", str(h.server_port), "--play-slot", "Save3"])
+
+    def reset(self, dialogue=False):
+        h = self.http
+        h.human = h.battle = False
+        h.world = dict(sessionId=h.session, sceneMode="camp", sequence=1, stateHash="H1",
+                       activeSaveSlot=dict(index=2, slotName="Save3"), availableWorldActions=[h.camp])
+        if dialogue:
+            h.world.update(sceneMode="dialogue", dialogue=dict(canSkip=True, isChoice=False, choices=[], lineRevision=1),
+                           availableWorldActions=[dict(commandType=c, payload={}, enabled=True)
+                                                  for c in ("dialogue_advance", "dialogue_skip")])
+
+    def run_client(self, exercise):
+        async def run():
+            async with stdio_client(self.config) as streams, ClientSession(*streams) as client:
+                await client.initialize()
+                await exercise(client)
+        asyncio.run(asyncio.wait_for(run(), timeout=45))
+
+    async def call(self, client, name, error=False, **args):
+        if name != "health":
+            args["session_id"] = self.http.session
+        result = await client.call_tool("bridge_" + name, args)
+        self.assertEqual(bool(result.is_error), error, str(result.content)[:500])
+        if not error:
+            self.last_text = result.content[0].text
+            return json.loads(self.last_text)
+
+    def test_chained_choices(self):
+        async def exercise(client):
+            obs = await self.call(client, "observe", scene="world")
+            rev = obs["revision"]
+            await self.call(client, "act", error=True, revision=rev, command_id="bad", choice_id="c99")
+            for i in range(2):
+                self.assertEqual(obs["choices"][0]["id"], "c0")
+                data = await self.call(client, "act", revision=obs["revision"], command_id=f"chain{i}", choice_id="c0")
+                obs = data["nextObservation"]
+                self.assertEqual(obs["view"]["receipt"]["expectedSequence"], i+2)
+            await self.call(client, "act", error=True, revision=rev, command_id="old", choice_id="c0")
+            data = await self.call(client, "act", revision=obs["revision"], command_id="last",
+                                   choice_id="c0", include_observe=False)
+            self.assertNotIn("nextObservation", data)
+            self.assertEqual([b["commandId"] for b in self.http.sent], ["chain0", "chain1", "last"])
+        self.run_client(exercise)
+
+    def test_batch_preflight_and_failed_refresh(self):
+        async def exercise(client):
+            obs = await self.call(client, "observe", scene="world")
+            args = dict(revision=obs["revision"], command_id_prefix="bounds")
+            first = dict(choice_id="c0")
+            for steps in ([], [first, first], [dict(command_type="camp_open", match={})]*7,
+                          [first, dict(command_type="camp_open", match=dict(itemIndex=0))]):
+                await self.call(client, "act_batch", error=True, mode="steps", steps=steps, **args)
+            for limit in (0, 21):
+                await self.call(client, "act_batch", error=True, mode="dialogue_advance", max_steps=limit, **args)
+            self.assertFalse(self.http.sent)
+            reply = await self.call(client, "act", revision=obs["revision"], choice_id="c0", command_id="read-failure")
+            self.assertEqual(reply["result"]["status"], "SUCCEEDED")
+            self.assertEqual(reply["observationError"], "OBSERVATION_UNAVAILABLE")
+            self.assertNotIn("nextObservation", reply)
+            self.assertEqual(len(self.http.sent), 1)
+        self.run_client(exercise)
+
+    def test_modal_handoff_single_and_batch(self):
+        async def exercise(client):
+            h = self.http
+            h.battle = True
+            for prefix in ("single", "batch"):
+                h.sent.clear()
+                h.decision = dict(state=dict(sessionId=h.session, battleId="B", inBattle=True, battleEnded=False,
+                                             sequence=h.world["sequence"], stateHash=h.world["stateHash"]),
+                                  availableActions=dict(ready=True, swaps=[dict(cardInstanceId=101, enabled=True)]))
+                rev = (await self.call(client, "observe", scene="battle"))["revision"]
+                if prefix == "single":
+                    out = await self.call(client, "act", revision=rev, command_id="single-1", choice_id="c0")
+                    receipt = out
+                else:
+                    out = await self.call(client, "act_batch", revision=rev, mode="steps", command_id_prefix=prefix,
+                                          steps=[dict(choice_id="c0"), dict(command_type="select_modal_skill",
+                                                                           match=dict(modalOptionId="item_1"))])
+                    self.assertEqual(out["completedSteps"], 1, out)
+                    self.assertEqual(out["stoppedReason"], "MODAL")
+                    receipt, = out["receipts"]
+                self.assertEqual(receipt["httpStatus"], 200)
+                self.assertEqual(receipt["result"]["status"], "SUCCEEDED_AWAITING_MODAL_CHOICE", receipt)
+                self.assertEqual([b["commandId"] for b in h.sent], [prefix+"-1"])
+                fresh = out["nextObservation"]
+                self.assertEqual(fresh["view"]["modal"]["modalType"], "SelectItemUI")
+                choice, = fresh["choices"]
+                self.assertEqual(choice["commandType"], "select_modal_skill")
+                done = await self.call(client, "act", revision=fresh["revision"], command_id=prefix+"-resolve",
+                                       choice_id=choice["id"])
+                self.assertEqual(done["result"]["status"], "SUCCEEDED", done)
+                self.assertEqual(len(h.sent), 2)
+                self.assertEqual(h.sent[-1]["payload"]["modalOptionId"], "item_1")
+        self.run_client(exercise)
+
+    def test_item_identity_across_steps(self):
+        async def exercise(client):
+            h = self.http
+            h.battle = True
+            for prefix, reason in (("swap", "NO_MATCH"), ("absent", "NO_MATCH"),
+                                   ("slot", "MISSING_IDENTITY"), ("same", "COMPLETED")):
+                h.sent.clear()
+                h.item = dict(itemIndex=0, instanceId=101, identified=True, name="Potion")
+                obs = await self.call(client, "observe", scene="battle")
+                match = dict(itemSource="inventory", itemIndex=0)
+                if prefix != "slot":
+                    match["instanceId"] = 101
+                data = await self.call(client, "act_batch", mode="steps", revision=obs["revision"],
+                                       command_id_prefix=prefix, steps=[dict(choice_id="c0"),
+                                       dict(command_type="use_battle_item", match=match)])
+                self.assertEqual(data["stoppedReason"], reason, data)
+                self.assertEqual(len(h.sent), 2 if prefix == "same" else 1)
+                self.assertEqual(data["completedSteps"], len(h.sent))
+                self.assertTrue(all(b["payload"] == dict(itemSource="inventory", itemIndex=0) for b in h.sent))
+        self.run_client(exercise)
+
+    def test_truncated_refresh_preserves_receipts(self):
+        async def exercise(client):
+            h = self.http
+            for batch in (False, True):
+                h.sent.clear()
+                rev = (await self.call(client, "observe", scene="world"))["revision"]
+                if batch:
+                    out = await self.call(client, "act_batch", revision=rev, command_id_prefix="truncated-batch",
+                                          mode="steps", steps=[dict(command_type="camp_open", match={})]*2)
+                    self.assertEqual(out["completedSteps"], 1)
+                    self.assertEqual(out["stoppedReason"], "OBSERVATION_UNAVAILABLE")
+                    receipt, = out["receipts"]
+                else:
+                    out = await self.call(client, "act", revision=rev, command_id="truncated", choice_id="c0")
+                    self.assertEqual(out["observationError"], "OBSERVATION_UNAVAILABLE")
+                    receipt = out
+                self.assertEqual(receipt["result"]["status"], "SUCCEEDED")
+                self.assertNotIn("nextObservation", out)
+                await self.call(client, "act", error=True, revision=rev, command_id="stale-read", choice_id="c0")
+                self.assertEqual(len(h.sent), 1)
+        self.run_client(exercise)
+
+    def test_inventory_inspection(self):
+        async def exercise(client):
+            path = Path(__file__).resolve().parents[1] / "tests/fixtures/camp2_stale_state.json"
+            h = self.http
+            if path.exists():
+                h.world = json.loads(path.read_bytes())["worldSnapshot"]
+                h.world["sessionId"] = h.session
+                self.assertEqual(sum(i["identified"] for i in h.world["inventory"]), 9)
+            else:  # Connect Lite omits recordings.
+                h.world["inventory"] = [dict(index=0, identified=True, description="Heal"),
+                                        dict(index=1, identified=False)]
+            for item in h.world["inventory"]:
+                if not item["identified"]:
+                    item["description"] = "PRIVATE_EFFECT"
+            obs = await self.call(client, "observe", scene="world")
+            self.assertNotIn("PRIVATE_EFFECT", self.last_text)
+            for item in h.world["inventory"]:
+                args = dict(scope="inventory", revision=obs["revision"], slot_index=item["index"])
+                tip = (await self.call(client, "inspect", **args))["tooltip"]
+                self.assertEqual(tip["text"], item["description"] if item["identified"] else None)
+                self.assertNotIn("PRIVATE_EFFECT", self.last_text)
+            await self.call(client, "inspect", error=True, **dict(args, revision="old"))
+            await self.call(client, "inspect", error=True, **dict(args, instance_id=999))
+            self.assertFalse(h.sent)
+        self.run_client(exercise)
+
+    def test_compact_budget(self):
+        async def exercise(client):
+            from mcp.server import MCPServer
+            from agent_observation import ObservationCache, observation_scope
+            from bridge_client import compact_decision_view
+            h = self.http
+            path = Path(__file__).resolve().parents[1] / "tests/fixtures/camp2_stale_state.json"
+            if path.exists():  # Connect bundles do not ship test recordings.
+                h.world = json.loads(path.read_bytes())["worldSnapshot"]
+                h.world["sessionId"] = h.session
+            for scene, raw in (("world", h.world), ("battle", battle_fixture(h.session))):
+                h.battle = scene == "battle"
+                baseline = MCPServer("baseline")
+
+                @baseline.tool()
+                def original() -> dict:
+                    view = compact_decision_view(raw)
+                    return ObservationCache().observe(view, observation_scope(view))
+
+                before = (await baseline.call_tool("original", {})).content[0].text
+                obs = await self.call(client, "observe", scene=scene)
+                size = len(self.last_text.encode())
+                print(f"{scene} UTF-8: {len(before.encode())} -> {size}, choices={len(obs['choices'])}")
+                self.assertLess(size, 8192)
+                self.assertEqual(obs["choices"][0]["id"], "c0")
+                self.assertNotIn("不可见", self.last_text)
+                self.assertNotIn("999999", self.last_text.split('"view":')[-1])
+                self.assertNotIn("仅在详情读取", self.last_text)
+                if h.battle:
+                    self.assertEqual(len(obs["choices"]), 34)
+                    for field in ("healingGauge", "shield", "buffs", "nextCastSpeed", "displayedCost",
+                                  "instanceId", "targetMode", "summary", "mana", "maximum"):
+                        self.assertIn(field, self.last_text)
+        self.run_client(exercise)
+
+    async def batch(self, client, prefix, dialogue=False, count=3):
+        self.reset(dialogue)
+        obs = await self.call(client, "observe", scene="world")
+        opts = dict(mode="dialogue_advance") if dialogue else dict(
+            mode="steps", steps=[dict(choice_id="c0")] + [dict(command_type="camp_open", match={})]*(count-1))
+        return await self.call(client, "act_batch", command_id_prefix=prefix, revision=obs["revision"], **opts)
+
+    def test_dialogue_and_transition(self):
+        async def exercise(client):
+            data = await self.batch(client, "talk", True)
+            self.assertEqual(data["completedSteps"], 3, data)
+            self.assertEqual(data["nextObservation"]["view"]["world"]["sceneMode"], "camp")
+            self.assertEqual(data["stoppedReason"], "SCENE_CHANGED")
+            self.assertEqual([b["commandId"] for b in self.http.sent], ["talk-1", "talk-2", "talk-3"])
+            self.assertEqual([b["commandType"] for b in self.http.sent], ["dialogue_advance"]*3)
+        self.run_client(exercise)
+
+    def test_interruptions(self):
+        async def exercise(client):
+            for prefix, reason in (("branch", "CHOICE"), ("popup", "MODAL"), ("skip", "NOT_PURE_DIALOGUE"),
+                                   ("human", "HUMAN_CONTROL"), ("modal", "MODAL"),
+                                   ("ambiguous", "AMBIGUOUS_MATCH"), ("missing", "NO_MATCH"),
+                                   ("switch", "SCENE_CHANGED")):
+                self.http.sent.clear()
+                data = await self.batch(client, prefix, prefix in ("branch", "skip", "popup"))
+                self.assertEqual(data["stoppedReason"], reason, data)
+                self.assertEqual(len(self.http.sent), 1)
+                self.assertEqual(data["completedSteps"], 1)
+                if prefix == "human":
+                    self.assertNotIn("nextObservation", data)
+                if prefix == "switch":
+                    self.assertEqual(data["nextObservation"]["view"]["kind"], "battle")
+        self.run_client(exercise)
+
+    def test_batch_rejection(self):
+        async def exercise(client):
+            data = await self.batch(client, "deny")
+            self.assertEqual(data["completedSteps"], 0)
+            self.assertEqual(data["offendingCommandId"], "deny-1")
+            self.assertEqual(data["receipts"][0]["httpStatus"], 403)
+            self.assertNotIn("nextObservation", data)
+            self.assertEqual(len(self.http.sent), 1)
+        self.run_client(exercise)
+
+    def test_batch_journal(self):
+        async def exercise(client):
+            data = await self.batch(client, "lock")
+            self.assertEqual(data["completedSteps"], 1)
+            self.assertEqual(data["offendingCommandId"], "lock-2")
+            self.assertNotIn("nextObservation", data)
+            async with stdio_client(self.config) as streams, ClientSession(*streams) as other:
+                await other.initialize()
+                self.assertEqual((await self.call(other, "health"))["feedback"]["commandId"], "lock-2")
+                obs = await self.call(other, "observe", scene="world")
+                blocked = await self.call(other, "act", revision=obs["revision"], command_id="blocked",
+                                          command_type="camp_open", payload={})
+                self.assertEqual(blocked["httpStatus"], 403)
+                self.assertNotIn("nextObservation", blocked)
+                self.assertTrue((await self.call(other, "reconcile", command_id="lock-2"))["cleared"])
+                self.assertEqual((await self.call(client, "health"))["governanceState"], "AUTONOMOUS")
+            self.assertEqual([b["commandId"] for b in self.http.sent], ["lock-1", "lock-2"])
+        self.run_client(exercise)
 
 
 if __name__ == "__main__":

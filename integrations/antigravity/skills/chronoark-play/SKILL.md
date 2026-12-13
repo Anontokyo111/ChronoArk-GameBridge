@@ -12,14 +12,20 @@ Antigravity 可能将服务命名为 `chronoark-gamebridge_chronoark-gamebridge`
 
 1. 调用 `bridge_health`，确认 ok、protocolVersion 和 schemaVersion（均为 1 的版本），记录 sessionId，检查 humanControl、governanceState、mcpPlaySlot 和 writeSlot。异常时停下说明原因。
 2. 调用 `bridge_observe(session_id, scene)`，session_id 使用原 sessionId，战斗填 battle，其他填 world。首次或交还后省略 since，保留最新 revision。
-3. 需要详情时用 `bridge_inspect`，传同一 session_id、revision、scope 和可见目标，例如 hand 的 instance_id。优先看弹窗，partial 表示信息不全。
+3. 需要详情时用 `bridge_inspect`，传同一 session_id、revision、scope 和可见目标，例如 hand 的 instance_id。优先看弹窗，partial 表示信息不全。背包用 scope="inventory"，slot_index 填当前 index 或 itemIndex，有 instanceId 时必须传 instance_id。主动栏另传 item_source="active"。只查当前版本的公开说明，禁止推断未鉴定物品。
 4. 有历史命令才调用 `bridge_result(session_id, command_id)` 核对原回执。只读任务在此总结，不尝试行动。
 
 ## 获准游玩（--play-slot SaveN）
 
 - 先核对玩家目标、活动存档与 mcpPlaySlot。若 requiresPlayerGrant 为真且 writeSlot 不匹配，请玩家在游戏中载入目标档，按 F8 核对后按 F9 授权。重新检查并观察。禁止绕过授权。
-- 用当前观察公布的 commandType 调用 `bridge_choices(session_id, revision, command_type)`。评估收益与风险，从 payloads 中原样复制一个完全匹配的候选。没有合适候选就停下。
-- 记录全新唯一的 command_id，调用一次 `bridge_act(session_id, revision, command_id, command_type, payload)`。逐次核对回执并重新观察。局面改变时丢弃旧候选。
+- 首次完整观察后，从本次 `choices` 评估目标、费用、收益与风险。用全新唯一的 command_id 调用 `bridge_act(session_id, revision, command_id, choice_id="c0")`，示例 c0 必须换成你选定的 id。只有该会话和版本有效。目标不明时用 `bridge_choices(session_id, revision, command_type)` 查看完整参数，可按旧接口原样提交 command_type 和 payload。
+- 核对回执。仅当 SUCCEEDED 或 SUCCEEDED_AWAITING_MODAL_CHOICE 已确认、治理允许且有 `nextObservation` 时，直接用其中的 view、revision 和 choices 作下一次决策。按需 `bridge_inspect`，平时每步只调用一次 bridge_act。缺少新观察时重新检查健康和完整观察，禁止重发。弹窗交接计入已完成步数并立即结束批次，直接用新观察的 choice_id 处理弹窗。动作成功不能证明战斗胜利。
+
+## 安全短批次
+
+- `bridge_act_batch` 需要 session_id、revision、全新 command_id_prefix。只在玩家目标允许且中途无需战术判断时使用。纯对白用 mode="dialogue_advance"，max_steps 默认 12、范围 1–20。可同时出现 dialogue_skip，批次只提交 dialogue_advance。已在跳过、出现分支或弹窗、转场时立即停止。需要逐句阅读时用单步。
+- mode="steps" 仅用于 1–6 步确定动作。首步可用 `{"choice_id":"c0"}`。其余步骤必须用精确选择器，例如 `{"command_type":"play_card","match":{"cardInstanceId":101,"targetActorId":"enemy0"}}`，只用已观察到的实例与目标。禁止按数组位置、旧短号或猜测选择。后续物品步骤的 match 必须包含当前可见的 instanceId，只有槽位时改用单步。匹配不到或不唯一就停。
+- 逐条检查 receipts、completedSteps、stoppedReason 及 offendingCommandId。每步 ID 为前缀加 -1、-2 等。发生中断时丢弃剩余计划，保留原始 ID，禁止重放批次。遇到 feedback 或 GB_HELP 要向玩家说明受阻步骤和可行处理方式。
 
 ## 中断与恢复
 

@@ -1,17 +1,21 @@
 """Slot-scoped stdio adapter. No arbitrary HTTP or gameplay submission tools."""
 import argparse
+from http.client import HTTPException
 import re
 from contextlib import contextmanager
 from threading import Lock
-from typing import Literal, Optional
+from typing import Literal, NamedTuple, Optional
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import StrictInt
+
+from bridge_control.mcp_protocol import candidates, encode, interruption, resolve, valid_selector, visible_item, wire_view
 
 from agent_observation import ObservationCache, observation_scope
 from bridge_client import GameBridgeClient, PROTOCOL_VERSION, compact_decision_view, inspect_visible
-from governance import AUTO_ACTION_TYPES
+from governance import AUTO_ACTION_TYPES, KNOWN_TERMINAL_OK_STATUSES
 from bridge_control.feedback import explain, guidance, receipt_help, rejection_key
 from playagent_runner import RunConditions, action_payloads
 
@@ -36,7 +40,19 @@ def inspect_target(client, view, scope, native, **target):
     return response
 
 
-def create_server(port: int, play_slot: Optional[str] = None):
+class Observation(NamedTuple):
+    revision: str
+    view: dict
+    table: dict
+    health: dict
+
+
+def compact_result(data):
+    # SDK default text is pretty printed. Keep structuredContent for programmatic clients.
+    return CallToolResult(content=[TextContent(text=encode(data))], structured_content=data)
+
+
+def create_server(port: int, play_slot: Optional[str] = None, *, interrupted=None):
     if play_slot is not None and not re.fullmatch(r"Save[1-9][0-9]*", play_slot):
         raise ValueError("Expected SaveN, for example Save3")
     guard = RunConditions(allowed_save_slot=int(play_slot[4:]) - 1) if play_slot else None
@@ -80,7 +96,7 @@ def create_server(port: int, play_slot: Optional[str] = None):
         nonlocal current
         health = client.health()
         if current and (health.get("humanControl") is not False
-                        or current[1]["receipt"]["sessionId"] != health.get("sessionId")):
+                        or current.view["receipt"]["sessionId"] != health.get("sessionId")):
             current = None
         return health
 
@@ -100,9 +116,15 @@ def create_server(port: int, play_slot: Optional[str] = None):
             raise ToolError("HUMAN_CONTROL. Wait for handback and observe again.")
         if write and health.get("requiresPlayerGrant") and health.get("writeSlot") != play_slot:
             raise ToolError("PLAYER_GRANT_REQUIRED. Ask the player to load the intended save, press F8 and confirm with F9.")
-        if not current or current[0] != revision:
+        if not current or current.revision != revision:
             raise ToolError("Missing or stale revision. Observe again.")
-        return current[1]
+        if write:
+            reason = blocked(health, current.health, check_gate=False)
+            if reason:
+                raise ToolError(reason)
+            if "inBattle" in health and health["inBattle"] is not (current.view["kind"] == "battle"):
+                raise ToolError("SCENE_CHANGED. Observe again.")
+        return current.view
 
     @server.tool(annotations=read)
     def bridge_health() -> dict:
@@ -118,22 +140,43 @@ def create_server(port: int, play_slot: Optional[str] = None):
                 data["feedback"] = guidance("connection", "HEALTH_UNAVAILABLE")
             return data
 
+    def observe(session_id, health, scene, since=None):
+        nonlocal current
+        current = None
+        raw = client.world_snapshot() if scene == "world" else client.decision_snapshot()
+        view = compact_decision_view(raw)
+        if view["kind"] != scene or view["receipt"].get("sessionId") != session_id:
+            raise ToolError("Snapshot belongs to another session. Refresh health.")
+        table, choices = {}, None
+        if guard:
+            choices = []
+            if health.get("humanControl") is False and (
+                    not health.get("requiresPlayerGrant") or health.get("writeSlot") == play_slot):
+                world = raw if scene == "world" else client.world_snapshot()
+                if world.get("sessionId") != session_id:
+                    raise ToolError("World session changed")
+                guard.slot_verified = guard.matches_slot(world.get("activeSaveSlot"))
+                if scene == "battle":
+                    view["world"] = {k: world[k] for k in ("sceneMode", "activeSaveSlot") if k in world}
+                table, choices = candidates(view, guard)
+                if client.governance.state.value == "RECONCILIATION_REQUIRED":
+                    # Keep the legacy revision stable when only the journal changed.
+                    choices = []
+        data = cache.observe(wire_view(view, choices), observation_scope(view), since,
+                             binding=(view, table, health.get("grantId")))
+        data["choices"] = choices or []
+        if health.get("humanControl") is False:
+            current = Observation(data["revision"], view, table if choices else {}, health)
+        return data
+
     @server.tool(annotations=read)
     def bridge_observe(session_id: str, scene: Literal["world", "battle"],
-                       since: Optional[str] = None) -> dict:
-        """Get full player view. Supply since only with a retained revision for a delta."""
+                       since: Optional[str] = None) -> CallToolResult:
+        """Get a compact player view and revision-bound choices. Supply since only with a retained baseline."""
         with request():
             nonlocal current
             current = None
-            health = check(session_id)
-            raw = client.world_snapshot() if scene == "world" else client.decision_snapshot()
-            view = compact_decision_view(raw)
-            if view["kind"] != scene or view["receipt"].get("sessionId") != session_id:
-                raise ToolError("Snapshot belongs to another session. Refresh health.")
-            data = cache.observe(view, observation_scope(view), since)
-            if health.get("humanControl") is False:
-                current = (data["revision"], view)
-            return data
+            return compact_result(observe(session_id, check(session_id), scene, since))
 
     @server.tool(annotations=read)
     def bridge_result(session_id: str, command_id: str) -> dict:
@@ -156,16 +199,26 @@ def create_server(port: int, play_slot: Optional[str] = None):
 
     @server.tool(annotations=read)
     def bridge_inspect(session_id: str, revision: str,
-                       scope: Literal["option", "character_skill", "hand", "fixed", "buff"],
+                       scope: Literal["option", "character_skill", "hand", "fixed", "buff", "inventory"],
                        option_id: Optional[str] = None, slot_index: Optional[int] = None,
                        instance_id: Optional[int] = None, actor_id: Optional[str] = None,
-                       buff_index: Optional[int] = None, native: bool = False) -> dict:
+                       buff_index: Optional[int] = None, native: bool = False,
+                       item_source: Literal["inventory", "active"] = "inventory") -> dict:
         """Inspect a visible option_id, skill slot_index, hand instance_id, fixed actor_id or actor_id + buff_index. Read text AND lines.
+        For inventory use the visible slot_index and, when present, instance_id. Passive only.
         Use native=True for a template hint. A nativeAttempt records a refused preview.
         Never infer unresolvedTokens from other cards or previous observations.
         """
         with request():
             view = observed(session_id, revision)
+            if scope == "inventory":
+                item = visible_item(view, item_source, slot_index)
+                if not item or native or item.get("instanceId") != instance_id:
+                    raise ToolError("Expected current visible item slot and identity. Passive inspection only.")
+                identified = item.get("identified") is True and item.get("identificationStatus") in (None, "IDENTIFIED")
+                text = item.get("description") if identified else None
+                return {"httpStatus": 200, "tooltip": dict(source="visible_inventory", identified=identified,
+                        slotIndex=slot_index, instanceId=instance_id, text=text, partial=not bool(text))}
             required = {"option": option_id, "character_skill": slot_index, "hand": instance_id,
                         "fixed": actor_id, "buff": actor_id}
             if required[scope] is None or (scope == "buff" and buff_index is None):
@@ -210,47 +263,188 @@ def create_server(port: int, play_slot: Optional[str] = None):
                        if not guard.guard(command_type, p, view)]
             return {"commandType": command_type, "payloads": options}
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
-    def bridge_act(session_id: str, revision: str, command_id: str, command_type: str, payload: dict) -> dict:
-        """Submit one advertised action with its exact payload and a fresh unique command_id. Observe again after each attempt. Never repeat an uncertain action."""
+    def submit(session_id, view, command_id, command_type, payload):
         nonlocal current, last_rejection
+        journal = client.governance.journal
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", command_id) or not journal or journal.used(command_id):
+            raise ToolError("Invalid or used command ID. Check bridge_result for existing commands.")
+        if command_type not in AUTO_ACTION_TYPES:
+            raise ToolError("Not available for autonomous play. Return control to the player.")
+        receipt = view["receipt"]
+        if (type(receipt.get("expectedSequence")) is not int or not receipt.get("expectedStateHash")
+                or (view["kind"] == "battle" and not receipt.get("expectedBattleId"))):
+            raise ToolError("Incomplete state binding")
+        verify_world(session_id, view)
+        reason = guard.guard(command_type, payload, view)
+        if reason:
+            raise ToolError(reason)
+        gov = client.governance
+        if gov.last_stop_reason in {"REJECTED:STALE_STATE", "REJECTED:STALE_MODAL_STATE"}:
+            gov.clear_safe_stop("reobserved_after_stale_state", f"{receipt['expectedSequence']}:{receipt['expectedStateHash']}")
+        grant_id = current.health.get("grantId")
+        if interrupted and interrupted():
+            raise ToolError("HUMAN_CONTROL")
+        current = None
+        last_rejection = None
+        status, result = client.submit_action(
+            command_type, receipt["expectedBattleId"], receipt["expectedSequence"],
+            receipt["expectedStateHash"], payload=payload, command_id=command_id,
+            expected_session_id=session_id, expected_grant_id=grant_id)
+        # Snapshot history remains available through bridge_result.
+        summary = {k: v for k, v in result.items() if k not in ("snapshot", "worldSnapshot")}
+        data = {"httpStatus": status, "result": summary, "governanceState": gov.state.value}
+        if gov.state.value == "AUTONOMOUS" and status in (200, 409):
+            last_rejection = rejection_key(result, session_id, command_id, command_type)
+        feedback = receipt_help(result, gov.state.value, command_id, command_type,
+                                verified_rejection=last_rejection is not None)
+        if gov.state.value == "RECONCILIATION_REQUIRED":
+            # A blocked later attempt must refer back to the original uncertain intent.
+            feedback = pending_feedback(session_id, feedback["code"])
+        if feedback:
+            data["feedback"] = feedback
+        return data
+
+    def blocked(health, previous, *, check_gate=True):
+        if health.get("humanControl") is not False or interrupted and interrupted():
+            return "HUMAN_CONTROL"
+        if (health.get("requiresPlayerGrant") and health.get("writeSlot") != play_slot
+                or health.get("grantId") != previous.get("grantId")
+                or health.get("requiresPlayerGrant") != previous.get("requiresPlayerGrant")):
+            return "PLAYER_GRANT_REQUIRED"
+        if check_gate and client.governance.state.value != "AUTONOMOUS":
+            return client.governance.state.value
+        return None
+
+    def refresh(session_id, previous):
+        nonlocal current
+        try:
+            health = check(session_id)
+            reason = blocked(health, previous)
+            if reason:
+                return None, reason
+            data = observe(session_id, health, "battle" if health.get("inBattle") else "world")
+            latest = check(session_id)
+            reason = blocked(latest, health)
+            if latest.get("inBattle") != health.get("inBattle") and not reason:
+                reason = "SCENE_CHANGED"
+            if not reason:
+                return data, None
+        except (ToolError, HTTPException, OSError, RuntimeError, ValueError, KeyError, TypeError):
+            # A failed post-read must never hide a known write receipt.
+            reason = "OBSERVATION_UNAVAILABLE"
+        current = None
+        return None, reason
+
+    def succeeded(data):
+        return (data["httpStatus"] == 200 and data["result"].get("status") in KNOWN_TERMINAL_OK_STATUSES
+                and (data.get("feedback") or {}).get("kind") != "partial"
+                and data["result"].get("ok") is True and data["governanceState"] == "AUTONOMOUS")
+
+    write = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+
+    @server.tool(annotations=write)
+    def bridge_act(session_id: str, revision: str, command_id: str, command_type: Optional[str] = None,
+                   payload: Optional[dict] = None, choice_id: Optional[str] = None,
+                   include_observe: bool = True) -> CallToolResult:
+        """Submit a current choice_id OR an exact command_type and payload. Use a fresh command_id.
+        Read nextObservation for the next decision. Never repeat an uncertain action."""
         with request():
             view = observed(session_id, revision, write=True)
-            journal = client.governance.journal
-            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", command_id) or not journal or journal.used(command_id):
-                raise ToolError("Invalid or used command ID. Check bridge_result for existing commands.")
-            if command_type not in AUTO_ACTION_TYPES:
-                raise ToolError("Not available for autonomous play. Return control to the player.")
-            receipt = view["receipt"]
-            if (type(receipt.get("expectedSequence")) is not int or not receipt.get("expectedStateHash")
-                    or (view["kind"] == "battle" and not receipt.get("expectedBattleId"))):
-                raise ToolError("Incomplete state binding")
-            verify_world(session_id, view)
-            reason = guard.guard(command_type, payload, view)
-            if reason:
-                raise ToolError(reason)
-            gov = client.governance
-            if gov.last_stop_reason in {"REJECTED:STALE_STATE", "REJECTED:STALE_MODAL_STATE"}:
-                gov.clear_safe_stop("reobserved_after_stale_state", f"{receipt['expectedSequence']}:{receipt['expectedStateHash']}")
-            current = None
-            last_rejection = None
-            status, result = client.submit_action(
-                command_type, receipt["expectedBattleId"], receipt["expectedSequence"],
-                receipt["expectedStateHash"], payload=payload, command_id=command_id,
-                expected_session_id=session_id)
-            # Snapshot history remains available through bridge_result.
-            summary = {k: v for k, v in result.items() if k not in ("snapshot", "worldSnapshot")}
-            data = {"httpStatus": status, "result": summary, "governanceState": gov.state.value}
-            if gov.state.value == "AUTONOMOUS" and status in (200, 409):
-                last_rejection = rejection_key(result, session_id, command_id, command_type)
-            feedback = receipt_help(result, gov.state.value, command_id, command_type,
-                                    verified_rejection=last_rejection is not None)
-            if gov.state.value == "RECONCILIATION_REQUIRED":
-                # A blocked later attempt must refer back to the original uncertain intent.
-                feedback = pending_feedback(session_id, feedback["code"])
-            if feedback:
-                data["feedback"] = feedback
-            return data
+            previous = current.health
+            if choice_id is not None:
+                if choice_id not in current.table or command_type is not None or payload is not None:
+                    raise ToolError("Unknown or conflicting choice_id. Observe again.")
+                command_type, payload, _ = current.table[choice_id]
+            if command_type is None or payload is None:
+                raise ToolError("Expected choice_id or command_type and payload.")
+            data = submit(session_id, view, command_id, command_type, payload)
+            if include_observe and succeeded(data):
+                fresh, reason = refresh(session_id, previous)
+                if fresh:
+                    data["nextObservation"] = fresh
+                else:
+                    data["observationError"] = reason
+                    data["governanceState"] = client.governance.state.value
+            return compact_result(data)
+
+    @server.tool(annotations=write)
+    def bridge_act_batch(session_id: str, revision: str, command_id_prefix: str,
+                         mode: Literal["dialogue_advance", "steps"], max_steps: StrictInt = 12,
+                         steps: Optional[list[dict]] = None) -> CallToolResult:
+        """Advance pure dialogue (1..20) or 1..6 deterministic steps. Only step one may use {choice_id}.
+        Otherwise use {command_type, match} with exact payload fields, e.g. cardInstanceId and targetActorId.
+        Stops on any interruption. Never replay a prefix or uncertain step."""
+        dialogue = mode == "dialogue_advance"
+        with request():
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,77}", command_id_prefix):
+                raise ToolError("Invalid command_id_prefix")
+            if dialogue:
+                if not 1 <= max_steps <= 20 or steps is not None:
+                    raise ToolError("Expected max_steps in 1..20 and no steps")
+                steps = [{"command_type": mode, "match": {}}] * max_steps
+            elif not steps or len(steps) > 6 or not all(valid_selector(s, i == 0) for i, s in enumerate(steps)):
+                raise ToolError("Expected 1..6 strict selectors. Only step one may use choice_id.")
+            return compact_result(run_batch(session_id, revision, command_id_prefix, dialogue, steps))
+
+    def run_batch(session_id, revision, prefix, dialogue, steps):
+        out = dict(completedSteps=0, totalPlanned=len(steps), receipts=[])
+
+        def stop(reason, offending=None):
+            out["stoppedReason"] = reason
+            if offending:
+                out["offendingCommandId"] = offending
+            return out
+
+        for number, step in enumerate(steps, 1):
+            cid = f"{prefix}-{number}"
+            try:
+                view = observed(session_id, revision, write=True)
+                previous = current.health
+                if client.governance.state.value != "AUTONOMOUS":
+                    out.pop("nextObservation", None)
+                    return stop(client.governance.state.value)
+                if number == 1:
+                    scope = observation_scope(view)
+                    reason = interruption(view, current.table, dialogue)
+                    if reason:
+                        return stop(reason)
+                key, reason = resolve(current.table, step, view, follow_up=number > 1)
+                if reason:
+                    return stop(reason)
+                command, payload, _ = current.table[key]
+                out.pop("nextObservation", None)
+                data = submit(session_id, view, cid, command, payload)
+            except ToolError as exc:
+                out.pop("nextObservation", None)
+                return stop(str(exc).split(".")[0], cid)
+            except (HTTPException, OSError, RuntimeError, ValueError):
+                out.pop("nextObservation", None)
+                return stop("OUTCOME_UNKNOWN" if client.governance.get_pending_unknown(cid)
+                            else "BRIDGE_UNAVAILABLE", cid)
+            out["receipts"].append(data)
+            if data.get("feedback"):
+                out["feedback"] = data["feedback"]
+            if not succeeded(data):
+                result = data["result"]
+                if result.get("status") == "OUTCOME_UNKNOWN":
+                    return stop("OUTCOME_UNKNOWN", cid)
+                return stop(result.get("errorCode") or result.get("status") or data["governanceState"], cid)
+            out["completedSteps"] = number
+            fresh, reason = refresh(session_id, previous)
+            if not fresh:
+                return stop(reason)
+            out["nextObservation"] = fresh
+            # The receipt owns the handoff even if the next frame has already changed.
+            if data["result"]["status"] == "SUCCEEDED_AWAITING_MODAL_CHOICE":
+                return stop("MODAL")
+            revision = fresh["revision"]
+            view = current.view
+            if observation_scope(view) != scope:
+                return stop("SCENE_CHANGED")
+            reason = interruption(view, current.table, dialogue)
+            if reason or data.get("feedback"):
+                return stop(reason or "FEEDBACK")
+        return stop("MAX_STEPS" if dialogue else "COMPLETED")
 
     @server.tool(annotations=read)
     def bridge_reconcile(session_id: str, command_id: str) -> dict:

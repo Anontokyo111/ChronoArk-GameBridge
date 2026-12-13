@@ -234,6 +234,7 @@ class GameBridgeClient:
         approval_brief: Optional[ApprovalBrief] = None,
         observed_state_version: Optional[str] = None,
         expected_session_id: Optional[str] = None,
+        expected_grant_id: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         cid = command_id or f"cmd-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
         # Single Authorization Object: construct and freeze the exact final HTTP request FIRST,
@@ -270,7 +271,11 @@ class GameBridgeClient:
                         health = transport.verify_connection(connection, grant)
                     except (OSError, http.client.HTTPException, ValueError):
                         return self._not_sent(cid, command_type)
+                if health and health.get("humanControl") is True:
+                    return 403, {"commandId": cid, "commandType": command_type, "ok": False,
+                                 "status": "REJECTED", "errorCode": "HUMAN_CONTROL"}
                 if (not health or self.play_slot and self.play_slot != grant["writeSlot"]
+                        or expected_grant_id is not None and health.get("grantId") != expected_grant_id
                         or expected_session_id is not None and expected_session_id != grant["sessionId"]):
                     return 403, {"commandId": cid, "commandType": command_type, "ok": False,
                                  "status": "REJECTED", "errorCode": "PLAYER_GRANT_REQUIRED"}

@@ -1,4 +1,4 @@
-# Chrono Ark GameBridge 1.4.1 · 创意工坊页面草案
+# Chrono Ark GameBridge · 创意工坊页面草案
 
 ## 把当前局面交给你的 AI 助手
 
@@ -6,7 +6,7 @@
 
 **订阅内容只有游戏内接口。** 连接 Agent 另需 GameBridge Connect 和兼容的 MCP 宿主。Mod 不提供模型、账号、额度或桌宠素材。使用在线模型可能产生费用。
 
-Google Antigravity 原生插件由 Connect 中的 `app/tools/antigravity_setup.py` 安装，包含 `chronoark-play` 技能和 `rules/AGENTS.md`。stdio MCP 默认提供四个只读工具，`--play-slot SaveN` 提供七个工具。Antigravity 实际宿主通过备用端口连接模拟 Bridge，MCP 验证 5/5 步通过，覆盖宿主接入。
+Google Antigravity 原生插件由 Connect 中的 `tools/antigravity_setup.py` 安装，包含 `chronoark-play` 技能和 `rules/AGENTS.md`。stdio MCP 默认提供四个只读工具，`--play-slot SaveN` 提供八个工具。Antigravity 实际宿主通过备用端口连接模拟 Bridge，MCP 验证 5/5 步通过，覆盖宿主接入。
 
 动作结果未知时，客户端只暂停原游戏会话和存档槽位的写入，MCP 适配器重启后仍可按原命令 ID 对账。客户端使用实际监听的端口（`18765..18774`），在同一条 HTTP Keep-Alive 连接通过健康检查后才发送授权凭据。
 
@@ -24,7 +24,7 @@ Google Antigravity 原生插件由 Connect 中的 `app/tools/antigravity_setup.p
 
 Connect Chrono Ark to an agent for observation, questions and optional play. This Workshop item contains the in-game bridge only. GameBridge Connect and a compatible MCP host are required separately. No model account, API credits or avatar assets are included.
 
-Connect includes a native Google Antigravity plugin installer, `app/tools/antigravity_setup.py`, with the `chronoark-play` skill and `rules/AGENTS.md`. It exposes four read-only stdio MCP tools by default and seven with `--play-slot SaveN`. After installing or switching modes, toggle `chronoark-gamebridge` off and back on under **Customizations → MCP Servers**. A live Antigravity host passed all five MCP checks against a mock bridge on a fallback port. This check covered host integration.
+Connect includes a native Google Antigravity plugin installer, `tools/antigravity_setup.py`, with the `chronoark-play` skill and `rules/AGENTS.md`. It exposes four read-only stdio MCP tools by default and seven with `--play-slot SaveN`. After installing or switching modes, toggle `chronoark-gamebridge` off and back on under **Customizations → MCP Servers**. A live Antigravity host passed all five MCP checks against a mock bridge on a fallback port. This check covered host integration.
 
 If an action outcome is unknown, the client keeps the affected game session and save slot locked for writes across adapter restarts. Use the original command ID to reconcile the outcome. On the active loopback port (`18765..18774`), the client sends the grant only on the same HTTP keep-alive connection that passed the health check.
 

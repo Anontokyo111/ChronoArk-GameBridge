@@ -16,7 +16,7 @@ APP = ("bridge_mcp","agent_view","agent_observation","bridge_client","governance
 def build(path):
     files = {f"app/{name}.py": ROOT/(name+".py") for name in APP}
     files.update({"app/"+name: ROOT/name for name in ANTIGRAVITY})
-    for module in ("__init__", "approvals", "feedback", "journal", "policy", "recovery", "outcomes", "reconciliation", "requests", "results", "settlement", "transport"):
+    for module in ("__init__", "approvals", "feedback", "journal", "mcp_protocol", "policy", "recovery", "outcomes", "reconciliation", "requests", "results", "settlement", "transport"):
         name = "bridge_control/"+module+".py"
         files["app/"+name] = ROOT/name
     files.update({"app/tools/check_mcp.py": ROOT/"tools/check_mcp.py",
