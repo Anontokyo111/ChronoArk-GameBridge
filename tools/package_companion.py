@@ -6,7 +6,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 ROOT=Path(__file__).resolve().parents[1]
 BASE=ROOT/"integrations/dsh"
 FILES=("Actor.cs","Beacon.cs","AvatarLayer.cs","DesktopPet.cs","cubism_worker.py","desktop_pet.py",
-       "worker.py","index.mjs","configure.py","COMPANION.md")
+       "worker.py","index.mjs","tools.json","configure.py","COMPANION.md")
 
 
 def build(path):

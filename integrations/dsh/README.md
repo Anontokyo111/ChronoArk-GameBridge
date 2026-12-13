@@ -4,6 +4,10 @@
 
 ## 本机桌面接入
 
+请保持 `tools.json`、`index.mjs` 和 `worker.py` 版本一致。启动时直接注册静态清单，首次工具调用才启动 Python，停用时强制结束 worker。仅缺少清单时回退到动态查询，配置项 `startupTimeoutMs` 默认 10000 毫秒。超时或解析失败会记录警告并跳过注册。修改工具后运行 `py -3.11 -B -X utf8 integrations/dsh/check.py` 核对各模式的完整定义。
+
+若遇到 `host-boot` 或 `stop` 超时，先撤销游戏授权并保留日志和命令编号。在插件管理中移除下述本地包，直连安装按本文的补丁卸载方法处理，重启验证。桌宠包另见[排查说明](COMPANION.md#启动或退出异常)。断线后先查原回执，禁止自动重发。
+
 在仓库根目录用已有依赖的 Python 3.11 创建一个本机插件文件夹。桌宠可选，路径指向可信的 companion.py 所在目录。
 
 ```powershell

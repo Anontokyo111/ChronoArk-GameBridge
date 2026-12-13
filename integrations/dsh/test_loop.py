@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 
@@ -18,6 +19,7 @@ class LoopEntry {
 }
 partial class Preview {
  public static void Loop(){
+  File.WriteAllText("loop.pid", System.Diagnostics.Process.GetCurrentProcess().Id.ToString());
   var app=new Application();
   w=(DesktopPet)Activator.CreateInstance(typeof(DesktopPet),flags,null,new object[]{""},null);
   w.Show();
@@ -107,6 +109,7 @@ try{
 """
 
 def run():
+    import _winapi
     fw=Path(os.environ["WINDIR"])/"Microsoft.NET/Framework64/v4.0.30319"
     refs=["/r:"+str(fw/"WPF"/(n+".dll")) for n in ("PresentationFramework","PresentationCore","WindowsBase")]
     with tempfile.TemporaryDirectory() as tmp:
@@ -121,6 +124,28 @@ def run():
         subprocess.run(["node","--input-type=module","-e",HOST,sys.executable,HERE.parents[1]],cwd=tmp,
                        env=dict(os.environ,LOCALAPPDATA=tmp,COMPANION_SRC=str(HERE),GB_AVATAR="gemini"),
                        timeout=40,check=True)
+        # Check process termination separately from Windows releasing its image.
+        pid = int((base / "loop.pid").read_text())
+        try:
+            handle = _winapi.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        except OSError as exc:
+            if exc.winerror != 87:  # ERROR_INVALID_PARAMETER for a departed PID
+                raise
+        else:
+            try:
+                if _winapi.WaitForSingleObject(handle, 300) != _winapi.WAIT_OBJECT_0:
+                    raise AssertionError("WPF still running after worker shutdown")
+            finally:
+                _winapi.CloseHandle(handle)
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                (base / "Loop.exe").unlink()
+                break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
 
 if __name__=="__main__":
     run()

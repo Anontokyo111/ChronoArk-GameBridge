@@ -1,0 +1,413 @@
+{
+  "readOnly": [
+    {
+      "name": "bridge_health",
+      "description": "Get sessionId, protocolVersion, schemaVersion, inBattle humanControl and writeSlot. When requiresPlayerGrant is true, only the player can grant control with F8 then F9. 遇到 feedback 或 GB_HELP 请在会话说明受阻步骤和处理方法。需要接管时等待玩家交还，再完整观察。禁止自动重发。",
+      "parameters": {
+        "properties": {},
+        "title": "bridge_healthArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "bridge_observe",
+      "description": "Get a compact player view and revision-bound choices. Supply since only with a retained baseline. 遇到 feedback 或 GB_HELP 请在会话说明受阻步骤和处理方法。需要接管时等待玩家交还，再完整观察。禁止自动重发。",
+      "parameters": {
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "scene": {
+            "enum": [
+              "world",
+              "battle"
+            ],
+            "title": "Scene",
+            "type": "string"
+          },
+          "since": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Since"
+          }
+        },
+        "required": [
+          "session_id",
+          "scene"
+        ],
+        "title": "bridge_observeArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "bridge_result",
+      "description": "Look up an original receipt. Missing history does not imply action failure.",
+      "parameters": {
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "command_id": {
+            "title": "Command Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "command_id"
+        ],
+        "title": "bridge_resultArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "bridge_inspect",
+      "description": "Inspect a visible option_id, skill slot_index, hand instance_id, fixed actor_id or actor_id + buff_index. Read text AND lines.\n        For inventory use the visible slot_index and, when present, instance_id. Passive only.\n        Use native=True for a template hint. A nativeAttempt records a refused preview.\n        Never infer unresolvedTokens from other cards or previous observations.\n         遇到 feedback 或 GB_HELP 请在会话说明受阻步骤和处理方法。需要接管时等待玩家交还，再完整观察。禁止自动重发。",
+      "parameters": {
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "scope": {
+            "enum": [
+              "option",
+              "character_skill",
+              "hand",
+              "fixed",
+              "buff",
+              "inventory"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "option_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Option Id"
+          },
+          "slot_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Slot Index"
+          },
+          "instance_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Instance Id"
+          },
+          "actor_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Actor Id"
+          },
+          "buff_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Buff Index"
+          },
+          "native": {
+            "default": false,
+            "title": "Native",
+            "type": "boolean"
+          },
+          "item_source": {
+            "default": "inventory",
+            "enum": [
+              "inventory",
+              "active"
+            ],
+            "title": "Item Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "revision",
+          "scope"
+        ],
+        "title": "bridge_inspectArguments",
+        "type": "object"
+      }
+    }
+  ],
+  "playSlot": [
+    {
+      "name": "bridge_choices",
+      "description": "Expand one advertised command type into exact candidate payloads for bridge_act.",
+      "parameters": {
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "command_type": {
+            "title": "Command Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "revision",
+          "command_type"
+        ],
+        "title": "bridge_choicesArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "bridge_act",
+      "description": "Submit a current choice_id OR an exact command_type and payload. Use a fresh command_id.\n        Read nextObservation for the next decision. Never repeat an uncertain action. 遇到 feedback 或 GB_HELP 请在会话说明受阻步骤和处理方法。需要接管时等待玩家交还，再完整观察。禁止自动重发。",
+      "parameters": {
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "command_id": {
+            "title": "Command Id",
+            "type": "string"
+          },
+          "command_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Command Type"
+          },
+          "payload": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Payload"
+          },
+          "choice_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Choice Id"
+          },
+          "include_observe": {
+            "default": true,
+            "title": "Include Observe",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session_id",
+          "revision",
+          "command_id"
+        ],
+        "title": "bridge_actArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "bridge_act_batch",
+      "description": "Advance pure dialogue (1..20) or 1..6 deterministic steps. Only step one may use {choice_id}.\n        Otherwise use {command_type, match} with exact payload fields, e.g. cardInstanceId and targetActorId.\n        Stops on any interruption. Never replay a prefix or uncertain step. 遇到 feedback 或 GB_HELP 请在会话说明受阻步骤和处理方法。需要接管时等待玩家交还，再完整观察。禁止自动重发。",
+      "parameters": {
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "command_id_prefix": {
+            "title": "Command Id Prefix",
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "dialogue_advance",
+              "steps"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "max_steps": {
+            "default": 12,
+            "title": "Max Steps",
+            "type": "integer"
+          },
+          "steps": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Steps"
+          }
+        },
+        "required": [
+          "session_id",
+          "revision",
+          "command_id_prefix",
+          "mode"
+        ],
+        "title": "bridge_act_batchArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "bridge_reconcile",
+      "description": "Check an uncertain action against server history and a fresh snapshot. Never resubmits.",
+      "parameters": {
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "command_id": {
+            "title": "Command Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "command_id"
+        ],
+        "title": "bridge_reconcileArguments",
+        "type": "object"
+      }
+    }
+  ],
+  "session": [
+    {
+      "name": "bridge_release",
+      "description": "Release this DSH conversation's observation lock for another conversation. Does not grant game control.",
+      "parameters": {
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "bridge_releaseArguments",
+        "type": "object"
+      }
+    }
+  ],
+  "companion": [
+    {
+      "name": "bridge_express",
+      "description": "Optional public Live2D cue for this game. Up to 32 characters, no private reasoning. Motion idle/tilt/nod/wave/shake/bow/surprise/celebrate/defeat. Expression idle/thinking/confident/confused/worried/happy. Confirm outcomes before celebrating.",
+      "parameters": {
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "speech": {
+            "default": "",
+            "title": "Speech",
+            "type": "string",
+            "maxLength": 32
+          },
+          "motion": {
+            "default": "idle",
+            "title": "Motion",
+            "type": "string"
+          },
+          "expression": {
+            "default": "idle",
+            "title": "Expression",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "bridge_expressArguments",
+        "type": "object"
+      }
+    }
+  ]
+}

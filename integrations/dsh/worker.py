@@ -14,6 +14,26 @@ import tempfile
 import time
 import uuid
 
+
+def receive(inbox, hosted=False):
+    try:
+        for line in sys.stdin:
+            inbox.put(json.loads(line))
+    finally:
+        if hosted:
+            # The venv launcher can die while Python is still importing MCP or
+            # blocked in a tool. Never drain queued actions after host loss.
+            os._exit(0)
+        inbox.put(None)
+
+
+# Start listening before expensive imports. Standalone JSONL callers may close
+# stdin immediately and still expect all queued replies.
+host_inbox = None
+if __name__ == "__main__" and os.environ.get("GB_DSH_HOST") == "1":
+    host_inbox = queue.Queue()
+    threading.Thread(target=receive, args=(host_inbox, True), daemon=True).start()
+
 sys.path.insert(0, os.environ.get("GB_CONNECT_APP") or str(Path(__file__).resolve().parents[2]))
 from bridge_mcp import create_server
 try:
@@ -24,6 +44,28 @@ except ModuleNotFoundError as exc:
     # Companion can be upgraded before Connect. Old clients cannot certify rejections.
     from companion_feedback import MESSAGES, explain, tool_help
 from mcp.server.mcpserver.exceptions import ToolError
+
+
+def contain_companion():
+    """Have Windows tear down WPF and its descendants even on worker kill."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class ExtendedLimits(c.Structure):
+        _fields_ = [("times", c.c_int64 * 2), ("flags", w.DWORD),
+                    ("working_set", c.c_size_t * 2), ("process_limit", w.DWORD),
+                    ("affinity", c.c_size_t), ("priority", w.DWORD), ("scheduling", w.DWORD),
+                    ("io_counters", c.c_uint64 * 6), ("memory", c.c_size_t * 4)]
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = w.HANDLE
+    job = w.HANDLE(kernel.CreateJobObjectW(None, None))
+    limits = ExtendedLimits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    # The non-inheritable job handle stays open for the lifetime of this process.
+    if not job or not kernel.SetInformationJobObject(job, 9, c.byref(limits), c.sizeof(limits)):
+        raise c.WinError(c.get_last_error())
+    if not kernel.AssignProcessToJobObject(job, w.HANDLE(-1)):
+        raise c.WinError(c.get_last_error())
 
 
 class Pet:
@@ -44,8 +86,12 @@ class Pet:
         self.api = companion
         self.lock = threading.Lock()
         companion.CACHE.mkdir(parents=True, exist_ok=True)
-        self.temp = tempfile.TemporaryDirectory(prefix='cues-', dir=companion.CACHE)
-        self.ack = Path(self.temp.name) / "received.jsonl"
+        # Desktop sends acknowledgements on stdout. Avoid orphaning a temporary
+        # directory on every forced stop.
+        self.temp = None
+        if events is None:
+            self.temp = tempfile.TemporaryDirectory(prefix='cues-', dir=companion.CACHE)
+            self.ack = Path(self.temp.name) / "received.jsonl"
         self.process = None
         self.session = None
         self.role = None
@@ -121,7 +167,7 @@ class Pet:
                     command = self.api.build()
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE,
                                             stdout=subprocess.PIPE if self.events is not None else subprocess.DEVNULL,
-                                            env=dict(os.environ, GAMEBRIDGE_PET_ACK=str(self.ack)))
+                                            env=dict(os.environ, GAMEBRIDGE_PET_ACK=str(self.ack)) if self.temp else None)
             if self.events is not None:
                 threading.Thread(target=self.read_buttons, daemon=True).start()
             threading.Thread(target=self.follow, daemon=True).start()
@@ -138,12 +184,14 @@ class Pet:
 
 
 async def run(options):
+    if options.companion and sys.platform == "win32" and os.environ.get("GB_DSH_HOST") == "1":
+        contain_companion()
     port = getattr(options, "port", 18765)
     writes = ("bridge_act", "bridge_act_batch")
     epoch = 0
     server = create_server(port, options.play_slot, interrupted=lambda: bool(
         options.desktop and pet and pet.epoch != epoch))
-    inbox = queue.Queue()
+    inbox = host_inbox or queue.Queue()
     pet = Pet(options.companion, inbox if options.desktop else None, options.play_slot, port) if options.companion else None
     latest_epoch = None
     action_epoch = None
@@ -185,13 +233,6 @@ async def run(options):
             handled = pet.express(cue)
             return {"sent": True, "windowHandled": handled, "role": pet.role,
                     "displayed": pet.displayed if handled else None}
-
-    def receive():
-        try:
-            for line in sys.stdin:
-                inbox.put(json.loads(line))
-        finally:
-            inbox.put(None)
 
     async def button(msg):
         nonlocal latest_epoch, action_epoch
@@ -302,7 +343,8 @@ async def run(options):
             warn(MESSAGES[kind][0])
 
     try:
-        threading.Thread(target=receive, daemon=True).start()
+        if host_inbox is None:
+            threading.Thread(target=receive, args=(inbox,), daemon=True).start()
         while True:
             req = inbox.get()
             if req is None:
@@ -413,11 +455,13 @@ async def run(options):
             print(json.dumps(reply), flush=True)
     finally:
         if pet:
-            pet.close()
-            if pet.process:
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    pet.process.wait(timeout=3)
-            pet.temp.cleanup()
+            if pet.process and pet.process.poll() is None:
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    pet.process.kill()
+                    pet.process.wait(timeout=0.1)
+            if pet.temp:
+                with contextlib.suppress(OSError):
+                    pet.temp.cleanup()
 
 
 if __name__ == "__main__":

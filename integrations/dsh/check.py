@@ -1,17 +1,198 @@
 """Run with Python 3.11 and requirements-mcp.txt. No game or DSH credentials required."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from tools.dsh_next import native_entry, export_bundle
-import tempfile
+
+HERE = ROOT / "integrations/dsh"
+HOST = """
+import assert from 'node:assert/strict'
+import cp from 'node:child_process'
+import {syncBuiltinESMExports} from 'node:module'
+import {readFileSync} from 'node:fs'
+const spawn = cp.spawn, children = [], tools = {}, warnings = []
+cp.spawn = (...args) => {
+    const child = spawn(...args)
+    children.push(child)
+    return child
+}
+syncBuiltinESMExports()
+const {apply} = await import('./index.mjs')
+let close
+const ctx = {tools:{register:t=>{assert.ok(!tools[t.name]); tools[t.name]=t}}, effect:f=>{close=f()},
+             logger:{warn:s=>warnings.push(s)}}
+const config = {python:process.argv[1]}
+const call = name => tools[name].execute({}, {agent:{id:'owner'}})
+"""
+
+
+def run_host(folder, script, timeout=30):
+    result = subprocess.run(["node", "--input-type=module", "-e", HOST + script, sys.executable],
+                            cwd=folder, stdout=subprocess.PIPE, timeout=timeout, check=True)
+    return json.loads(result.stdout)
 
 
 class NativeTests(unittest.TestCase):
+    def test_lazy_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "bundle"
+            export_bundle(folder, native_entry("Save3"))
+            ms = run_host(folder, """
+                const [{insert:[entry]}] = JSON.parse(readFileSync('./cordis.patch.yml'))
+                const start = performance.now()
+                const boot = apply(ctx, entry.config)
+                assert.equal(Object.keys(tools).length, 9)
+                await boot
+                const elapsed = performance.now() - start
+                assert.equal(children.length, 0)
+                try {
+                    // Both real worker calls must hit the ownership guard without touching a game.
+                    await Promise.all(['bridge_choices','bridge_inspect'].map(name =>
+                        assert.rejects(call(name), /Observe the current scene first/)))
+                    assert.equal(children.length, 1)
+                } finally { close() }
+                console.log(elapsed)
+            """)
+            self.assertLess(ms, 500)
+            print(f"Lazy bundle apply {ms:.2f} ms, 0 boot / 1 concurrent worker")
+
+    def test_manifest_matches_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for slot, desktop in [(None, False), ("Save3", False), (None, True), ("Save3", True)]:
+                with self.subTest(slot=slot, desktop=desktop):
+                    args = ["--play-slot", slot] if slot else []
+                    if desktop:
+                        args += ["--desktop", "--companion", str(HERE)]
+                    result = subprocess.run([sys.executable, "-B", "-X", "utf8", HERE / "worker.py", *args],
+                                            env=dict(os.environ, LOCALAPPDATA=tmp, GB_CONNECT_APP=str(ROOT)),
+                                            input=b'{"id":1,"list":true}\n', capture_output=True, timeout=30, check=True)
+                    config = dict(playSlot=slot, desktop=desktop, companion=tmp if desktop else None)
+                    registered = run_host(HERE, "await apply(ctx," + json.dumps(config) + """)
+                        close()
+                        assert.equal(children.length, 0)
+                        console.log(JSON.stringify(Object.values(tools).map(
+                            ({name,description,parameters})=>({name,description,parameters}))))
+                    """)
+                    self.assertEqual(registered, json.loads(result.stdout)["value"])
+
+    def check_shutdown(self, worker, script, manifest=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "index.mjs").write_bytes((HERE / "index.mjs").read_bytes())
+            if manifest:
+                (folder / "tools.json").write_bytes((HERE / "tools.json").read_bytes())
+            (folder / "worker.py").write_text("import json, os, sys, time\n" + worker, encoding="utf8")
+            # No process.exit() or keepalive timer. Check actual Node exit from outside.
+            pid, stopped = run_host(folder, script + """
+                close()
+                assert.equal(children.length, 1)
+                assert.ok(children[0].killed)
+                console.log(JSON.stringify([children[0].pid, stopped]))
+            """, timeout=5)
+            elapsed = time.time_ns() // 1_000_000 - stopped
+            self.assertLess(elapsed, 300)
+            subprocess.run(["node", "-e", """
+                try { process.kill(Number(process.argv[1]), 0) }
+                catch (e) { if(e.code==='ESRCH') process.exit(0); throw e }
+                throw Error('Worker still running')
+            """, str(pid)], check=True, timeout=5)
+            print(f"{self._testMethodName} Node exit {elapsed} ms, worker gone")
+
+    def test_legacy_boot_timeout(self):
+        self.check_shutdown("time.sleep(60)", """
+            const start = performance.now()
+            await apply(ctx, {...config, startupTimeoutMs:350})
+            const stopped = Date.now()
+            assert.ok(performance.now()-start < 1000)
+            assert.ok(warnings.some(s=>s.includes('timed out')))
+            assert.equal(Object.keys(tools).length, 0)
+        """)
+
+    def test_legacy_invalid_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "index.mjs").write_bytes((HERE / "index.mjs").read_bytes())
+            (folder / "worker.py").write_text("input()\nprint('invalid JSON')\nimport time\ntime.sleep(60)\n")
+            self.assertEqual(run_host(folder, """
+                await apply(ctx, {python:'./missing-python'})
+                assert.ok(warnings.length)
+                warnings.length = 0
+                await apply(ctx, config)
+                assert.ok(warnings.length)
+                assert.ok(children[1].killed)
+                console.log(Object.keys(tools))
+            """, timeout=5), [])
+
+    def test_host_eof_during_import(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "bridge_mcp.py").write_text("import time\nprint('loading', flush=True)\ntime.sleep(10)\n")
+            with subprocess.Popen([sys.executable, "-B", HERE / "worker.py"],
+                                  env=dict(os.environ, GB_CONNECT_APP=tmp, GB_DSH_HOST="1"),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
+                try:
+                    self.assertEqual(worker.stdout.readline().strip(), b"loading")
+                    worker.stdin.close()
+                    self.assertEqual(worker.wait(timeout=1), 0)
+                finally:
+                    if worker.poll() is None:
+                        worker.kill()
+
+    def test_force_close(self):
+        self.check_shutdown("""
+req = json.loads(input())
+sys.stderr.write('x' * 1000000)
+print(json.dumps(dict(id=req['id'], value=os.getpid())), flush=True)
+sys.stdin.read()
+time.sleep(60)
+""", """
+            await apply(ctx, config)
+            assert.equal(await call('bridge_health'), children[0].pid)
+            const pending = assert.rejects(call('bridge_health'), /original receipts/)
+            await new Promise(resolve=>setImmediate(resolve))
+            const stopped = Date.now()
+            close()
+            await pending
+            await assert.rejects(call('bridge_health'), /original receipts/)
+        """, manifest=True)
+
+    def test_disconnect_never_replays(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for name in ("index.mjs", "tools.json"):
+                (folder / name).write_bytes((HERE / name).read_bytes())
+            (folder / "worker.py").write_text("input()\n", encoding="utf8")
+            self.assertEqual(run_host(folder, """
+                await apply(ctx, {...config, playSlot:'Save3'})
+                await assert.rejects(call('bridge_act'), /original receipts/)
+                await assert.rejects(call('bridge_act_batch'), /original receipts/)
+                close()
+                console.log(children.length)
+            """), 1)
+
+    def test_missing_session_controller(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for name in ("index.mjs", "tools.json"):
+                (folder / name).write_bytes((HERE / name).read_bytes())
+            (folder / "worker.py").write_text("""
+import json
+req = json.loads(input())
+print(json.dumps(dict(event='question', requestId='q', question='HP?')))
+print(json.dumps(dict(id=req['id'], value=json.loads(input())['delivery'])))
+""", encoding="utf8")
+            self.assertIs(run_host(folder, """
+                await apply(ctx, {...config, desktop:true})
+                try { console.log(await call('bridge_health')) } finally { close() }
+            """, timeout=5), False)
+
     def test_bundle_registration(self):
         for slot in (None, "Save3"):
             with self.subTest(slot=slot), tempfile.TemporaryDirectory() as tmp:
