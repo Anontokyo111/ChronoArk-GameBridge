@@ -22,7 +22,10 @@ public static partial class CommandExecutorDynamicTests
 
     public static int Main()
     {
+        Run("WorldEvidence_RegisteredPairsAndRoutes", Test_WorldEvidence);
         Run("PlayerGrant_BindsSlotAndRevokes", Test_PlayerGrant);
+        Run("PlayerGrant_DefaultAndOccupiedPort", Test_GrantListeners);
+        Run("PlayerGrant_NewSessionRotatesKey", Test_GrantRotation);
         RegisterSettlementTests();
         Run("MapEvent_RequiresBoundRewardPanel", Test_MapEventRewardRequiresBoundPanel);
         Run("ItemEvent_RequiresBoundReadableChooser", Test_ItemEventChooserReceipt);

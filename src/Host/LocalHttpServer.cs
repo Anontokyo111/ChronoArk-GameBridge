@@ -22,6 +22,7 @@ namespace ChronoArkGameBridge
         private readonly Func<WorldSnapshotDto> getWorldSnapshotOnMainThread;
         private readonly Func<System.Collections.Specialized.NameValueCollection, object> inspectTooltip;
         private readonly Action<string> log;
+        private readonly Func<ActiveSaveSlotDto> readSlot;
         private readonly Encoding utf8NoBom = new UTF8Encoding(false);
 
         private HttpListener listener;
@@ -39,7 +40,7 @@ namespace ChronoArkGameBridge
             Func<DecisionSnapshotDto> getDecisionSnapshotOnMainThread,
             Func<WorldSnapshotDto> getWorldSnapshotOnMainThread,
             Func<System.Collections.Specialized.NameValueCollection, object> inspectTooltip,
-            Action<string> log)
+            Action<string> log, Func<ActiveSaveSlotDto> readSlot = null)
         {
             this.dispatcher = dispatcher;
             this.executor = executor;
@@ -49,6 +50,7 @@ namespace ChronoArkGameBridge
             this.getWorldSnapshotOnMainThread = getWorldSnapshotOnMainThread;
             this.inspectTooltip = inspectTooltip;
             this.log = log;
+            this.readSlot = readSlot ?? WorldStateReader.ReadActiveSaveSlot;
         }
 
         internal int BoundPort { get { return boundPort; } }
@@ -66,6 +68,7 @@ namespace ChronoArkGameBridge
                 {
                     candidate.Prefixes.Add(prefix);
                     candidate.Start();
+                    if (Grant != null) Grant.Bind(port);
                     listener = candidate;
                     boundPort = port;
                     acceptThread = new Thread(AcceptLoop)
@@ -97,6 +100,7 @@ namespace ChronoArkGameBridge
             }
             catch (Exception) { }
 
+            if (Grant != null) Grant.Revoke();
             HttpListener current = listener;
             listener = null;
             if (current != null)
@@ -219,7 +223,7 @@ namespace ChronoArkGameBridge
                 if (method == "POST" && path == "/inspect-tooltip")
                 {
                     var query = req.QueryString;
-                    object result = dispatcher.Invoke(() => passive || Grant.Allows(key, WorldStateReader.ReadActiveSaveSlot())
+                    object result = dispatcher.Invoke(() => passive || Grant.Allows(key, readSlot())
                         ? inspectTooltip(query) : new ErrorResponseDto { errorCode = "PLAYER_GRANT_REQUIRED" }, MainThreadReadTimeoutMs, cts.Token);
                     WriteJson(context.Response, result is ErrorResponseDto ? 409 : 200, result);
                     return;
@@ -259,7 +263,7 @@ namespace ChronoArkGameBridge
                     }
 
                     if (command != null)
-                        command.CheckGrant = () => Grant.Allows(key, WorldStateReader.ReadActiveSaveSlot());
+                        command.CheckGrant = () => Grant.Allows(key, readSlot());
                     int statusCode;
                     CommandResultDto result = executor.Execute(command, cts.Token, out statusCode);
                     WriteJson(context.Response, statusCode, result);

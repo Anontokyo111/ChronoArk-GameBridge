@@ -51,11 +51,11 @@ def granted(h, slot):
     return bool(slot) and (not h.get("requiresPlayerGrant") or h.get("writeSlot") == slot)
 
 
-def agent(session, slot, bound):
+def agent(session, slot, bound, port=18765):
     previous = None
     while True:
         try:
-            h = request(18765, "/health")
+            h = request(port, "/health")
             if not h.get("ok") or type(h.get("humanControl")) is not bool:
                 raise ValueError()
             if session != h.get("sessionId"):

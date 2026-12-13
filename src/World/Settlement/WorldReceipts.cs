@@ -8,11 +8,11 @@ namespace ChronoArkGameBridge
 {
     internal sealed partial class WorldActionExecutor
     {
-        private static bool HasVerifiedActionEvidence(WorldTriggerResult trigger)
+        private static bool HasVerifiedActionEvidence(string command, WorldTriggerResult trigger)
         {
             var evidence = trigger.verificationOverride;
-            return trigger.actionEvidenceVerified && evidence != null && evidence.effectObserved &&
-                !string.IsNullOrEmpty(evidence.evidenceType) && !string.IsNullOrEmpty(evidence.lifecyclePhase);
+            return trigger.actionEvidenceVerified && evidence != null && WorldEvidencePolicy.Accepts(
+                command, evidence.effectObserved, evidence.evidenceType, evidence.lifecyclePhase);
         }
 
         private static CommandResultDto BuildVerifiedWorldResult(CommandRequest request, long receivedAt,
@@ -53,12 +53,13 @@ namespace ChronoArkGameBridge
         {
             WorldSnapshotDto before = trig.beforeSnapshot;
             // Enforce the contract defensively: custom evaluators cannot claim ok without explicit evidence.
-            if (finalDecision.ok && (!finalDecision.effectObserved || string.IsNullOrEmpty(finalDecision.evidenceType) || string.IsNullOrEmpty(finalDecision.lifecyclePhase)))
+            if (finalDecision.ok && !WorldEvidencePolicy.Accepts(request.commandType,
+                finalDecision.effectObserved, finalDecision.evidenceType, finalDecision.lifecyclePhase))
             {
                 finalDecision = CustomSettleDecision.Unknown(
                     500,
                     "ACTION_EVIDENCE_UNVERIFIED",
-                    "Custom settle evaluator attempted to report success without explicit action-specific evidence.",
+                    "Custom settlement lacks valid action-specific evidence or lifecycle phase.",
                     "ACTION_EVIDENCE_UNVERIFIED",
                     finalDecision.detail);
             }

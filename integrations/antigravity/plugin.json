@@ -1,0 +1,11 @@
+{
+  "name": "chronoark-gamebridge",
+  "displayName": "Chrono Ark GameBridge",
+  "description": "通过本机 GameBridge 观察《超时空方舟》的可见局面，在玩家授权后按指定存档游玩。",
+  "version": "1.0.0",
+  "suggestedPrompts": [
+    "检查 GameBridge 连接，告诉我当前场景和控制权限。",
+    "只观察当前局面，解释可选行动和各自的风险。",
+    "核对存档和授权后，执行一个合适的动作，核对回执并停下。"
+  ]
+}

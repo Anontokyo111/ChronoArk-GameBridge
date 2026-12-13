@@ -122,7 +122,7 @@ namespace ChronoArkGameBridge
                 };
             }
 
-            if (HasVerifiedActionEvidence(trigger))
+            if (HasVerifiedActionEvidence(request.commandType, trigger))
             {
                 return _ =>
                 {

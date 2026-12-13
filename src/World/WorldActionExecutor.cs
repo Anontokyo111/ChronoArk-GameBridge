@@ -432,7 +432,7 @@ namespace ChronoArkGameBridge
                 return BuildCustomWorldResult(request, receivedAt, trig, latest, finalDecision, out httpStatusCode);
             }
 
-            if (HasVerifiedActionEvidence(trig))
+            if (HasVerifiedActionEvidence(request.commandType, trig))
             {
                 try { latest = dispatcher.Invoke(captureWorldOnMainThread, 1500, shutdownToken) ?? before; }
                 catch (Exception) { }

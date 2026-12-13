@@ -1,8 +1,12 @@
 param(
-    [string]$GameDirectory = 'E:\SteamLibrary\steamapps\common\Chrono Ark'
+    [string]$GameDirectory = $env:CHRONOARK_GAME_DIRECTORY
 )
 
 $ErrorActionPreference = 'Stop'
+
+if (-not $GameDirectory) {
+    $GameDirectory = Join-Path ${env:ProgramFiles(x86)} 'Steam\steamapps\common\Chrono Ark'
+}
 $managed = Join-Path $GameDirectory 'ChronoArk_Data\Managed'
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $outDir = Join-Path $PSScriptRoot 'dist\offline-tests'

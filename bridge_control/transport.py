@@ -11,14 +11,51 @@ import urllib.parse
 import urllib.request
 
 
+def loopback_url(base_url):
+    match = re.fullmatch(r"http://(?:127\.0\.0\.1|localhost):([0-9]{1,5})", base_url)
+    return f"http://127.0.0.1:{match[1]}" if match else None
+
+
 def local_grant(host, port):
-    if host != "127.0.0.1" or port != 18765 or not os.getenv("LOCALAPPDATA"):
+    if (host not in ("127.0.0.1", "localhost") or type(port) is not int
+            or not 18765 <= port <= 18774 or not os.getenv("LOCALAPPDATA")):
         return None
+    file = Path(os.environ["LOCALAPPDATA"]) / "ChronoArkGameBridge" / f"control-{port}.key"
     try:
-        key = (Path(os.environ["LOCALAPPDATA"]) / "ChronoArkGameBridge" / "control-18765.key").read_text("ascii")
-    except (OSError, UnicodeError):
+        record = json.loads(file.read_text("ascii"))
+    except (OSError, ValueError):
         return None
-    return key if re.fullmatch("[0-9a-f]{32}", key) else None
+    if (isinstance(record, dict) and record.get("httpPort") == port
+            and all(isinstance(record.get(k), str) and re.fullmatch("[0-9a-f]{32}", record[k])
+                    for k in ("token", "sessionId", "grantId"))
+            and isinstance(record.get("writeSlot"), str) and re.fullmatch("Save[1-9][0-9]*", record["writeSlot"])):
+        return record
+    return None
+
+
+def grant_for(base_url):
+    local = loopback_url(base_url)
+    return local_grant("127.0.0.1", int(local.rsplit(":", 1)[1])) if local else None
+
+
+def verified_key(record, health):
+    if (record and isinstance(health, dict) and health.get("ok") is True
+            and health.get("requiresPlayerGrant") is True
+            and all(health.get(k) == record[k] for k in ("httpPort", "sessionId", "writeSlot", "grantId"))):
+        return record["token"]
+    return None
+
+
+def verify_connection(conn, record):
+    """Only the socket that answered health may carry the credential."""
+    conn.auto_open = False
+    conn.request("GET", "/health", headers={"Accept": "application/json"})
+    response = conn.getresponse()
+    health = json.loads(response.read())
+    if (response.status != 200 or response.will_close or conn.sock is None
+            or not verified_key(record, health)):
+        return None
+    return health
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -30,6 +67,7 @@ def request_json(
     base_url: str, read_timeout_s: float, method: str, path: str,
     body: Optional[Dict[str, Any]], timeout_s: Optional[float], raw_body_bytes: Optional[bytes],
 ) -> Tuple[int, Dict[str, Any]]:
+    base_url = loopback_url(base_url) or base_url
     url = base_url + path
     data = None
     headers = {"Accept": "application/json"}
@@ -41,10 +79,18 @@ def request_json(
         headers["Content-Type"] = "application/json; charset=utf-8"
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    if base_url == "http://127.0.0.1:18765" and method == "POST":
-        key = local_grant("127.0.0.1", 18765)
-        if key:
-            req.add_unredirected_header("X-GameBridge-Control", key)
+    record = grant_for(base_url) if method == "POST" and path.startswith("/inspect-tooltip?") else None
+    if record and urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).get("view") == ["native"]:
+        conn = http.client.HTTPConnection("127.0.0.1", record["httpPort"], timeout=timeout_s or read_timeout_s)
+        try:
+            conn.connect()
+            if not verify_connection(conn, record):
+                return 403, {"ok": False, "errorCode": "PLAYER_GRANT_REQUIRED"}
+            headers.update({"X-GameBridge-Control": record["token"], "Connection": "close"})
+            conn.request("POST", path, body=data, headers=headers)
+            return read_action(conn)
+        finally:
+            conn.close()
     eff_timeout = timeout_s if timeout_s is not None else read_timeout_s
 
     # Bypass system proxies for loopback 127.0.0.1 calls.
@@ -72,16 +118,16 @@ def action_address(base_url: str) -> Tuple[str, int, str]:
     return host, port, req_path
 
 
-def write_action(conn: http.client.HTTPConnection, req_path: str, req_bytes: bytes) -> None:
+def write_action(conn: http.client.HTTPConnection, req_path: str, req_bytes: bytes, grant=None) -> None:
     """Write the previously authorized bytes once, inside the gate's send callback."""
     conn.putrequest("POST", req_path)
     conn.putheader("Accept", "application/json")
     conn.putheader("Content-Type", "application/json; charset=utf-8")
     conn.putheader("Content-Length", str(len(req_bytes)))
     conn.putheader("Connection", "close")
-    key = local_grant(getattr(conn, "host", None), getattr(conn, "port", None))
-    if key:
-        conn.putheader("X-GameBridge-Control", key)
+    if (grant and req_path == "/action" and conn.host == "127.0.0.1"
+            and conn.port == grant["httpPort"]):
+        conn.putheader("X-GameBridge-Control", grant["token"])
     conn.endheaders(req_bytes)
 
 

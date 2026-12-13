@@ -3,7 +3,7 @@
   "Title": "Chrono Ark GameBridge",
   "Author": "Anontokyo111",
   "Version": "1.4.1",
-  "Description": "Local agent interface for Chrono Ark. Read-only by default. Requires a separate client. Back up saves before playing. F8 to review or revoke, F9 to allow local control. / 本地 AI 接口，默认只读。操作前请备份存档，另需客户端。",
+  "Description": "Local agent interface for Chrono Ark. GameBridge Connect adds native Google Antigravity support with read-only MCP by default and optional play in a selected save slot. Back up saves. F8 to review or revoke, F9 to grant local control. / 本地 AI 接口。另装 GameBridge Connect 可接入 Google Antigravity，默认只读，可指定存档游玩。请先备份存档。",
   "Dependencies": [],
   "TagList": [
     "Modding Tools"

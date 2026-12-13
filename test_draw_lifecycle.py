@@ -174,9 +174,11 @@ class DrawLifecycleTests(unittest.TestCase):
         client = _ReadOnlyClient(GovernanceGate(), _response(), {"sequence": 20, "stateHash": "after"})
         self.assertFalse(client.recover_draw_pending("buy"))
 
-    @unittest.skipUnless(os.environ.get("CHRONOARK_DRAW_PARITY_PATH"), "C# fixture was not requested")
     def test_real_csharp_receipts_match_python_schema(self):
-        first, second = json.loads(Path(os.environ["CHRONOARK_DRAW_PARITY_PATH"]).read_text(encoding="utf-8-sig"))
+        # Portable runs replay the synthetic C# DrawFixture. Full verification supplies a fresh export.
+        fixture = Path(__file__).parent / "tests/fixtures/draw_parity.json"
+        path = Path(os.environ.get("CHRONOARK_DRAW_PARITY_PATH", fixture))
+        first, second = json.loads(path.read_text(encoding="utf-8-sig"))
         gate = GovernanceGate()
         self.assertEqual(classify_command_result(first).kind, ResultClassification.DRAW_SELECTION_PENDING)
         command_id = first["commandId"]

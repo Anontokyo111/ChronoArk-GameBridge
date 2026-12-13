@@ -28,8 +28,8 @@ def overlay(slot, port, model):
     ]
 
 
-def native_entry(slot, companion=None, *, desktop=False):
-    config = {"python": sys.executable}
+def native_entry(slot, companion=None, *, desktop=False, port=18765):
+    config = {"python": sys.executable, "port": port}
     if slot:
         config["playSlot"] = slot
     if companion:
@@ -78,9 +78,9 @@ def main():
     if args.export_native and args.bundle:
         parser.error("Choose one export format")
     if args.export_native or args.native or args.bundle:
-        if args.port != 18765:
-            parser.error("The native companion currently uses port 18765")
-        entry = native_entry(args.play_slot, args.companion, desktop=bool(args.bundle or args.export_native))
+        if not 1 <= args.port <= 65535:
+            parser.error("Invalid port")
+        entry = native_entry(args.play_slot, args.companion, port=args.port, desktop=bool(args.bundle or args.export_native))
         if args.bundle:
             export_bundle(args.bundle, entry)
             return 0

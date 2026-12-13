@@ -112,6 +112,7 @@ class PendingUnknownCommand:
     request_fingerprint: Optional[str] = None
     modal_session_id: Optional[str] = None
     session_id: Optional[str] = None
+    grant_slot: Optional[str] = None
 
 
 @dataclass(frozen=True)

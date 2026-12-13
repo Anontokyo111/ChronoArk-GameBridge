@@ -9,6 +9,7 @@
 
 import argparse
 import copy
+from contextlib import closing, nullcontext
 from collections import OrderedDict
 import http.client
 import json
@@ -77,7 +78,9 @@ class GameBridgeClient:
         read_timeout_s: float = 5.0,
         governance_gate: Optional[GovernanceGate] = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        self.base_url = transport.loopback_url(base_url.rstrip("/")) or base_url.rstrip("/")
+        self.play_slot = None
+        self._requires_grant = False
         self.read_timeout_s = read_timeout_s
         self._observation_cache = ObservationCache()
         self._snapshot_sessions = OrderedDict()
@@ -104,7 +107,17 @@ class GameBridgeClient:
         )
 
     def health(self) -> Dict[str, Any]:
-        _, data = self._request_json("GET", "/health")
+        status, data = self._request_json("GET", "/health")
+        return self._observe_health(status, data)
+
+    def _observe_health(self, status, data):
+        if status == 200 and isinstance(data, dict) and data.get("ok") is True and transport.loopback_url(self.base_url):
+            self._requires_grant = data.get("requiresPlayerGrant") is True
+            session = data.get("sessionId")
+            slot = data.get("writeSlot") if self._requires_grant else self.play_slot
+            if (isinstance(session, str) and session and isinstance(slot, str)
+                    and re.fullmatch("Save[1-9][0-9]*", slot)):
+                self.governance.bind_journal(session, slot)
         if isinstance(data, dict) and type(data.get("equipWriteBlocked")) is bool:
             self.governance.observe_server_write_protection(data)
         return data
@@ -227,7 +240,6 @@ class GameBridgeClient:
         # binding commandType, commandId, timeoutMs, expectedBattleId, expectedSequence,
         # expectedStateHash, and payload, then send the identical pre-serialized bytes.
         frozen_payload = copy.deepcopy(payload) if payload is not None else {}
-        draw_binding = payload_binding(command_type, frozen_payload)
         req_body: Dict[str, Any] = {
             "protocolVersion": PROTOCOL_VERSION,
             "commandId": cid,
@@ -245,6 +257,45 @@ class GameBridgeClient:
                 and (expected_battle_id is None or isinstance(expected_battle_id, str))):
             with self._snapshot_sessions_lock:
                 expected_session_id = self._snapshot_sessions.get((expected_battle_id, expected_sequence, expected_state_hash))
+
+        grant = transport.grant_for(self.base_url)
+        host, port, req_path = transport.action_address(self.base_url)
+        connection = http.client.HTTPConnection(host, port, timeout=self.read_timeout_s) if grant else None
+        with closing(connection) if connection else nullcontext():
+            if grant or self._requires_grant:
+                health = None
+                if connection:
+                    try:
+                        connection.connect()
+                        health = transport.verify_connection(connection, grant)
+                    except (OSError, http.client.HTTPException, ValueError):
+                        return self._not_sent(cid, command_type)
+                if (not health or self.play_slot and self.play_slot != grant["writeSlot"]
+                        or expected_session_id is not None and expected_session_id != grant["sessionId"]):
+                    return 403, {"commandId": cid, "commandType": command_type, "ok": False,
+                                 "status": "REJECTED", "errorCode": "PLAYER_GRANT_REQUIRED"}
+                self._observe_health(200, health)
+                expected_session_id = grant["sessionId"]
+            return self._submit_prepared(req_body, req_bytes, expected_session_id, observed_state_version,
+                                         approval_id, approval_brief, http_timeout_s, grant, connection, req_path)
+
+    @staticmethod
+    def _not_sent(cid, command_type):
+        return 503, {"commandId": cid, "commandType": command_type, "ok": False, "status": "REJECTED",
+                     "executionStage": "NOT_STARTED", "errorCode": "TRANSPORT_NOT_SENT", "retryable": False}
+
+    def _submit_prepared(self, req_body, req_bytes, expected_session_id, observed_state_version,
+                         approval_id, approval_brief, http_timeout_s, grant, connection, req_path):
+        cid, command_type = req_body["commandId"], req_body["commandType"]
+        timeout_ms = req_body.get("timeoutMs")
+        expected_battle_id = req_body["expectedBattleId"]
+        draw_binding = payload_binding(command_type, req_body["payload"])
+        journal = self.governance.journal
+        scope = journal.scope if journal else None
+        if grant:
+            scope = (grant["sessionId"], grant["writeSlot"])
+        if scope and expected_session_id != scope[0]:
+            return 403, {"commandId": cid, "ok": False, "errorCode": "SESSION_MISMATCH"}
 
         # Unified programmatic governance gate + single-writer active_command lease BEFORE HTTP write.
         decision = self.governance.evaluate_action(
@@ -283,26 +334,36 @@ class GameBridgeClient:
                 eff_http_timeout = (http_timeout_s if command_type in BATTLE_ACTION_TYPES
                                     else max(eff_http_timeout, http_timeout_s))
 
-            # HF5-01, HF5-02 & E004-HF2: Keep active_command lease HELD across TCP connect, atomic
-            # permit+write, response read, AND complete_command()! The inner finally ONLY closes the
-            # socket; the lease is released atomically inside complete_command() (after latching any
-            # RECONCILIATION_REQUIRED / SAFE_STOP state under the same lock) or in the outer finally.
-            host, port, req_path = transport.action_address(self.base_url)
-
-            conn: Optional[http.client.HTTPConnection] = None
+            # Hold the lease through permit, transmission and classification.
+            conn = connection
             # Deterministic concurrency test seam (None in production).
             if self._before_send_hook is not None:
                 self._before_send_hook()
 
+            reserved = False
             try:
-                conn = http.client.HTTPConnection(host, port, timeout=eff_http_timeout)
-                conn.connect()
+                if conn is None:
+                    host, port, req_path = transport.action_address(self.base_url)
+                    conn = http.client.HTTPConnection(host, port, timeout=eff_http_timeout)
+                    conn.connect()
+                else:
+                    conn.sock.settimeout(eff_http_timeout)
+
+                # Health and TCP setup cannot dispatch a command. Commit the
+                # reservation only now, before any action bytes can be written.
+                if not self.governance.reserve_action(scope, cid, lease_token, draw_binding):
+                    return 403, {"ok": False, "commandId": cid, "commandType": command_type,
+                                 "status": "REJECTED", "errorCode": "RECONCILIATION_REQUIRED"
+                                 if self.governance.pending_unknown_command_ids else "COMMAND_ID_ALREADY_USED"}
+                reserved = True
 
                 def _write_request_bytes() -> None:
-                    transport.write_action(conn, req_path, req_bytes)
+                    transport.write_action(conn, req_path, req_bytes, grant)
 
                 permitted = self.governance.transmit_if_permitted(cid, _write_request_bytes, lease_token=lease_token)
                 if not permitted:
+                    if journal:
+                        journal.finish(cid)
                     return 403, {
                         "protocolVersion": PROTOCOL_VERSION,
                         "commandId": cid,
@@ -318,6 +379,10 @@ class GameBridgeClient:
 
                 http_code, resp_body = transport.read_action(conn)
             except Exception as exc:
+                if not reserved:
+                    if isinstance(exc, (OSError, http.client.HTTPException)):
+                        return self._not_sent(cid, command_type)
+                    raise
                 # HF5-01: Catch ALL exceptions including http.client.IncompleteRead / BadStatusLine /
                 # RemoteDisconnected / socket.timeout / OSError / ValueError.
                 # Lock RECONCILIATION_REQUIRED FIRST before read-only reconciliation queries.
@@ -329,11 +394,18 @@ class GameBridgeClient:
                 reconciled = self._reconcile_after_transport_failure(cid, command_type, f"{type(exc).__name__}: {exc}")
                 return 504, reconciled
             finally:
-                if conn is not None:
+                if conn is not None and connection is None:
                     try:
                         conn.close()
                     except Exception:
                         pass
+
+            # HTTP listener rejected the credential before parsing or dispatching a command.
+            if (http_code == 403 and isinstance(resp_body, dict) and "commandId" not in resp_body
+                    and resp_body.get("errorCode") == "PLAYER_GRANT_REQUIRED"):
+                if journal:
+                    journal.finish(cid)
+                return http_code, resp_body
 
             # Deterministic post-response / pre-classification test seam (lease MUST still be held!).
             if self._before_complete_hook is not None:
@@ -427,6 +499,26 @@ class GameBridgeClient:
             "reconciliation": reconciliation,
         }
 
+    def _pending_for_recovery(self, command_id):
+        if transport.grant_for(self.base_url) or self._requires_grant:
+            health = self.health()
+            journal = self.governance.journal
+            if (not journal or journal.scope != (health.get("sessionId"), health.get("writeSlot"))
+                    or self.play_slot and self.play_slot != health.get("writeSlot")):
+                return None
+        return self.governance.get_pending_unknown(command_id)
+
+    def _matches_scope(self, pending, snapshot):
+        journal = self.governance.journal
+        if not journal:
+            return pending.grant_slot is None
+        if journal.scope != (pending.session_id, pending.grant_slot):
+            return False
+        slot = snapshot.get("activeSaveSlot")
+        return (snapshot.get("sessionId") == pending.session_id == journal.scope[0]
+                and (slot is None or isinstance(slot, dict) and slot.get("slotName") == journal.scope[1]
+                     and slot.get("index") == int(journal.scope[1][4:]) - 1))
+
     def reconcile_pending(
         self,
         command_id: str,
@@ -443,7 +535,7 @@ class GameBridgeClient:
         if prior_effect_determined is not None and type(prior_effect_determined) is not bool:
             return False, None
 
-        pending = self.governance.get_pending_unknown(command_id)
+        pending = self._pending_for_recovery(command_id)
         if pending is None:
             return False, None
 
@@ -463,7 +555,7 @@ class GameBridgeClient:
         if snap_code != 200 or not isinstance(snap, dict):
             return False, None
         st = snap.get("state")
-        if not isinstance(st, dict):
+        if not isinstance(st, dict) or not self._matches_scope(pending, st):
             return False, None
         bid = st.get("battleId")
         seq = st.get("sequence")
@@ -518,7 +610,7 @@ class GameBridgeClient:
              concrete outcome of this exact command (never cleared by an unrelated valid snapshot
              or a generic/default summary!).
         """
-        pending = self.governance.get_pending_unknown(command_id)
+        pending = self._pending_for_recovery(command_id)
         if pending is None:
             return False, None, self.governance.get_equip_recovery_summary()
 
@@ -526,7 +618,7 @@ class GameBridgeClient:
             snap_code, snap = self.world_snapshot_checked()
         except Exception:
             return False, None, self.governance.get_equip_recovery_summary()
-        if snap_code != 200 or not isinstance(snap, dict):
+        if snap_code != 200 or not isinstance(snap, dict) or not self._matches_scope(pending, snap):
             return False, None, self.governance.get_equip_recovery_summary()
 
         seq = snap.get("sequence")
@@ -621,6 +713,9 @@ class GameBridgeClient:
         except Exception:
             return False
         if code != 200 or not isinstance(snapshot, dict):
+            return False
+        pending = self._pending_for_recovery(command_id)
+        if not pending or not self._matches_scope(pending, snapshot):
             return False
         version = make_state_version("world", snapshot.get("sequence"), snapshot.get("stateHash"))
         return self.governance.archive_history_unknown_and_resume(

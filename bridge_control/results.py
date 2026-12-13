@@ -264,6 +264,20 @@ def classify_recorded_command_result(
     result: Any, http_status: Optional[int], pending: PendingUnknownCommand
 ) -> ClassifiedResult:
     """Interpret factored verification only on a result fetched from command history."""
+    if pending.grant_slot:
+        if (not isinstance(result, dict) or result.get("commandType") != pending.command_type
+                or result.get("commandId") != pending.command_id
+                or pending.request_fingerprint and result.get("requestFingerprint") != pending.request_fingerprint):
+            return ClassifiedResult(ResultClassification.UNKNOWN, "HISTORY_IDENTITY_MISMATCH")
+        battle = result.get("snapshot")
+        for state in (result.get("worldSnapshot"), battle.get("state") if isinstance(battle, dict) else None):
+            if not isinstance(state, dict):
+                continue
+            slot = state.get("activeSaveSlot")
+            if (state.get("sessionId") != pending.session_id
+                    or slot is not None and (not isinstance(slot, dict) or slot.get("slotName") != pending.grant_slot
+                                             or slot.get("index") != int(pending.grant_slot[4:]) - 1)):
+                return ClassifiedResult(ResultClassification.UNKNOWN, "HISTORY_SCOPE_MISMATCH")
     classified = classify_command_result(
         result,
         expected_command_id=pending.command_id,

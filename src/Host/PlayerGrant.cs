@@ -7,16 +7,31 @@ namespace ChronoArkGameBridge
     // One local Windows user is the trust boundary. No credential is exposed via HTTP.
     internal sealed class PlayerGrant
     {
-        private readonly string file;
+        private readonly string directory;
+        private readonly string session;
+        private string file;
+        private string published;
+        private int port;
+        internal string GrantId { get; private set; }
         private volatile string token;
         private int index;
         private float until;
         private string prompt;
         internal string Slot { get; private set; }
 
-        internal PlayerGrant(string directory)
+        internal PlayerGrant(string directory, string session)
         {
-            file = Path.Combine(directory, "control-18765.key");
+            this.directory = directory;
+            this.session = session;
+        }
+
+        internal void Bind(int boundPort)
+        {
+            Revoke();
+            port = boundPort;
+            file = Path.Combine(directory, "control-" + port + ".key");
+            // Only the listener that now owns this prefix may retire a crashed instance's file.
+            if (File.Exists(file)) File.Delete(file);
         }
 
         internal bool Accepts(string value)
@@ -32,11 +47,24 @@ namespace ChronoArkGameBridge
         internal void Grant(ActiveSaveSlotDto active)
         {
             Revoke();
-            if (active == null || active.index < 0 || active.slotName != "Save" + (active.index + 1))
+            if (file == null || String.IsNullOrEmpty(session) || active == null || active.index < 0 || active.slotName != "Save" + (active.index + 1))
                 throw new InvalidOperationException("No verified save slot.");
             string key = Guid.NewGuid().ToString("N");
-            Directory.CreateDirectory(Path.GetDirectoryName(file));
-            File.WriteAllText(file, key);
+            string id = Guid.NewGuid().ToString("N");
+            string record = Newtonsoft.Json.JsonConvert.SerializeObject(new {
+                sessionId = session, httpPort = port, writeSlot = active.slotName, grantId = id, token = key
+            });
+            Directory.CreateDirectory(directory);
+            string temp = file + "." + id;
+            try
+            {
+                File.WriteAllText(temp, record);
+                if (File.Exists(file)) File.Replace(temp, file, null);
+                else File.Move(temp, file);
+            }
+            finally { File.Delete(temp); }
+            published = record;
+            GrantId = id;
             Slot = active.slotName;
             index = active.index;
             token = key;
@@ -44,7 +72,9 @@ namespace ChronoArkGameBridge
 
         internal void Revoke()
         {
-            string previous = token;
+            string previous = published;
+            published = null;
+            GrantId = null;
             token = null;
             Slot = null;
             prompt = null;

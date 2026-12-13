@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import sys
+import tempfile
 from threading import Thread
 import unittest
 from unittest.mock import Mock
@@ -90,6 +91,9 @@ class Fixture(BaseHTTPRequestHandler):
             "/result/known": dict(commandId="known", status="OUTCOME_UNKNOWN"),
             "/result/bad": dict(commandId="other"),
         }
+        if self.path == "/result/cmd-1" and getattr(self.server, "settled", False):
+            responses[self.path] = dict(commandId="cmd-1", commandType="camp_open",
+                                       status="SUCCEEDED", ok=True, protocolVersion=1)
         if self.path == "/result/stale" and hasattr(self.server, "rejection"):
             responses[self.path] = self.server.rejection
         self.send_response(200 if self.path in responses else 404)
@@ -112,8 +116,10 @@ class Fixture(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.end_headers()
+        known = body["commandId"] == "after-restart"
         self.wfile.write(json.dumps(dict(commandId=body["commandId"], commandType=body["commandType"],
-                                         ok=False, status="OUTCOME_UNKNOWN", protocolVersion=1)).encode())
+                                         ok=known, status="SUCCEEDED" if known else "OUTCOME_UNKNOWN",
+                                         protocolVersion=1)).encode())
 
 
 class StdioTest(unittest.TestCase):
@@ -124,7 +130,8 @@ class StdioTest(unittest.TestCase):
         self.run_adapter(True)
 
     def run_adapter(self, play):
-        with HTTPServer(("127.0.0.1", 0), Fixture) as http:
+        with tempfile.TemporaryDirectory() as root, HTTPServer(("127.0.0.1", 0), Fixture) as http:
+            self.state_root = root
             http.calls, http.sent = [], []
             http.human = True
             http.slot = 2
@@ -134,12 +141,14 @@ class StdioTest(unittest.TestCase):
                 asyncio.run(asyncio.wait_for(self.exercise(http, play), timeout=30))
             finally:
                 http.shutdown()
-            self.assertEqual([item["commandId"] for item in http.sent], ["stale", "cmd-1"] if play else [])
-            self.assertEqual(http.calls.count("POST"), 2 * int(play))
+            self.assertEqual([item["commandId"] for item in http.sent],
+                             ["stale", "cmd-1", "after-restart"] if play else [])
+            self.assertEqual(http.calls.count("POST"), 3 * int(play))
 
     async def exercise(self, http, play):
         script = Path(__file__).resolve().parents[1] / "bridge_mcp.py"
-        config = StdioServerParameters(command=sys.executable, args=["-X", "utf8", str(script), "--port", str(http.server_port)])
+        config = StdioServerParameters(command=sys.executable, env={"LOCALAPPDATA": self.state_root},
+                                       args=["-X", "utf8", str(script), "--port", str(http.server_port)])
         if play:
             config.args.extend(["--play-slot", "Save3"])
         async with stdio_client(config) as streams, ClientSession(*streams) as client:
@@ -200,6 +209,22 @@ class StdioTest(unittest.TestCase):
                 blocked = await call("act", **dict(action, command_id="cmd-2"))
                 self.assertEqual(blocked["httpStatus"], 403)
                 self.assertEqual(blocked["feedback"]["commandId"], "cmd-1")
+                # A separate interpreter must see the lock even while A is alive.
+                async with stdio_client(config) as other, ClientSession(*other) as restarted:
+                    await restarted.initialize()
+                    client = restarted
+                    self.assertEqual((await call("health"))["feedback"]["commandId"], "cmd-1")
+                    action["revision"] = (await call("observe", **world))["revision"]
+                    self.assertEqual((await call("act", **dict(action, command_id="blocked")))["httpStatus"], 403)
+                    original = dict(session_id="A", command_id="cmd-1")
+                    self.assertEqual((await call("result", **original))["httpStatus"], 404)
+                    self.assertFalse((await call("reconcile", **original))["cleared"])
+                    http.settled = True
+                    self.assertTrue((await call("reconcile", **original))["cleared"])
+                    action["revision"] = (await call("observe", **world))["revision"]
+                    await call("act", error=True, **action)
+                    reply = await call("act", **dict(action, command_id="after-restart"))
+                    self.assertTrue(reply["result"]["ok"])
                 return
             self.assertEqual(initial["view"]["world"]["sceneMode"], "camp")
             self.assertEqual((await call("observe", since=rev, **world))["changed"], {})

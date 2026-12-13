@@ -27,7 +27,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 
 class Pet:
-    def __init__(self, directory, events=None, slot=None):
+    def __init__(self, directory, events=None, slot=None, port=18765):
+        self.port = port
         self.events = events
         self.epoch = 0
         self.directory = directory
@@ -82,7 +83,7 @@ class Pet:
 
     def follow(self):
         try:
-            stream = (self.api.agent(self.session,self.slot,lambda: self.bound)
+            stream = (self.api.agent(self.session,self.slot,lambda: self.bound, self.port)
                       if self.events is not None else self.api.agent())
             for item in stream:
                 if not self.process or self.process.poll() is not None:
@@ -137,9 +138,10 @@ class Pet:
 
 
 async def run(options):
-    server = create_server(18765, options.play_slot)
+    port = getattr(options, "port", 18765)
+    server = create_server(port, options.play_slot)
     inbox = queue.Queue()
-    pet = Pet(options.companion, inbox if options.desktop else None, options.play_slot) if options.companion else None
+    pet = Pet(options.companion, inbox if options.desktop else None, options.play_slot, port) if options.companion else None
     latest_epoch = None
     action_epoch = None
     last_action = None
@@ -171,7 +173,7 @@ async def run(options):
         def bridge_express(session_id: str, speech: str = "", motion: str = "idle",
                            expression: str = "idle") -> dict:
             """Optional public Live2D cue for this game. Up to 32 characters, no private reasoning. Motion idle/tilt/nod/wave/shake/bow/surprise/celebrate/defeat. Expression idle/thinking/confident/confused/worried/happy. Confirm outcomes before celebrating."""
-            health = pet.api.request(18765, "/health")
+            health = pet.api.request(port, "/health")
             if not health.get("ok") or session_id != pet.session or session_id != health.get("sessionId"):
                 raise ToolError("Different game session. Read bridge_health.")
             cue = pet.api.public_cue(dict(speech=speech, motion=motion, expression=expression))
@@ -215,7 +217,7 @@ async def run(options):
                 raise ValueError("当前只读或需要对账，未续玩")
             from desktop_pet import granted
             resume = granted(h, options.play_slot)
-            world = pet.api.request(18765, "/world-snapshot")
+            world = pet.api.request(port, "/world-snapshot")
             slot = world.get("activeSaveSlot")
             # Before slot selection the player can still ask a question. End that
             # hold only in read-only mode, never schedule a follow-up from here.
@@ -377,7 +379,7 @@ async def run(options):
                         if pet.session and (pet.session != value["sessionId"] or
                                             not pet.process or pet.process.poll() is not None):
                             pet.close()
-                            pet = Pet(options.companion, inbox, options.play_slot)
+                            pet = Pet(options.companion, inbox, options.play_slot, port)
                             latest_epoch = None
                     if pet and name == "bridge_health" and owner in (None, agent):
                         try:
@@ -412,5 +414,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--desktop", action="store_true")
     parser.add_argument("--play-slot")
+    parser.add_argument("--port", type=int, default=18765)
     parser.add_argument("--companion", type=Path)
     asyncio.run(run(parser.parse_args()))

@@ -9,6 +9,7 @@ export const inject = ['tools']
 // A failed connection must never cause an automatic repeat of a gameplay action.
 export async function apply(ctx, config) {
   const args = ['-X', 'utf8', '-u', fileURLToPath(new URL('./worker.py', import.meta.url))]
+  if (config.port != null) args.push('--port', String(config.port))
   if (config.desktop) args.push('--desktop')
   if (config.playSlot) args.push('--play-slot', config.playSlot)
   if (config.companion) args.push('--companion', config.companion)

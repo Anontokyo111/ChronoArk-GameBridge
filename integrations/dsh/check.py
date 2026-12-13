@@ -47,7 +47,8 @@ class NativeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             (path / "companion.py").touch()
-            item = native_entry("Save3", path, desktop=True)["insert"][0]
+            item = native_entry("Save3", path, desktop=True, port=18766)["insert"][0]
+            self.assertEqual(item["config"]["port"], 18766)
             self.assertTrue(item["config"]["desktop"])
             self.assertIn("sessionController", item["inject"])
             self.assertNotIn("desktop", native_entry(None, path, desktop=True)["insert"][0]["config"])

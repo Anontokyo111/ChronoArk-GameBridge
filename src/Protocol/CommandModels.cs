@@ -510,6 +510,7 @@ namespace ChronoArkGameBridge
     {
         public bool requiresPlayerGrant;
         public string writeSlot;
+        public string grantId;
         public bool ok = true;
         public string modVersion = BridgeProtocol.ModVersion;
         public int schemaVersion = BridgeProtocol.SchemaVersion;

@@ -105,7 +105,7 @@ namespace ChronoArkGameBridge
                 Log("Native exchange branch observation unavailable: " + BattleSwapObservation.InstallationError);
             try { WorldActionExecutor.InstallHopeContinueObserver(); }
             catch (Exception ex) { Log("Native Hope Mode Continue observation unavailable: " + ex.GetBaseException().Message); }
-            grant = new PlayerGrant(outputDir);
+            grant = new PlayerGrant(outputDir, sessionId);
             httpServer.Grant = grant;
             httpServer.Start(BridgeProtocol.DefaultHttpPort);
 
@@ -165,6 +165,7 @@ namespace ChronoArkGameBridge
             {
                 writeSlot = grant != null ? grant.Slot : null,
                 requiresPlayerGrant = true,
+                grantId = grant != null ? grant.GrantId : null,
                 gameBuild = gameBuild,
                 sessionId = sessionId,
                 httpPort = httpServer != null ? httpServer.BoundPort : 0,
@@ -190,7 +191,7 @@ namespace ChronoArkGameBridge
 
         private void Update()
         {
-            if (grant != null && httpServer != null && httpServer.BoundPort == 18765) grant.Tick();
+            if (grant != null && httpServer != null && httpServer.IsRunning) grant.Tick();
             dispatcher.Drain();
         }
 

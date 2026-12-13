@@ -41,11 +41,11 @@ def create_server(port: int, play_slot: Optional[str] = None):
         raise ValueError("Expected SaveN, for example Save3")
     guard = RunConditions(allowed_save_slot=int(play_slot[4:]) - 1) if play_slot else None
     current = None
-    used_ids = set()
     last_rejection = None
     if not 1 <= port <= 65535:
         raise ValueError("Invalid GameBridge port")
     client = GameBridgeClient(f"http://127.0.0.1:{port}")
+    client.play_slot = play_slot
     cache = ObservationCache()
     lock = Lock()
     server = MCPServer("ChronoArk GameBridge", instructions=(
@@ -216,7 +216,8 @@ def create_server(port: int, play_slot: Optional[str] = None):
         nonlocal current, last_rejection
         with request():
             view = observed(session_id, revision, write=True)
-            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", command_id) or command_id in used_ids:
+            journal = client.governance.journal
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", command_id) or not journal or journal.used(command_id):
                 raise ToolError("Invalid or used command ID. Check bridge_result for existing commands.")
             if command_type not in AUTO_ACTION_TYPES:
                 raise ToolError("Not available for autonomous play. Return control to the player.")
@@ -232,7 +233,6 @@ def create_server(port: int, play_slot: Optional[str] = None):
             if gov.last_stop_reason in {"REJECTED:STALE_STATE", "REJECTED:STALE_MODAL_STATE"}:
                 gov.clear_safe_stop("reobserved_after_stale_state", f"{receipt['expectedSequence']}:{receipt['expectedStateHash']}")
             current = None
-            used_ids.add(command_id)
             last_rejection = None
             status, result = client.submit_action(
                 command_type, receipt["expectedBattleId"], receipt["expectedSequence"],
