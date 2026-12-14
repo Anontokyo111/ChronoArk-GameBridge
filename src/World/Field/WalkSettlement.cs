@@ -100,6 +100,7 @@ namespace ChronoArkGameBridge
         internal static CustomSettleDecision EvaluateBossExitAvailable(WorldSnapshotDto before, WorldSnapshotDto latest,
             bool doorAvailable, string detail)
         {
+            if (before == null || before.overworld == null) return null;
             if (latest == null || latest.sequence <= before.sequence || latest.sessionId != before.sessionId ||
                 !WorldStateReader.IsValidStateHash(latest.stateHash) || latest.sceneMode != "overworld" ||
                 latest.overworld == null || latest.overworld.movementLocked || latest.overworld.fullMapOpen ||

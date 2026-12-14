@@ -311,6 +311,19 @@ class CompactViewTests(unittest.TestCase):
         self.assertEqual(enemy["queuedActions"], [{"castSpeed": 10, "castSpeedDisplay": "9+"}])
         self.assertEqual(enemy["nextCastSpeedDisplay"], "9+")
 
+    def test_hand_card_target_fields_depend_on_action_table(self):
+        actions = compact_view({
+            "state": {"inBattle": True, "battleId": "B"},
+            "availableActions": {
+                "cards": [{"cardInstanceId": 2, "name": "Lucy Accelerate", "targetMode": "single_hand_card"}],
+                "battleItems": [{"itemIndex": 7, "targetMode": "single_hand_card"}],
+            },
+        })["actions"]
+        self.assertEqual(actions["targetModePayloadFields"],
+                         {"single_char": "targetActorId", "single_hand_card": "cardInstanceId"})
+        self.assertEqual(actions["cards"]["targetModePayloadFields"]["single_hand_card"], "targetCardInstanceId")
+        self.assertEqual(actions["battleItems"]["targetModePayloadFields"]["single_hand_card"], "cardInstanceId")
+
     def test_battle_keeps_public_data_targets_feasibility_and_modal_binding(self):
         raw = {
             "state": {

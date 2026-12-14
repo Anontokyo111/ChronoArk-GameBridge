@@ -515,6 +515,13 @@ namespace ChronoArkGameBridge
 
     internal sealed class HealthDto
     {
+        internal static string CanonicalSlotName(ActiveSaveSlotDto active)
+        {
+            return active != null && active.index >= 0 && active.slotName == "Save" + (active.index + 1L)
+                ? active.slotName : null;
+        }
+
+        public string activeSaveSlot;
         public bool requiresPlayerGrant;
 #if DEV_QA_AUTO_GRANT
         public readonly bool devQaBuild = true;

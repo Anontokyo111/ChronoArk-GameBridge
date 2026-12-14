@@ -19,6 +19,59 @@ pet = runner.pet
 
 
 class CompanionTests(unittest.TestCase):
+    def test_read_only_chat_tracks_health_slot_without_another_observation(self):
+        try:
+            import bridge_mcp
+        except ModuleNotFoundError as exc:
+            if exc.name == "mcp":
+                self.skipTest("Optional MCP SDK")
+            raise
+
+        tools = {}
+        health = dict(ok=True, sessionId="s", schemaVersion=1, protocolVersion=1, humanControl=True,
+                      writeSlot=None, activeSaveSlot="Save3")
+        snapshot = dict(sessionId="s", sequence=1, stateHash="H", sceneMode="camp",
+                        activeSaveSlot=dict(index=2, slotName="Save3"))
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, LOCALAPPDATA=temp), \
+                patch.object(bridge_mcp, "MCPServer") as server, \
+                patch.object(bridge_mcp.GameBridgeClient, "health", return_value=health), \
+                patch.object(bridge_mcp.GameBridgeClient, "world_snapshot", return_value=snapshot) as world:
+            server.return_value.tool.return_value = lambda fn: tools.setdefault(fn.__name__, fn)
+            bridge_mcp.create_server(18765)
+            probe, reply = tools["bridge_health"], tools["bridge_pet_reply"]
+            three = runner.PetChat("s", "Save3")
+            old = three.ask("three")
+            tools["bridge_observe"]("s", "world")
+            world.assert_called_once()
+            world.reset_mock()
+            self.assertEqual(probe()["pendingPetMessages"], [dict(id=old, text="three")])
+            health["activeSaveSlot"] = "Save2"
+            two = runner.PetChat("s", "Save2")
+            new = two.ask("two")
+            self.assertEqual(probe()["pendingPetMessages"], [dict(id=new, text="two")])
+            self.assertEqual(reply("s", "answer", new)["replyTo"], new)
+            self.assertEqual(two.replies(0)[0]["replyTo"], new)
+            with self.assertRaises(bridge_mcp.ToolError):
+                reply("s", "stale", old)
+            two.ask("still pending")
+            for active in (None, "Save0", "Save03", "Save2\n", snapshot["activeSaveSlot"]):
+                health["activeSaveSlot"] = active
+                self.assertNotIn("pendingPetMessages", probe())
+                with self.assertRaisesRegex(bridge_mcp.ToolError, "No active chat slot"):
+                    reply("s", "no slot")
+            world.assert_not_called()
+            self.assertEqual(three.pending(), [dict(id=old, text="three")])
+
+            # A legacy cached scope must not survive an explicit null, even if the field later disappears.
+            del health["activeSaveSlot"]
+            tools["bridge_observe"]("s", "world")
+            self.assertEqual(probe()["pendingPetMessages"], three.pending())
+            health["activeSaveSlot"] = None
+            self.assertNotIn("pendingPetMessages", probe())
+            del health["activeSaveSlot"]
+            self.assertNotIn("pendingPetMessages", probe())
+            world.assert_called_once()
+
     def test_health_skips_unknown_slot_and_never_waits_for_chat_writer(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Event

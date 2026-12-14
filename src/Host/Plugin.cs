@@ -165,6 +165,7 @@ namespace ChronoArkGameBridge
 
             return new HealthDto
             {
+                activeSaveSlot = HealthDto.CanonicalSlotName(WorldStateReader.ReadActiveSaveSlot()),
                 writeSlot = grant != null ? grant.Slot : null,
                 requiresPlayerGrant = true,
                 grantId = grant != null ? grant.GrantId : null,

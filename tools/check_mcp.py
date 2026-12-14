@@ -99,6 +99,8 @@ class Fixture(BaseHTTPRequestHandler):
             "/result/known": dict(commandId="known", status="OUTCOME_UNKNOWN"),
             "/result/bad": dict(commandId="other"),
         }
+        if hasattr(self.server, "active_slot"):
+            responses["/health"].update(writeSlot=None, activeSaveSlot=self.server.active_slot)
         if self.path == "/result/cmd-1" and getattr(self.server, "settled", False):
             responses[self.path] = dict(commandId="cmd-1", commandType="camp_open",
                                        requestFingerprint=fixture_fingerprint(self.server.sent[-1]),
@@ -200,6 +202,26 @@ class StdioTest(unittest.TestCase):
                     self.assertNotIn("pendingPetMessages", await call("health"))
                     http.session = "A"
                     await call("pet_reply", session_id="A", message="只读", reply_to=mid)
+                    self.assertEqual(http.calls[-2:], ["/health", "/world-snapshot"])
+
+                    http.active_slot = "Save3"
+                    old = chat.ask("three")
+                    await call("observe", session_id="A", scene="world")
+                    before = len(http.calls)
+                    self.assertEqual((await call("health"))["pendingPetMessages"], [dict(id=old, text="three")])
+                    http.active_slot = "Save2"
+                    other = PetChat("A", "Save2")
+                    new = other.ask("two")
+                    self.assertEqual((await call("health"))["pendingPetMessages"], [dict(id=new, text="two")])
+                    await call("pet_reply", session_id="A", message="answer", reply_to=new)
+                    self.assertEqual(other.replies(0)[0]["replyTo"], new)
+                    await call("pet_reply", session_id="A", message="stale", reply_to=old, error=True)
+                    other.ask("still pending")
+                    http.active_slot = None
+                    self.assertNotIn("pendingPetMessages", await call("health"))
+                    error = await call("pet_reply", session_id="A", message="title", error=True)
+                    self.assertIn("No active chat slot", error)
+                    self.assertEqual(http.calls[before:], ["/health"] * 6)
                     self.assertFalse(http.sent)
                     self.assertFalse(list(Path(self.state_root).rglob("*.key")))
             world = dict(session_id="A", scene="world")

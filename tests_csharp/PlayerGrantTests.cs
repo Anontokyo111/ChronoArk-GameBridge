@@ -9,6 +9,25 @@ using ChronoArkGameBridge;
 
 public static partial class CommandExecutorDynamicTests
 {
+    private static void Test_HealthActiveSaveSlot()
+    {
+        var active = new ActiveSaveSlotDto { index = 2, slotName = "Save3" };
+        var health = new HealthDto { activeSaveSlot = HealthDto.CanonicalSlotName(active) };
+        var json = JObject.Parse(StateSerializer.SerializeObject(health));
+        Assert((string)json["activeSaveSlot"] == "Save3" && health.writeSlot == null, "read-only slot");
+        health.activeSaveSlot = HealthDto.CanonicalSlotName(null);
+        json = JObject.Parse(StateSerializer.SerializeObject(health));
+        Assert(json["activeSaveSlot"] != null && json["activeSaveSlot"].Type == JTokenType.Null,
+            "an inactive slot must be explicit on the wire");
+        active.slotName = "Save03";
+        Assert(HealthDto.CanonicalSlotName(active) == null, "noncanonical name");
+        active.slotName = "Save2";
+        Assert(HealthDto.CanonicalSlotName(active) == null, "mismatched index");
+        active.index = -1;
+        active.slotName = "Save0";
+        Assert(HealthDto.CanonicalSlotName(active) == null, "negative index");
+    }
+
     private static void Test_PlayerGrant()
     {
         string dir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));

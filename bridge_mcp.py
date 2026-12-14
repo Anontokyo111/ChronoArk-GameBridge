@@ -99,7 +99,8 @@ def create_server(port: int, play_slot: Optional[str] = None, *, interrupted=Non
     def health_now():
         nonlocal current, chat_scope
         health = dict(client.health())
-        if chat_scope and (health.get("sessionId") != chat_scope[0] or health.get("ok") is not True
+        if chat_scope and ("activeSaveSlot" in health or health.get("sessionId") != chat_scope[0]
+                           or health.get("ok") is not True
                            or health.get("writeSlot") not in (None, chat_scope[1])):
             chat_scope = None
         # Only the local journal can attest an operator decision.
@@ -147,6 +148,19 @@ def create_server(port: int, play_slot: Optional[str] = None, *, interrupted=Non
             if type(index) is int and index >= 0 and active.get("slotName") == f"Save{index + 1}":
                 return active["slotName"]
 
+    def chat_slot(health, *, reply=False):
+        slot = play_slot or health.get("writeSlot")
+        if slot:
+            return slot
+        if "activeSaveSlot" in health:
+            active = health["activeSaveSlot"]
+            return active if isinstance(active, str) and re.fullmatch(r"Save[1-9][0-9]*", active) else None
+        # Legacy DLLs only. Health reads the observation cache under lock. Replies
+        # revalidate outside the lock without changing the shared client's governance.
+        if reply:
+            return world_slot(GameBridgeClient(client.base_url).world_snapshot(), health["sessionId"])
+        return chat_scope and chat_scope[1]
+
     @server.tool(annotations=read)
     def bridge_health() -> dict:
         """Get sessionId, protocolVersion, schemaVersion, inBattle humanControl and writeSlot. When requiresPlayerGrant is true, only the player can grant control with F8 then F9."""
@@ -159,7 +173,7 @@ def create_server(port: int, play_slot: Optional[str] = None, *, interrupted=Non
                 data["feedback"] = guidance("blocked", gov.last_stop_reason)
             elif data.get("ok") is not True:
                 data["feedback"] = guidance("connection", "HEALTH_UNAVAILABLE")
-            slot = play_slot or data.get("writeSlot") or (chat_scope and chat_scope[1])
+            slot = chat_slot(data)
         data.pop("pendingPetMessages", None)
         if data.get("ok") is True and slot:
             try:
@@ -176,13 +190,10 @@ def create_server(port: int, play_slot: Optional[str] = None, *, interrupted=Non
         """Display local pet text (1-320 chars). Use a pendingPetMessages id as reply_to. No game input, grant or handback."""
         with request():
             health = check(session_id)
-            slot = play_slot or health.get("writeSlot")
         try:
+            slot = chat_slot(health, reply=True)
             if not slot:
-                # Revalidate read-only replies without touching the shared client's governance.
-                slot = world_slot(GameBridgeClient(client.base_url).world_snapshot(), session_id)
-                if not slot:
-                    raise ToolError("No active chat slot.")
+                raise ToolError("No active chat slot.")
             chat = pet_chat.PetChat(session_id, slot)
             return dict(id=chat.reply(message, reply_to, motion, expression), replyTo=reply_to)
         except (ValueError, OSError, sqlite3.Error, RuntimeError, HTTPException) as exc:
@@ -197,7 +208,7 @@ def create_server(port: int, play_slot: Optional[str] = None, *, interrupted=Non
         view = compact_decision_view(raw)
         if view["kind"] != scene or view["receipt"].get("sessionId") != session_id:
             raise ToolError("Snapshot belongs to another session. Refresh health.")
-        if scene == "world" and not play_slot:
+        if scene == "world" and not play_slot and "activeSaveSlot" not in health:
             chat_scope = (session_id, world_slot(raw, session_id))
         table, choices = {}, None
         if guard:

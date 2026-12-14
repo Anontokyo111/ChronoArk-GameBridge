@@ -23,6 +23,7 @@ public static partial class CommandExecutorDynamicTests
     public static int Main()
     {
         Run("WorldEvidence_RegisteredPairsAndRoutes", Test_WorldEvidence);
+        Run("Health_ActiveSaveSlot", Test_HealthActiveSaveSlot);
         Run("PlayerGrant_BindsSlotAndRevokes", Test_PlayerGrant);
         Run("PlayerGrant_DefaultAndOccupiedPort", Test_GrantListeners);
         Run("PlayerGrant_NewSessionRotatesKey", Test_GrantRotation);

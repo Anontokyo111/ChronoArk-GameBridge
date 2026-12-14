@@ -1715,6 +1715,16 @@ public static partial class CommandExecutorDynamicTests
         }
     }
 
+    private static void TestBossExitMissingBaseline()
+    {
+        var after = FrameSnapshot("overworld", 13, 8);
+        after.sequence = 1;
+        var before = FrameSnapshot("overworld", 13, 8);
+        before.overworld = null;
+        Assert(WorldActionExecutor.EvaluateBossExitAvailable(null, after, true, "walk") == null, "missing snapshot");
+        Assert(WorldActionExecutor.EvaluateBossExitAvailable(before, after, true, "walk") == null, "missing overworld");
+    }
+
     private static void TestBossExitRejections()
     {
         Vector2? anchor = Vector2.zero;
@@ -3301,6 +3311,7 @@ public static partial class CommandExecutorDynamicTests
         Run("Frame_BossExitStage12", () => TestBossExitStop(false, false));
         Run("Frame_BossExitStage22AlreadyOnTile", () => TestBossExitStop(true, false));
         Run("Frame_BossExitStillMoving", () => TestBossExitStop(true, true));
+        Run("Frame_BossExitMissingBaseline", TestBossExitMissingBaseline);
         Run("Frame_BossExitRejections", TestBossExitRejections);
         Run("Frame_CollisionBeforeTileEventDispatch", () => TestFrameCollision(false, interact: true));
         Run("Frame_CollisionSettlesShortOfTarget", () => TestFrameCollision(false));
