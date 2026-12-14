@@ -119,7 +119,7 @@ class ActionJournal:
             self._step(db, cid, dict(context, errorCode=code if isinstance(code, str) else "BLOCKED",
                                      errorMessage=message if isinstance(message, str) else ""))
 
-    def step_failure(self):
+    def step_failure(self, health=None):
         with self.connection() as db:
             db.execute("BEGIN")
             step = db.execute("SELECT id,context,updated FROM action_steps WHERE session=? AND slot=?",
@@ -128,11 +128,14 @@ class ActionJournal:
                              self.scope).fetchone()
             if row:
                 record = json.loads(row[1])
-                context = json.loads(step[1]) if step and step[0] == row[0] else {}
+                context = json.loads(step[1]) if step is not None and step[0] == row[0] else {}
                 # A reservation precedes transmission. Show explicit failures immediately,
                 # and recover orphaned reservations even if the submitting process died.
-                if context and not context.get("errorCode") and time.time() - step[2] < 5:
-                    return None
+                if not context.get("errorCode"):
+                    if (not health or health.get("ok") is not True or health.get("sessionId") != self.scope[0]
+                            or health.get("actionInFlight") is not False or health.get("activeCommandId") == row[0]
+                            or (step is not None and step[0] == row[0] and time.time() - step[2] < 3)):
+                        return None
                 context.setdefault("errorCode", "OUTCOME_UNKNOWN")
                 context.setdefault("actionLabel", record.get("command_type") or row[0])
                 return dict(context, commandId=row[0], unknown=True)

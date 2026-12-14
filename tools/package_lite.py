@@ -24,7 +24,7 @@ def build(path):
     for name in PET:
         files["app/integrations/dsh/"+name] = ROOT/"integrations/dsh"/name
     files["app/tools/companion_pet.py"] = ROOT/"tools/companion_pet.py"
-    for module in ("__init__", "approvals", "feedback", "journal", "mcp_protocol", "policy", "recovery", "outcomes", "reconciliation", "requests", "results", "settlement", "transport"):
+    for module in ("__init__", "approvals", "feedback", "journal", "pet_chat", "mcp_protocol", "policy", "recovery", "outcomes", "reconciliation", "requests", "results", "settlement", "transport"):
         name = "bridge_control/"+module+".py"
         files["app/"+name] = ROOT/name
     files.update({"app/tools/resolve_unknown.py": ROOT/"tools/resolve_unknown.py",

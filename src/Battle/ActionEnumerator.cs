@@ -132,7 +132,7 @@ namespace ChronoArkGameBridge
             {
                 Skill skill = allyTeam.Skills[i];
                 HandCardDto cardDto = (snapshot.hand != null && i < snapshot.hand.Count) ? snapshot.hand[i] : null;
-                result.cards.Add(EvaluateCard(battle, skill, cardDto, i, result.ready, result.readinessReason, allCandidates));
+                result.cards.Add(EvaluateCard(battle, snapshot.hand, skill, cardDto, i, result.ready, result.readinessReason, allCandidates));
             }
 
             // Enumerate Fixed Abilities (Phase 1)
@@ -438,14 +438,14 @@ namespace ChronoArkGameBridge
             return dto;
         }
 
-        private AvailableCardActionDto EvaluateCard(
-            BattleSystem battle,
+        internal AvailableCardActionDto EvaluateCard(
+            BattleSystem battle, List<HandCardDto> hand,
             Skill skill,
             HandCardDto cardDto,
             int handIndex,
             bool gateReady,
             string gateReason,
-            List<BattleChar> allCandidates)
+            List<BattleChar> allCandidates, Func<SkillButton, bool> buttonActive = null)
         {
             var action = new AvailableCardActionDto
             {
@@ -505,7 +505,7 @@ namespace ChronoArkGameBridge
 
             string targetTypeKey = skill.TargetTypeKey;
             action.targetTypeKey = targetTypeKey;
-            action.targetMode = ClassifyTargetMode(targetTypeKey);
+            action.targetMode = CardTargetMode(skill.MySkill, targetTypeKey);
 
             if (action.targetMode == TargetModeUnsupported)
             {
@@ -518,7 +518,23 @@ namespace ChronoArkGameBridge
             }
 
             action.supported = true;
-            action.requiresTarget = action.targetMode == TargetModeSingleChar;
+            action.requiresTarget = action.targetMode == TargetModeSingleChar || action.targetMode == TargetModeSingleHandCard;
+            if (action.targetMode == TargetModeSingleHandCard)
+            {
+                action.candidateCardInstanceIds = new List<int>();
+                foreach (var candidate in hand)
+                {
+                    Skill native;
+                    if (candidate != null && !candidate.masked && registry.TryResolveSkill(candidate.instanceId, out native)
+                        && CanAccelerate(battle, skill, native, buttonActive))
+                        action.candidateCardInstanceIds.Add(candidate.instanceId);
+                }
+                if (action.candidateCardInstanceIds.Count == 0)
+                {
+                    action.blockedReason = "NO_VALID_TARGETS";
+                    return action;
+                }
+            }
 
             // Use the same target checks as the final dispatch.
             if (action.targetMode == TargetModeSingleChar || action.targetMode == TargetModeNoTargetConfirm)
@@ -666,10 +682,19 @@ namespace ChronoArkGameBridge
 
         internal static bool IsBattleItemCardTarget(string itemKey, Skill card)
         {
-            return card != null && card.Master != null && !card.Master.Dummy && !card.BasicSkill
-                && card.MyButton != null && card.MyButton.isActiveAndEnabled && ReferenceEquals(card.MyButton.Myskill, card)
-                && !card.MyButton.IsNowCasting && card.MyButton.ClickDelegate == null
+            return IsHandTargetButton(card)
                 && IsBattleItemCardEligible(itemKey, card.Master.IsLucy, card.MySkill != null && card.MySkill.Rare);
+        }
+
+        // Unity's native Behaviour getter is unavailable in the offline CLR.
+        private static readonly Func<SkillButton, bool> NativeButtonActive = button => button.isActiveAndEnabled;
+
+        private static bool IsHandTargetButton(Skill card, Func<SkillButton, bool> buttonActive = null)
+        {
+            return card != null && card.Master != null && !card.Master.Dummy && !card.BasicSkill
+                && card.MyButton != null && ReferenceEquals(card.MyButton.Myskill, card)
+                && (buttonActive ?? NativeButtonActive)(card.MyButton)
+                && !card.MyButton.IsNowCasting && card.MyButton.ClickDelegate == null;
         }
 
         internal static bool IsBattleItemCardEligible(string itemKey, bool isLucy, bool rare)
@@ -697,6 +722,30 @@ namespace ChronoArkGameBridge
             if (skillKey == GDEItemKeys.Skill_S_Potion_Healer) return GDEItemKeys.CharRole_Role_Support;
             if (skillKey == GDEItemKeys.Skill_S_Potion_Tanker) return GDEItemKeys.CharRole_Role_Tank;
             return null;
+        }
+
+        internal static string CardTargetMode(GDESkillData definition, string type)
+        {
+            // ShallowClone assigns a new GUID to Key. CloneSkill preserves the definition in KeyID.
+            return CardTargetMode(string.IsNullOrEmpty(definition.KeyID) ? definition.Key : definition.KeyID, type);
+        }
+
+        internal static string CardTargetMode(string key, string type)
+        {
+            if (key == GDEItemKeys.Skill_S_Lucy_0 || key == GDEItemKeys.Skill_S_Lucy_0_Plus)
+                return type == GDEItemKeys.s_targettype_skill ? TargetModeSingleHandCard : TargetModeUnsupported;
+            return ClassifyTargetMode(type);
+        }
+
+        internal static bool CanAccelerate(BattleSystem battle, Skill source, Skill target,
+            Func<SkillButton, bool> buttonActive = null)
+        {
+            return source != null && source.MySkill != null && source.Master != null && source.Master.IsLucy
+                && CardTargetMode(source.MySkill, source.TargetTypeKey) == TargetModeSingleHandCard
+                && source.MySkill.Target != null && source.MySkill.Target.Key == GDEItemKeys.s_targettype_skill
+                && source.Counting == 0 && target != null && !ReferenceEquals(source, target)
+                && battle.AllyTeam.Skills.Contains(target) && IsHandTargetButton(target, buttonActive)
+                && !battle.SkillTargetReturn(source, target);
         }
 
         internal static string ClassifyBattleItemTargetMode(string key)

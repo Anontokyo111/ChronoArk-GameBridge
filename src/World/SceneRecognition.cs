@@ -33,6 +33,7 @@ namespace ChronoArkGameBridge
             internal bool inBattle;
             internal bool hasBlockingOverlay;
             internal EndgameTrueEndingActions.MasterScene masterScene;
+            internal bool atDeparturePortal;
             internal bool hasArkCode;
             internal bool hasStageSystem;
             internal bool hasStageMap;
@@ -96,7 +97,7 @@ namespace ChronoArkGameBridge
             if (kind == ArkFieldSceneKind.ArkReady)
             {
                 sceneMode = "ark";
-                return true;
+                return input.atDeparturePortal;
             }
             if (kind == ArkFieldSceneKind.OverworldStage)
             {
@@ -128,6 +129,7 @@ namespace ChronoArkGameBridge
                 hasBlockingOverlay = hasBlockingOverlay,
                 masterScene = EndgameTrueEndingActions.ReadMasterScene(field != null ? field.NowMap : null,
                     run != null ? run.NowStageMapKey : null),
+                atDeparturePortal = arkCode != null && AtDeparturePortal(ReadArk(arkCode, false)),
                 hasArkCode = arkCode != null,
                 hasStageSystem = st != null,
                 hasStageMap = st != null && st.Map != null,

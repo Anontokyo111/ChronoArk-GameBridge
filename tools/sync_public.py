@@ -19,7 +19,7 @@ if __package__:
 else:
     from package_companion import FILES
 
-EXTRA = {"tools/companion_pet.py", "tools/package_companion.py", "tools/dsh_next.py", "test_wave2.py",
+EXTRA = {"bridge_control/pet_chat.py", "tools/companion_pet.py", "tools/package_companion.py", "tools/dsh_next.py", "test_wave2.py",
          *("integrations/dsh/"+name for name in (*FILES, "PreviewCheck.cs", "check.py", "test_loop.py")),
          "tools/resolve_unknown.py", "docs/LIVE_BUG_REGISTRY.md", "test_wave1.py", "tools/package_lite.py","tools/verify.ps1", "tools/verify_python.py", ".github/workflows/verify.yml",
          "tests/fixtures/draw_parity.json", "tools/antigravity_setup.py", "tools/sync_public.py"}
@@ -66,6 +66,8 @@ def digest(data):
 
 
 def normalized(data):
+    if data and data.startswith(b"\0\0\1\0"):
+        return data  # ICO resources are byte-exact.
     return None if data is None else data.decode("utf-8-sig").replace("\r\n", "\n")
 
 

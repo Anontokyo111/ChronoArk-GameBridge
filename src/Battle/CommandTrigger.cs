@@ -382,7 +382,18 @@ namespace ChronoArkGameBridge
             }
 
             BattleChar targetChar = null;
-            if (cardAction.targetMode == ActionEnumerator.TargetModeSingleChar)
+            Skill targetCard = null;
+            int? targetCardId = request.payload.targetCardInstanceId;
+            if (cardAction.targetMode == ActionEnumerator.TargetModeSingleHandCard)
+            {
+                if (!PublishedHandTarget(cardAction, request.payload, before.state) ||
+                    !registry.TryResolveSkill(targetCardId.Value, out targetCard) ||
+                    !ActionEnumerator.CanAccelerate(battle, skill, targetCard))
+                    return TriggerOutcome.Reject(409, "INVALID_TARGET_CARD", "Choose an eligible visible hand card.", false, before);
+            }
+            else if (targetCardId.HasValue)
+                return TriggerOutcome.Reject(400, "UNEXPECTED_TARGET_CARD", "This skill cannot target a hand card.", false, before);
+            else if (cardAction.targetMode == ActionEnumerator.TargetModeSingleChar)
             {
                 string targetId = request.payload.targetActorId;
                 if (string.IsNullOrEmpty(targetId))
@@ -417,12 +428,12 @@ namespace ChronoArkGameBridge
             // Any failure from this point onward MUST report OUTCOME_UNKNOWN, never plain REJECTED.
             actionGate.ResetStability();
             tracker.SetStage(ExecutionStage.SideEffectPossible);
-            BattleTerminalSettlement.BindSkill(skill, targetChar, cardAction.targetTypeKey);
+            BattleTerminalSettlement.BindSkill(skill, targetChar, cardAction.targetTypeKey, targetCard);
             var oldCasts = battle.CastSkills == null ? null : battle.CastSkills.ToArray();
             Func<TriggerOutcome> played = () =>
             {
                 var result = TriggerOutcome.Success(before);
-                result.cardCastQueued = HasNewCardCast(oldCasts, battle.CastSkills, skill, targetChar,
+                result.cardCastQueued = targetCard == null && HasNewCardCast(oldCasts, battle.CastSkills, skill, targetChar,
                     cardAction.targetMode == ActionEnumerator.TargetModeNoTargetImmediate ? skill : null);
                 return result;
             };
@@ -445,7 +456,8 @@ namespace ChronoArkGameBridge
                     before);
             }
 
-            if (targetChar == null || !ActionEnumerator.CanSelectTarget(targetChar, skill))
+            if (targetCard != null ? !ActionEnumerator.CanAccelerate(battle, skill, targetCard)
+                : targetChar == null || !ActionEnumerator.CanSelectTarget(targetChar, skill))
             {
                 battle.TargetSelectCancel();
                 return TriggerOutcome.Unknown(504, "TARGET_INVALID_AFTER_SELECT",
@@ -453,7 +465,8 @@ namespace ChronoArkGameBridge
                     before);
             }
 
-            targetChar.Click();
+            if (targetCard != null) targetCard.MyButton.Click();
+            else targetChar.Click();
 
             if (battle.TargetSelecting && ReferenceEquals(battle.SelectedSkill, skill))
             {
@@ -465,6 +478,14 @@ namespace ChronoArkGameBridge
 
             tracker.SetStage(ExecutionStage.Triggered);
             return played();
+        }
+
+        internal static bool PublishedHandTarget(AvailableCardActionDto action, CommandPayload payload, GameStateSnapshot state)
+        {
+            int? id = payload.targetCardInstanceId;
+            return id.HasValue && id.Value > 0 && id != action.cardInstanceId && payload.targetActorId == null &&
+                action.candidateCardInstanceIds != null && action.candidateCardInstanceIds.Contains(id.Value) &&
+                IsVisibleBattleItemCardTarget(state, id.Value);
         }
 
         internal static string ConfirmationAnchor(System.Collections.Generic.IList<string> selectable, string requested)

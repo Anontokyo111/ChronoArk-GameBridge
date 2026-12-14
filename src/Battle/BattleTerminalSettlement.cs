@@ -37,7 +37,7 @@ namespace ChronoArkGameBridge
         private sealed class Lease
         {
             internal BattleSystem battle;
-            internal Skill skill;
+            internal Skill skill, handTarget;
             internal BattleChar anchor;
             internal string targetType;
             internal SaveBinding save;
@@ -578,13 +578,14 @@ namespace ChronoArkGameBridge
             };
         }
 
-        internal static void BindSkill(Skill skill, BattleChar anchor = null, string targetType = null)
+        internal static void BindSkill(Skill skill, BattleChar anchor = null, string targetType = null, Skill handTarget = null)
         {
             lock (gate)
             {
                 if (active == null) return;
                 active.skill = skill;
                 active.anchor = anchor;
+                active.handTarget = handTarget;
                 active.targetType = targetType;
                 active.duel = FinalDuel.Bind(active);
             }
@@ -653,7 +654,7 @@ namespace ChronoArkGameBridge
         {
             lock (gate)
             {
-                if (!Bound(active) || active.candidate != 0 ||
+                if (!Bound(active) || active.handTarget != null || active.candidate != 0 ||
                     !MatchesSkillExecution(active.skill, __0, __instance, invoking, active.queuedForce, executingForce)) return;
                 string id = active.request.payload != null ? active.request.payload.targetActorId : null;
                 BattleChar target;
@@ -698,7 +699,7 @@ namespace ChronoArkGameBridge
             __state = null;
             lock (gate)
             {
-                if (!Bound(active) || active.candidate != 0 || active.request.commandType != "play_card" ||
+                if (!Bound(active) || active.candidate != 0 || active.handTarget != null || active.request.commandType != "play_card" ||
                     !ReferenceEquals(__instance, active.battle)) return;
                 string id = active.request.payload.targetActorId;
                 BattleChar explicitTarget;
@@ -731,10 +732,21 @@ namespace ChronoArkGameBridge
             return ReferenceEquals(targets[0], expected);
         }
 
-        private static void UsedHandSkill(BattleAlly __instance, Skill __0)
+        internal static bool MatchesHandTarget(Skill target, List<Skill> actual)
         {
-            // This overload has no actor target. Use the same command, skill and caster binding.
-            UsedSkill(__instance, __0, null);
+            return target != null && actual != null && actual.Count == 1 && ReferenceEquals(actual[0], target);
+        }
+
+        private static void UsedHandSkill(BattleAlly __instance, Skill __0, List<Skill> __1)
+        {
+            lock (gate)
+            {
+                if (!Bound(active) || active.candidate != 0) return;
+                if (active.handTarget == null) UsedSkill(__instance, __0, null);
+                else if (MatchesHandTarget(active.handTarget, __1) &&
+                    MatchesSkillExecution(active.skill, __0, __instance, invoking, active.queuedForce, executingForce))
+                    active.accepted = "BOUND_SKILL_USED";
+            }
         }
 
         internal static bool MatchesSkillExecution(Skill bound, Skill executed, BattleChar caster,

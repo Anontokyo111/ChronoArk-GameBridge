@@ -59,5 +59,6 @@ $sources += Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'tests_csharp') 
 & $csc @argsList @sources
 if ($LASTEXITCODE -ne 0) { throw "Test compilation failed" }
 
+$env:GB_TEST_GDATA = Join-Path $GameDirectory "ChronoArk_Data\StreamingAssets\gdata.json"
 & $exe
 exit $LASTEXITCODE

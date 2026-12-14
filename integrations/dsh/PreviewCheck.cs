@@ -26,6 +26,9 @@ partial class Preview {
   Assert(longPhrase.duration>longPhrase.lips.Length/30.0+1);
   var app=new Application();
   w=(DesktopPet)Activator.CreateInstance(typeof(DesktopPet),flags,null,new object[]{""},null);
+#if CHECK_ICON
+  Assert(w.Icon!=null && Get<Window>("dialog").Icon==w.Icon && Get<Window>("help").Icon==w.Icon);
+#endif
   Assert(w.AllowsTransparency && ((SolidColorBrush)w.Background).Color.A==0);
   Assert(Get<Border>("panel").Visibility==Visibility.Hidden);
   w.RaiseEvent(new System.Windows.Input.MouseEventArgs(System.Windows.Input.Mouse.PrimaryDevice,0){RoutedEvent=UIElement.MouseEnterEvent});
@@ -42,6 +45,18 @@ partial class Preview {
    Assert(Get<TextBlock>("hint").Text=="请回到当前会话继续对话");
    Assert(!Get<Button>("submit").Content.ToString().Contains("DSH"));
   }
+  Send(new Cue{source="HOST",host=new HostInfo{displayName="Codex"},
+       capabilities=new Capabilities{chat=true,takeover=true,resolveUnknown=true}});
+  Send(new Cue{source="PILOT",mode="agent"});
+  Click("ask");
+  Assert(Get<TextBox>("input").Visibility==Visibility.Visible && !Get<Button>("submit").IsEnabled);
+  Send(new Cue{source="PILOT",mode="human"});
+  Get<TextBox>("input").Text="为何换牌？";Click("submit");
+  Send(new Cue{source="DELIVERY",mode="ok",questionId=Get<string>("questionId")});
+  Send(new Cue{source="AVATAR",speech="保留费用",motion="nod",expression="happy"});
+  Assert(Get<Window>("dialog").IsVisible && Get<TextBlock>("history").Text.Contains("为何换牌？")
+      && Get<TextBlock>("history").Text.Contains("保留费用") && Get<TextBlock>("speech").Text=="保留费用");
+  Get<Window>("dialog").Hide();
   var step=new Cue{source="STEP",commandId="cmd",unknown=true,summary="Stage1_1 大地图 · 使用技能书",errorCode="TIMEOUT"};
   Send(step);
   Assert(Get<Window>("help").IsVisible && !Get<StackPanel>("decisions").IsEnabled);

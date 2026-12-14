@@ -120,11 +120,12 @@ public sealed class DesktopPet : Window {
         pilot.IsEnabled=caps.takeover && ready && !waiting && !(human && failure!=null && failure.unknown);
         decisions.IsEnabled=!resolving && caps.resolveUnknown && failure!=null && failure.canResolve && mode!="offline";
         ask.Content=caps.ask?"提问":"对话";
-        input.Visibility=submit.Visibility=caps.ask?Visibility.Visible:Visibility.Collapsed;
+        bool conversation=caps.ask || caps.chat;
+        input.Visibility=submit.Visibility=conversation?Visibility.Visible:Visibility.Collapsed;
         submit.Content="发送到当前 "+host+" 会话";
         ask.IsEnabled=ready;input.IsReadOnly=waiting;
-        submit.IsEnabled=caps.ask && human && ready && !waiting && input.Text.Trim().Length>0;
-        hint.Text=!caps.ask?"请回到当前会话继续对话":waiting?"正在发给当前会话…":human?"可以继续提问。关闭此窗口会保留接管。":
+        submit.IsEnabled=conversation && human && ready && !waiting && input.Text.Trim().Length>0;
+        hint.Text=!conversation?"请回到当前会话继续对话":waiting?"正在发给当前会话…":human?"可以继续提问。关闭此窗口会保留接管。":
             busy?"等待当前动作完成，游戏不会暂停。":"请等待游戏确认接管。";
     }
     void Switch(){
@@ -140,7 +141,7 @@ public sealed class DesktopPet : Window {
     }
     void Ask(){
         if(!ask.IsEnabled)return;
-        if(caps.ask && mode=="agent")Switch();
+        if((caps.ask || caps.chat) && mode=="agent")Switch();
         if(dialog.Owner==null)dialog.Owner=this;
         var r=SystemParameters.WorkArea;
         dialog.Left=Math.Max(r.Left,Math.Min(r.Right-dialog.Width,Left>r.Left+dialog.Width?Left-dialog.Width-10:Left+Width+10));
@@ -176,16 +177,17 @@ public sealed class DesktopPet : Window {
             if(!waiting || c.questionId!=questionId)return;
             waiting=false;
             if(c.mode=="ok"){
-                Remember("你   "+draft);input.Clear();dialog.Hide();
+                Remember("你   "+draft);input.Clear();if(caps.ask)dialog.Hide();
             }
             Refresh();
+            if(c.mode=="ok" && caps.chat)hint.Text="已发送，等待 "+host+" 读取并回复。接管会保留到你交还。";
             if(c.mode!="ok")hint.Text="发送未确认，问题已保留。请检查 "+host+"。";
             return;
         }
         actor.Set(c);if(c.source!="NOTICE")avatar.Send(c);
         if(c.source=="AVATAR" && !String.IsNullOrWhiteSpace(c.speech))Remember("Agent   "+c.speech);
         if(c.source=="NOTICE" && !String.IsNullOrWhiteSpace(c.speech))Remember("提示   "+c.speech);
-        speech.Text=c.speech;
+        speech.Text=caps.chat && c.speech!=null && c.speech.Length>48?c.speech.Substring(0,Char.IsHighSurrogate(c.speech[39])?39:40)+"…":c.speech;
         bubble.Visibility=(quiet && c.source!="NOTICE") || String.IsNullOrEmpty(c.speech)?Visibility.Hidden:Visibility.Visible;
     }
     void SizePet(double width){
@@ -194,9 +196,22 @@ public sealed class DesktopPet : Window {
         bubble.Margin=new Thickness(3,0,3,actor.Height+88);
     }
     readonly bool actorIsBeacon;
+    void SetIcons(){
+        try{
+            using(var stream=typeof(DesktopPet).Assembly.GetManifestResourceStream("pet.ico")){
+                if(stream==null)return;
+                var icon=System.Windows.Media.Imaging.BitmapFrame.Create(stream,
+                    System.Windows.Media.Imaging.BitmapCreateOptions.PreservePixelFormat,
+                    System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+                icon.Freeze();
+                Icon=dialog.Icon=help.Icon=icon;
+            }
+        }catch(Exception){ /* Optional artwork must never block takeover controls. */ }
+    }
     DesktopPet(string folder){
+        SetIcons();
         Title="GameBridge · Companion";WindowStyle=WindowStyle.None;AllowsTransparency=true;
-        Background=Brushes.Transparent;Topmost=true;ResizeMode=ResizeMode.NoResize;ShowActivated=false;
+        Background=Brushes.Transparent;Topmost=true;ResizeMode=ResizeMode.NoResize;ShowActivated=false;ShowInTaskbar=true;
         FontFamily=new FontFamily("Microsoft YaHei UI");
         try{actor=new Actor(folder);actorIsBeacon=String.IsNullOrEmpty(folder);}
         catch(Exception){actor=new Actor("");actorIsBeacon=true;}

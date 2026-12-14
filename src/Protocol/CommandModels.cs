@@ -30,6 +30,7 @@ namespace ChronoArkGameBridge
             if (p != null)
             {
                 sb.Append("|ci=").Append(p.cardInstanceId.HasValue ? p.cardInstanceId.Value.ToString() : string.Empty);
+                if (p.targetCardInstanceId.HasValue) sb.Append("|tc=").Append(p.targetCardInstanceId.Value);
                 sb.Append("|ta=").Append(p.targetActorId ?? string.Empty);
                 sb.Append("|ms=").Append(p.modalSessionId ?? string.Empty);
                 sb.Append("|mr=").Append(p.modalRevision.HasValue ? p.modalRevision.Value.ToString() : string.Empty);
@@ -125,6 +126,7 @@ namespace ChronoArkGameBridge
     internal sealed class CommandPayload
     {
         public int? cardInstanceId { get; set; }
+        public int? targetCardInstanceId { get; set; }
         public string targetActorId { get; set; }
         public string modalSessionId { get; set; }
         public int? modalRevision { get; set; }
@@ -221,6 +223,8 @@ namespace ChronoArkGameBridge
         public bool requiresTarget;
         public List<string> validTargetIds = new List<string>();
         [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+        public List<int> candidateCardInstanceIds;
+        [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
         public List<string> directDamageImmuneTargetIds;
 
         internal AvailableCardActionDto Clone()
@@ -243,6 +247,7 @@ namespace ChronoArkGameBridge
                 targetMode = targetMode,
                 requiresTarget = requiresTarget,
                 validTargetIds = validTargetIds != null ? new List<string>(validTargetIds) : null,
+                candidateCardInstanceIds = candidateCardInstanceIds == null ? null : new List<int>(candidateCardInstanceIds),
                 directDamageImmuneTargetIds = directDamageImmuneTargetIds != null ? new List<string>(directDamageImmuneTargetIds) : null
             };
         }

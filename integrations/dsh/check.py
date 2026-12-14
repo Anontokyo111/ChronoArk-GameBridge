@@ -97,7 +97,7 @@ class NativeTests(unittest.TestCase):
                 const [{insert:[entry]}] = JSON.parse(readFileSync('./cordis.patch.yml'))
                 const start = performance.now()
                 const boot = apply(ctx, entry.config)
-                assert.equal(Object.keys(tools).length, 9)
+                assert.equal(Object.keys(tools).length, 10)
                 await boot
                 const elapsed = performance.now() - start
                 assert.equal(children.length, 0)
@@ -259,7 +259,7 @@ print(json.dumps(dict(id=req['id'], value=json.loads(input())['delivery'])))
                 result = subprocess.run(["node", "--input-type=module", "-e", script], cwd=folder,
                                         text=True, capture_output=True, timeout=30, check=True)
                 names = json.loads(result.stdout)
-                expected = {"bridge_health", "bridge_observe", "bridge_result", "bridge_inspect", "bridge_release"}
+                expected = {"bridge_pet_reply", "bridge_health", "bridge_observe", "bridge_result", "bridge_inspect", "bridge_release"}
                 if slot:
                     expected.update({"bridge_choices", "bridge_act", "bridge_act_batch", "bridge_reconcile"})
                 self.assertEqual(set(names), expected)

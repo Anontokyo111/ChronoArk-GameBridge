@@ -60,7 +60,11 @@ def action_payloads(view, command):
             binding = {key: entry[key] for key in table["payloadColumns"]}
             if any(value is None for value in binding.values()):
                 continue
-            if group == "battleItems" and entry.get("targetMode") == "single_hand_card":
+            if group == "cards" and entry.get("targetMode") == "single_hand_card":
+                for target in entry.get("candidateCardInstanceIds") or []:
+                    if type(target) is int and target > 0 and target != binding["cardInstanceId"]:
+                        yield dict(binding, targetCardInstanceId=target)
+            elif group == "battleItems" and entry.get("targetMode") == "single_hand_card":
                 for target in entry.get("candidateCardInstanceIds") or []:
                     yield dict(binding, cardInstanceId=target)
             elif entry.get("targetMode") == "single_char":

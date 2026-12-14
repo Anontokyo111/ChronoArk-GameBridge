@@ -38,11 +38,13 @@ def candidates(view, guard):
             if command in ("play_card", "exchange_card", "use_fixed_ability"):
                 label = ("#" + str(payload["cardInstanceId"]) if "cardInstanceId" in payload
                          else str(payload["actorId"]))
+                if "targetCardInstanceId" in payload:
+                    label += " → #" + str(payload["targetCardInstanceId"])
                 if "targetActorId" in payload:
                     label += " → " + str(payload["targetActorId"])
             if not label:
                 # Never render arbitrary bindings such as unidentified item keys.
-                public = ("cardInstanceId", "actorId", "targetActorId", "itemSource", "itemIndex",
+                public = ("cardInstanceId", "targetCardInstanceId", "actorId", "targetActorId", "itemSource", "itemIndex",
                           "modalOptionId", "modalOptionIndex", "modalCancel", "x", "y", "direction",
                           "charIndex", "slotIndex", "optionIndex")
                 label = " ".join(f"{k}={payload[k]}" for k in public if k in payload) or command

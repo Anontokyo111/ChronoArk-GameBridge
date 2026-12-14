@@ -38,6 +38,7 @@ namespace ChronoArkGameBridge
             internal WorldStateReader.ArkFieldSceneKind sceneKind;
             internal bool inBattle;
             internal bool isInArk;
+            internal bool atDeparturePortal;
             internal int partyCount;
             internal bool fieldSystemAvailable;
             internal bool hasArkCode;
@@ -65,6 +66,7 @@ namespace ChronoArkGameBridge
                 {
                     sceneKind = kind,
                     inBattle = sceneInput != null && sceneInput.inBattle,
+                    atDeparturePortal = sceneInput != null && sceneInput.atDeparturePortal,
                     isInArk = (kind == WorldStateReader.ArkFieldSceneKind.ArkReady),
                     partyCount = partyCount,
                     fieldSystemAvailable = sceneInput != null && sceneInput.fieldSystemAvailable,

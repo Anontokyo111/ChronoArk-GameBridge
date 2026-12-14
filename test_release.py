@@ -111,7 +111,7 @@ class ReleaseTests(unittest.TestCase):
                                  {"plugin.json", "README.md", "check.py", "rules/AGENTS.md",
                                   "skills/chronoark-play/SKILL.md"})
                 self.assertIn("app/tools/companion_pet.py", files)
-                sources = {"app/integrations/dsh/"+n for n in package_companion.PET if n.endswith(".cs")}
+                sources = {"app/integrations/dsh/"+n for n in package_companion.PET if n.endswith((".cs", ".ico"))}
                 self.assertLessEqual(sources, files)
                 self.assertTrue(all(n in {"LICENSE", plugin+"plugin.json"} | sources or
                                     n.endswith((".cmd",".py",".md",".txt")) for n in files))

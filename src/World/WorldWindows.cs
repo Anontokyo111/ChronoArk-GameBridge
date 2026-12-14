@@ -417,7 +417,7 @@ namespace ChronoArkGameBridge
                     {
                         snap.sceneMode = "ark";
                         snap.ark = ReadArk(arkCode);
-                        snap.ark.canStartRun = FieldSystem.instance != null && !WorldActionExecutor.ArkPartyPrepared(snap);
+                        snap.ark.canStartRun = AtDeparturePortal(snap.ark) && !WorldActionExecutor.ArkPartyPrepared(snap);
                         snap.fieldObjects = ReadFieldObjects(arkCode);
                         PopulateArkActions(snap, arkCode);
                     }

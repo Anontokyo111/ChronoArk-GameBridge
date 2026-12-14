@@ -18,7 +18,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 ROOT = Path(__file__).resolve().parents[2]
 SETUP = ROOT / "tools/antigravity_setup.py"
 NAME = "chronoark-gamebridge"
-READ = {"bridge_health", "bridge_observe", "bridge_inspect", "bridge_result"}
+READ = {"bridge_pet_reply", "bridge_health", "bridge_observe", "bridge_inspect", "bridge_result"}
 PLAY = READ | {"bridge_act", "bridge_act_batch", "bridge_choices", "bridge_reconcile"}
 
 

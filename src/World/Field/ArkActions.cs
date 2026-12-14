@@ -40,6 +40,10 @@ namespace ChronoArkGameBridge
                     + "', inStageOrLoading=" + beforeArk.inStageOrLoading + "); refusing before native call.", before);
             }
 
+            if (!beforeArk.atDeparturePortal)
+                return WorldTriggerResult.Reject(409, "ARK_DEPARTURE_HALL_REQUIRED",
+                    "Leave Lucy's bedroom and enter the departure hall before selecting a party.", before);
+
             ArkStartRoute route;
             string routeLabel;
             if (beforeArk.partyCount >= 2 && beforeArk.fieldSystemAvailable)

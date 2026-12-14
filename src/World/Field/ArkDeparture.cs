@@ -269,7 +269,7 @@ namespace ChronoArkGameBridge
         {
             if (snap == null || snap.sceneMode != "ark" || snap.ark == null || !fieldReady)
                 return "ARK_PASSAGE_NOT_READY";
-            if (passage != ArkPassage.BedroomExit && !ArkPartyPrepared(snap))
+            if (passage == ArkPassage.ExpeditionPortal && !ArkPartyPrepared(snap))
                 return "ARK_PARTY_NOT_PREPARED";
             if (!nativeRouteBound) return "ARK_PASSAGE_BINDING_UNVERIFIED";
             return null;
@@ -374,8 +374,8 @@ namespace ChronoArkGameBridge
 
                 if (passage == ArkPassage.HallEntrance)
                 {
-                    // The prefab also calls GoArk to initialize selection. A prepared party already
-                    // completed that step, so use the gate's native transport callback alone.
+                    // Split the two verified callbacks. Transport first, then publish GoArk
+                    // once the hall settles and only for an unprepared party.
                     move.GoMapBlack(1f);
                 }
                 else target.EventTrigger();

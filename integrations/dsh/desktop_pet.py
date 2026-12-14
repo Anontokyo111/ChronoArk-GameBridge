@@ -1,6 +1,7 @@
 """Local presentation adapter for GameBridge hosts. No game policy or model downloads."""
 import hashlib
 from http.client import HTTPConnection, HTTPException
+import inspect
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ def declaration(host, model, *, integrated=False, resolve=True):
     live = integrated and host == "dsh"
     return dict(source="HOST", host=dict(id=host, displayName=HOSTS[host]),
                 model=dict(family=role_for(model)),
-                capabilities=dict(observe=True, express=True, takeover=True, ask=live,
+                capabilities=dict(observe=True, express=True, takeover=True, ask=live, chat=not live,
                                   resume=live, resolveUnknown=resolve))
 
 
@@ -64,7 +65,20 @@ def granted(h, slot):
 
 
 def step_card(journal, health, note=""):
-    failure = journal.step_failure()
+    step = journal.step_failure
+    try:
+        inspect.signature(step).bind(health)
+    except TypeError:
+        failure = step()
+        # Legacy Connect synthesizes OUTCOME_UNKNOWN for reservations.
+        # report_failure always writes errorMessage, even when empty.
+        if (failure and failure["unknown"] and failure.get("errorCode", "OUTCOME_UNKNOWN") == "OUTCOME_UNKNOWN"
+                and "errorMessage" not in failure
+                and (health.get("ok") is not True or health.get("sessionId") != journal.scope[0]
+                     or health.get("actionInFlight") is not False or health.get("activeCommandId"))):
+            return dict(source="STEP")
+    else:
+        failure = step(health)
     if not failure:
         return dict(source="STEP")
     session, slot = journal.scope
@@ -122,7 +136,7 @@ def agent(session, slot, bound, port=18765, notes=None):
                 card = step_card(journal, h)
                 if notes and card.get("commandId") in notes:
                     card["note"] = notes[card["commandId"]]
-            except (ValueError, RuntimeError, OSError):
+            except (TypeError, ValueError, RuntimeError, OSError):
                 card = dict(last_card or {"source": "STEP"}, canResolve=False)
             if card != last_card:
                 yield card
@@ -132,7 +146,12 @@ def agent(session, slot, bound, port=18765, notes=None):
 
 def build(directory):
     sources = [HERE/name for name in ("Actor.cs","AvatarLayer.cs","Beacon.cs","DesktopPet.cs")]
-    key = hashlib.sha256(b"".join(p.read_bytes() for p in sources)).hexdigest()[:16]
+    icon = HERE / "pet.ico"
+    resources = ["/win32icon:" + str(icon), "/resource:" + str(icon) + ",pet.ico"] if icon.is_file() else []
+    digest = hashlib.sha256(b"".join(p.read_bytes() for p in sources))
+    if resources:
+        digest.update(icon.read_bytes())
+    key = digest.hexdigest()[:16]
     CACHE.mkdir(parents=True,exist_ok=True)
     exe = CACHE / ("BridgePet-" + key + ".exe")
     if not exe.exists():
@@ -141,7 +160,7 @@ def build(directory):
                 ("PresentationFramework", "PresentationCore", "WindowsBase")]
         subprocess.run([fw / "csc.exe", "/nologo", "/target:winexe", "/main:DesktopPet", "/codepage:65001",
                         "/out:" + str(exe), "/r:System.Xaml.dll", "/r:System.Web.Extensions.dll",
-                        *refs, *sources], check=True, stdout=sys.stderr)
+                        *refs, *resources, *sources], check=True, stdout=sys.stderr)
     os.environ["GB_CUBISM_SCRIPT"] = str(HERE/"cubism_worker.py")
     os.environ["GB_CUBISM_PYTHON"] = sys.executable
     # Optional existing local asset library. The public bundle contains no model or runtime.

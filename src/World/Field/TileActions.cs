@@ -254,9 +254,15 @@ namespace ChronoArkGameBridge
                 job,
                 sameFieldBinding));
             BindWalkStop(job, fs, pc, walk);
-            job.ReadStoppedGrid = () => sameFieldBinding() && job.PathStoppedAt.HasValue &&
-                Vector2.Distance(player.transform.position, job.PathStoppedAt.Value) <= 0.005f
-                ? Tuple.Create(Mathf.RoundToInt(stage.PlayerPos.x), Mathf.RoundToInt(stage.PlayerPos.y)) : null;
+            job.ReadStoppedGrid = () =>
+            {
+                if (!sameFieldBinding() || !job.PathStoppedAt.HasValue) return null;
+                int x = Mathf.RoundToInt(stage.PlayerPos.x), y = Mathf.RoundToInt(stage.PlayerPos.y);
+                bool boundExit = clearedBossTile && job.Succeeded && !job.DeadlineReached &&
+                    ReferenceEquals(stage.BossTile, targetTile) && ReferenceEquals(fs.Playercontrol, pc) &&
+                    run.BossClear && x == tx && y == ty && ReadClearedBossDoor(before) != null;
+                return ObserveStoppedGrid(ref job.PathStoppedAt, player.transform.position, x, y, boundExit);
+            };
             var result = WorldTriggerResult.WithLocomotion(before, job);
             result.frameSignal = () => ReadPathFrameSignal(fs, job);
             if (facility != null)

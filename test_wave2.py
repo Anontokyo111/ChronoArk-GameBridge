@@ -2,9 +2,11 @@
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -17,6 +19,138 @@ pet = runner.pet
 
 
 class CompanionTests(unittest.TestCase):
+    def test_health_skips_unknown_slot_and_never_waits_for_chat_writer(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        import time
+        try:
+            import bridge_mcp
+        except ModuleNotFoundError as exc:
+            if exc.name == "mcp":
+                self.skipTest("Optional MCP SDK")
+            raise
+
+        tools = {}
+        health = dict(ok=True, sessionId="s", schemaVersion=1, protocolVersion=1, humanControl=True)
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, LOCALAPPDATA=temp), \
+                patch.object(bridge_mcp, "MCPServer") as server, \
+                patch.object(bridge_mcp.GameBridgeClient, "health", return_value=health), \
+                patch.object(bridge_mcp.GameBridgeClient, "world_snapshot", side_effect=TimeoutError) as world:
+            server.return_value.tool.return_value = lambda fn: tools.setdefault(fn.__name__, fn)
+            bridge_mcp.create_server(18765)
+            probe = tools["bridge_health"]
+            chat = runner.PetChat("s", "Save3")
+            mid = chat.ask("question")
+            self.assertNotIn("pendingPetMessages", probe())
+            world.assert_not_called()
+            health["writeSlot"] = "Save3"
+            self.assertEqual(probe()["pendingPetMessages"][0]["id"], mid)
+            with chat.connect() as db:
+                db.execute("BEGIN EXCLUSIVE")
+                start = time.monotonic()
+                data = probe()
+                self.assertLess(time.monotonic() - start, .15)
+                self.assertTrue(data["ok"])
+                self.assertNotIn("pendingPetMessages", data)
+                db.rollback()
+
+                # A competing writer can read the schema but cannot BEGIN IMMEDIATE.
+                db.execute("BEGIN IMMEDIATE")
+                entered = Event()
+                reply = runner.PetChat.reply
+
+                def writing(*args):
+                    entered.set()
+                    return reply(*args)
+
+                with patch.object(runner.PetChat, "reply", writing), ThreadPoolExecutor(2) as pool:
+                    writer = pool.submit(tools["bridge_pet_reply"], "s", "answer", mid)
+                    try:
+                        self.assertTrue(entered.wait(1))
+                        self.assertTrue(pool.submit(probe).result(timeout=.5)["ok"])
+                        self.assertFalse(writer.done())
+                    finally:
+                        db.rollback()
+                    self.assertEqual(writer.result(timeout=1)["replyTo"], mid)
+            self.assertNotIn("pendingPetMessages", probe())
+            world.assert_not_called()
+
+    def test_legacy_connect_reservation_keeps_polling_until_idle(self):
+        class LegacyJournal(ActionJournal):
+            def step_failure(self):
+                cid = next(iter(self.pending()))
+                return dict(unknown=True, commandId=cid, errorCode="OUTCOME_UNKNOWN")
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, LOCALAPPDATA=temp):
+            j = LegacyJournal("s", "Save3")
+            self.assertTrue(j.reserve(PendingUnknownCommand("old", None, 1, "OUTCOME_UNKNOWN",
+                                                          session_id="s", grant_slot="Save3")))
+            idle = dict(ok=True, sessionId="s", writeSlot="Save3", actionInFlight=False, humanControl=False)
+            busy = dict(idle, actionInFlight=True)
+            self.assertEqual(pet.step_card(j, busy), {"source": "STEP"})
+            self.assertTrue(pet.step_card(j, idle)["canResolve"])
+            with patch("bridge_control.journal.ActionJournal", LegacyJournal), patch.object(
+                    pet, "request", side_effect=[busy, idle, busy, idle]), patch.object(pet.time, "sleep"):
+                stream = pet.agent("s", "Save3", lambda: True)
+                self.assertEqual(next(stream)["source"], "PILOT")
+                self.assertEqual(next(stream), {"source": "STEP"})
+                self.assertIsNone(next(stream))
+                card = next(stream)
+                self.assertEqual(card["commandId"], "old")
+                self.assertTrue(card["unknown"] and card["canResolve"])
+                with patch.object(LegacyJournal, "step_failure", side_effect=TypeError("internal")) as broken:
+                    self.assertIsNone(next(stream))
+                    self.assertFalse(next(stream)["canResolve"])
+                    broken.assert_called_once_with(busy)
+                self.assertIsNone(next(stream))
+                self.assertEqual(next(stream), card)
+            with patch.object(LegacyJournal, "step_failure", lambda self: dict(card, errorMessage="")):
+                self.assertFalse(pet.step_card(j, busy)["canResolve"])
+
+    def test_chat_outage_preserves_standalone_takeover_and_unknown(self):
+        from contextlib import closing
+        from bridge_control import pet_chat
+        for fault in ("corrupt", "exclusive", "latest"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp, patch.dict(
+                    os.environ, LOCALAPPDATA=temp):
+                session = "a"*32
+                args = SimpleNamespace(host="codex", model="gpt", slot="Save3", port=18765,
+                                       asset_dir=None, cues=None)
+                j = ActionJournal(session, args.slot)
+                self.assertTrue(j.reserve(PendingUnknownCommand("lost", None, 1, "OUTCOME_UNKNOWN",
+                                                              session_id=session, grant_slot=args.slot)))
+                j.report_failure("lost", {}, dict(errorCode="OUTCOME_UNKNOWN"))
+                h = dict(ok=True, sessionId=session, writeSlot=args.slot, actionInFlight=False, humanControl=False)
+                db_path = pet_chat.path()
+                if fault == "corrupt":
+                    db_path.write_bytes(b"damaged chat file")
+                else:
+                    pet_chat.PetChat(session, args.slot).ask("preserve")
+                original = db_path.read_bytes()
+                with closing(sqlite3.connect(db_path)) as db, patch.object(pet, "build", return_value=["pet"]), \
+                        patch.object(pet, "request", side_effect=[h, h, h, dict(h, sessionId="end")]), \
+                        patch.object(pet.time, "sleep"), patch.object(runner.subprocess, "Popen") as start:
+                    if fault == "exclusive":
+                        db.execute("BEGIN EXCLUSIVE")
+                    child = start.return_value.__enter__.return_value
+                    child.poll.return_value = None
+                    if fault == "latest":
+                        with patch.object(runner.PetChat, "latest", side_effect=[OSError(), 0]):
+                            runner.launch(args)
+                    else:
+                        runner.launch(args)
+                    start.assert_called_once()
+                    events = [json.loads(c.args[0]) for c in child.stdin.write.call_args_list]
+                self.assertTrue(events[0]["capabilities"]["takeover"])
+                self.assertEqual(events[1]["mode"], "agent")
+                card = next(e for e in events if e["source"] == "STEP")
+                self.assertEqual(card["commandId"], "lost")
+                self.assertTrue(card["unknown"] and card["canResolve"])
+                notices = [e["speech"] for e in events if e["source"] == "NOTICE"]
+                self.assertEqual(len(notices), 2 if fault == "latest" else 1)
+                self.assertEqual(db_path.read_bytes(), original)
+                self.assertIn("lost", j.pending())
+
     def test_mcp_distinguishes_equipment_slots_and_unidentified_stacks(self):
         from bridge_control.mcp_protocol import candidates
         from types import SimpleNamespace
@@ -70,7 +204,7 @@ runner.launch(SimpleNamespace(host='codex', model='gpt', slot='Save3', port=1876
                 data = pet.declaration(host, family, integrated=True)
                 self.assertEqual(data["model"]["family"], family)
                 self.assertEqual(data["capabilities"], dict(observe=True, express=True, takeover=True,
-                                 ask=host == "dsh", resume=host == "dsh", resolveUnknown=True))
+                                 ask=host == "dsh", chat=host != "dsh", resume=host == "dsh", resolveUnknown=True))
                 if host != "dsh":
                     self.assertNotIn("DSH", json.dumps(data))
                 self.assertFalse(pet.declaration(host, family)["capabilities"]["ask"])
@@ -111,6 +245,26 @@ runner.launch(SimpleNamespace(host='codex', model='gpt', slot='Save3', port=1876
                 runner.control(18765, session, "Save3", "codex", "handback")
                 self.assertFalse(hold.exists())
 
+    def test_reservation_needs_failure_or_idle_orphan(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, LOCALAPPDATA=temp):
+            journal = ActionJournal("s", "Save3")
+            idle = dict(ok=True, sessionId="s", writeSlot="Save3", actionInFlight=False)
+            record = PendingUnknownCommand("slow", None, 1, "OUTCOME_UNKNOWN", "play_card")
+            with patch("bridge_control.journal.time.time", return_value=100):
+                self.assertTrue(journal.reserve(record, context={}))
+                self.assertEqual(pet.step_card(journal, idle), {"source": "STEP"})
+            with patch("bridge_control.journal.time.time", return_value=110):
+                for health in ({}, dict(idle, actionInFlight=True), dict(idle, activeCommandId="slow"),
+                               dict(idle, actionInFlight=None), dict(idle, sessionId="other")):
+                    self.assertEqual(pet.step_card(journal, health), {"source": "STEP"})
+                orphan = pet.step_card(journal, idle)
+                self.assertEqual(orphan["errorCode"], "OUTCOME_UNKNOWN")
+                self.assertTrue(orphan["canResolve"])
+                journal.report_failure("slow", {}, dict(errorCode="RECONCILIATION_REQUIRED"))
+                alert = pet.step_card(journal, dict(idle, actionInFlight=True))
+                self.assertEqual(alert["errorCode"], "RECONCILIATION_REQUIRED")
+                self.assertFalse(alert["canResolve"])
+
     def test_pending_and_blocked(self):
         from bridge_control.mcp_protocol import step_context
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, LOCALAPPDATA=temp):
@@ -149,6 +303,7 @@ runner.launch(SimpleNamespace(host='codex', model='gpt', slot='Save3', port=1876
             package_companion.build(target)
             with ZipFile(target) as z:
                 self.assertIn("GameBridge-Companion/tools/companion_pet.py", z.namelist())
+                self.assertEqual(z.read("GameBridge-Companion/pet.ico"), (pet.HERE/"pet.ico").read_bytes())
                 self.assertFalse(any(n.lower().endswith((".dll", ".model3.json")) for n in z.namelist()))
 
     def test_wpf_controls(self):
@@ -160,7 +315,8 @@ runner.launch(SimpleNamespace(host='codex', model='gpt', slot='Save3', port=1876
         with tempfile.TemporaryDirectory() as temp:
             exe = Path(temp)/"Preview.exe"
             sources = [pet.HERE/name for name in (*package_companion.PET, "PreviewCheck.cs") if name.endswith(".cs")]
-            subprocess.run([fw/"csc.exe", "/nologo", "/main:Preview", "/codepage:65001", "/out:"+str(exe),
+            subprocess.run([fw/"csc.exe", "/nologo", "/main:Preview", "/win32icon:"+str(pet.HERE/"pet.ico"),
+                            "/resource:"+str(pet.HERE/"pet.ico")+",pet.ico", "/define:CHECK_ICON", "/codepage:65001", "/out:"+str(exe),
                             "/r:System.Xaml.dll", "/r:System.Web.Extensions.dll", *refs, *sources], check=True)
             result = subprocess.run([exe], cwd=temp, capture_output=True, timeout=15,
                                     env=dict(os.environ, GB_AVATAR="gemini"))

@@ -10,6 +10,50 @@
       }
     },
     {
+      "name": "bridge_pet_reply",
+      "description": "Display local pet text (1-320 chars). Use a pendingPetMessages id as reply_to. No game input, grant or handback.",
+      "parameters": {
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "reply_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reply To"
+          },
+          "motion": {
+            "default": "nod",
+            "title": "Motion",
+            "type": "string"
+          },
+          "expression": {
+            "default": "happy",
+            "title": "Expression",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "message"
+        ],
+        "title": "bridge_pet_replyArguments",
+        "type": "object"
+      }
+    },
+    {
       "name": "bridge_observe",
       "description": "Get a compact player view and revision-bound choices. Supply since only with a retained baseline. 遇到 feedback 或 GB_HELP 请在会话说明受阻步骤和处理方法。需要接管时等待玩家交还，再完整观察。禁止自动重发。",
       "parameters": {

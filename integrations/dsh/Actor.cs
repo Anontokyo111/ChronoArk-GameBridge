@@ -21,7 +21,7 @@ public class Track { public string name; public Pose[] frames; }
 public class Library { public int fps; public Track[] tracks; }
 public class HostInfo { public string id,displayName; }
 public class ModelInfo { public string family; }
-public class Capabilities { public bool observe,express,takeover,ask,resume,resolveUnknown; }
+public class Capabilities { public bool observe,express,takeover,ask,chat,resume,resolveUnknown; }
 public class Cue {
     public HostInfo host;
     public ModelInfo model;

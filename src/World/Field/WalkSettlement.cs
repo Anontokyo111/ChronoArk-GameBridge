@@ -38,6 +38,16 @@ namespace ChronoArkGameBridge
             return entrance != null && entrance.enabled && entrance.gameObject.activeInHierarchy ? entrance : null;
         }
 
+        internal static object ObserveStoppedGrid(ref Vector2? anchor, Vector2 position, int x, int y, bool boundExit)
+        {
+            if (!anchor.HasValue) return null;
+            if (Vector2.Distance(position, anchor.Value) <= 0.005f) return Tuple.Create(x, y);
+            // Collision resolution may displace the player after the coroutine releases input.
+            // Only a bound boss exit can start a new sample. Null resets the entire stability window.
+            if (boundExit) anchor = position;
+            return null;
+        }
+
         private static void BindWalkTransition(WorldTriggerResult result, LocomotionJob job, TempSaveData run,
             Func<bool> sameField, bool clearedBoss, bool masterPortal = false)
         {
@@ -64,7 +74,8 @@ namespace ChronoArkGameBridge
                 bool mapReady = stage != null && stage.Map != null && WorldStateReader.IsOverworldMapReady(
                     stage.Map.MapObject, Mathf.RoundToInt(stage.PlayerPos.x), Mathf.RoundToInt(stage.PlayerPos.y), playerReady);
                 if (!sameField()) return Time.frameCount; // Poll destination UI even while movement stays locked.
-                return Tuple.Create(previousSignal(), true, stage != null && stage.StageData != null ? stage.StageData.Key : null,
+                bool exitReady = clearedBoss && stage != null && (stage.CanNextStage || ReadClearedBossDoor(before) != null);
+                return Tuple.Create(previousSignal(), exitReady, stage != null && stage.StageData != null ? stage.StageData.Key : null,
                     playerReady && !IsPlayerMovementLocked(player), mapReady,
                     dialogue != null ? dialogue._currentDialogue : null,
                     UnityEngine.SceneManagement.SceneManager.GetActiveScene().name);
@@ -77,15 +88,25 @@ namespace ChronoArkGameBridge
                 var transition = EvaluateWalkTransition(before, latest, sameRun, originalField,
                     clearedBoss, campDialogue, deadline, job.Detail, masterPortal);
                 if (transition != null) return transition;
-                if (clearedBoss && sameRun && originalField && latest != null &&
-                    latest.sequence > before.sequence && latest.sessionId == before.sessionId &&
-                    WorldStateReader.IsValidStateHash(latest.stateHash) && latest.sceneMode == "overworld" &&
-                    latest.overworld != null && !latest.overworld.movementLocked &&
-                    (latest.overworld.canNextStage || ReadClearedBossDoor(latest) != null))
-                    return CustomSettleDecision.Succeeded(CommandStatus.Succeeded, "LOCOMOTION_BOSS_EXIT_AVAILABLE",
-                        "The native boss exit action is available.", job.Detail, null, "LOCOMOTION_BOSS_EXIT_AVAILABLE");
+                if (clearedBoss && sameRun && originalField)
+                {
+                    var exit = EvaluateBossExitAvailable(before, latest, ReadClearedBossDoor(latest) != null, job.Detail);
+                    if (exit != null) return exit;
+                }
                 return fallback(latest, deadline);
             };
+        }
+
+        internal static CustomSettleDecision EvaluateBossExitAvailable(WorldSnapshotDto before, WorldSnapshotDto latest,
+            bool doorAvailable, string detail)
+        {
+            if (latest == null || latest.sequence <= before.sequence || latest.sessionId != before.sessionId ||
+                !WorldStateReader.IsValidStateHash(latest.stateHash) || latest.sceneMode != "overworld" ||
+                latest.overworld == null || latest.overworld.movementLocked || latest.overworld.fullMapOpen ||
+                latest.overworld.stageKey != before.overworld.stageKey || !(latest.overworld.canNextStage || doorAvailable))
+                return null;
+            return CustomSettleDecision.Succeeded(CommandStatus.Succeeded, "LOCOMOTION_BOSS_EXIT_AVAILABLE",
+                "The native boss exit action is available.", detail, null, "LOCOMOTION_BOSS_EXIT_AVAILABLE");
         }
 
         private static bool IsCampExitDialogue(int storyStage)

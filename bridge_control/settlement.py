@@ -102,7 +102,7 @@ def _settlement_fingerprint(req, *, journal=False):
                                "gift_item_confirm", "wait_turn", "reward_claim_all"):
         return None
     aliases = (
-        ("ci", "cardInstanceId"), ("ta", "targetActorId"), ("ms", "modalSessionId"),
+        ("ci", "cardInstanceId"), ("tc", "targetCardInstanceId"), ("ta", "targetActorId"), ("ms", "modalSessionId"),
         ("mr", "modalRevision"), ("mo", "modalOptionId"), ("mi", "modalOptionIndex"),
         ("mc", "modalCancel"), ("ac", "actorId"), ("x", "x"), ("y", "y"),
         ("oi", "optionIndex"), ("is", "itemSource"), ("ii", "itemIndex"),
@@ -114,6 +114,8 @@ def _settlement_fingerprint(req, *, journal=False):
     parts = [f"v1|t={req.action_type}|b={req.expected_battle_id or ''}|s={seq}|h={req.expected_state_hash or ''}"]
     for short, key in aliases:
         value = req.payload.get(key)
+        if short == "tc" and value is None:
+            continue
         if value is not None and short in ("dx", "dy"):
             import struct
             try:

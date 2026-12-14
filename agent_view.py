@@ -379,6 +379,8 @@ def _battle_actions(actions: Any, battle: dict, modal: Any, receipt: dict) -> An
                     "fields": inherited,
                 }
             actions[group] = table
+            if group == "cards" and any(c and c.get("targetMode") == "single_hand_card" for c in candidates):
+                table["targetModePayloadFields"] = {"single_hand_card": "targetCardInstanceId"}
     actions["targetModePayloadFields"] = {"single_char": "targetActorId", "single_hand_card": "cardInstanceId"}
 
     for key, command_type in (("canWait", "wait_turn"), ("canEndTurn", "end_turn")):

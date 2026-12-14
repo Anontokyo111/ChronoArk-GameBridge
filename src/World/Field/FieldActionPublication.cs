@@ -23,9 +23,8 @@ namespace ChronoArkGameBridge
                         description = "Go outside to the Ark with the current party";
                         break;
                     case ArkPassage.HallEntrance:
-                        if (!prepared) continue;
                         label = "Enter Departure Hall";
-                        description = "Cross the outdoor gate with the confirmed party to reach the expedition portal";
+                        description = "Cross the outdoor gate to select a party or depart with a confirmed party";
                         break;
                     case ArkPassage.ExpeditionPortal:
                         if (!prepared) continue;

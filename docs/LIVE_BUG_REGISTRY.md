@@ -9,7 +9,7 @@
 | LB-001 | Stage 1-1 地图使用角色技能书返回 504 | 独立新局实机通过，原档检查点未恢复 | 原副本只还原到方舟，仍需事故当时的局内临时进度。 |
 | LB-002 | 开局未发布 Normal / Expert | Same-Checkpoint Live Re-Verified | 未独立触发禁用控件和 Hope 开启状态。 |
 | LB-003 | 玩家核实后未知写锁仍阻塞 | Same-Checkpoint Live Re-Verified | 194 原始 504 锁的同会话核实、拒绝旧 revision 与 ID、后续动作均已验。部分交付另见 LB-006。 |
-| LB-004 | DesktopPet 固定使用 DSH，宿主未声明能力 | 真游戏协议与三种独立 WPF 窗口已验 | 玩家点击、逐宿主对话回流待验。 |
+| LB-004 | DesktopPet 固定使用 DSH，宿主未声明能力 | 本局前台点击、人工处置及直接双向聊天实机通过 | 其他宿主的对话回流仍须分别验证。 |
 | LB-005 | DSH Desktop 2.0.18 的 `host-boot` 在 120 秒后超时，`stop` 在 3 秒内未确认，进入 `dsh-recovery` | 真实 DSH CLI 隔离 profile 与自动化矩阵通过 | Desktop 2.0.18 原版启动、退出确认及前台会话待验。 |
 | LB-006 | 图书馆连续奖励部分交付的 UNKNOWN 经另一 MCP 进程变成 VERIFIED | Fixed / Offline Regression + 真实回执隔离重建 | 新局同类部分交付仍需原生复验。 |
 | LB-007 | 无限技能书遇旧布局报 PAD_INPUT_OWNER | Fixed / Offline Regression + 同局重启后实机通过 | 重启后布局已清，仍需 selector 条件下的无限书。 |
@@ -22,6 +22,10 @@
 | LB-014 | 用普通装备替换雷鸣刀时，漏绑换下物的唯一监听器，换槽后 UNKNOWN | Fixed / Offline Regression | a74067a 恢复时仍穿雷鸣刀，无替换件，见 run2208。 |
 | LB-015 | 炸弹小丑双炸弹换牌已生效但末帧仍在稳定，504 | Fixed / Offline Regression | 待含 a65cfe79 的 DLL 同类换牌复验，见 run2208。 |
 | LB-016 | 未领完奖励时关闭只打开确认框，原回执误报 UNKNOWN 且底层仍可选 | Fixed / Offline Regression | 待 7f53a194 同类奖励实机验证打开、返回和明确放弃。 |
+| LB-017 | 露西卧室提前选人，组队后滞留方舟 | 独立盲测实机通过 | 2660f9b 专家新局从卧室自主出征至 Stage1_1。 |
+| LB-018 | 动作执行中桌宠误报 UNKNOWN | 本局观战未再反馈红框误闪 | 孤立预约及各类长动画仍需专项复验。 |
+| LB-019 | 加速与加速+ 缺少手牌目标和出牌选择 | Fixed / Offline Regression | 2660f9b 实机复现，修复克隆牌识别后待复验。 |
+| LB-020 | 已到首领出口，移动等待约 19.2 秒后 UNKNOWN | Fixed / Offline Regression | 待复验 Stage1_2、Stage2_2 出口及同格起步。 |
 
 ## LB-001 证据边界
 
@@ -175,3 +179,43 @@ LB-009 通过测试驱动结束观测迭代，三个进程均未正常关闭，�
 - stats16.json 的 046–095 共 50 次主线调用（31 batch、6 act、7 inspect、4 observe、2 health），42 条命令，41 成功、0 弹窗、0 拒绝、1 UNKNOWN，均耗 1.190。累计 stats.json 为 96 次调用、80 条命令，76 成功、2 弹窗、0 拒绝、2 UNKNOWN，均耗 1.200。另有 2 次发送前拒绝已计调用数。独立对账进程、人工登记和辅助读取另计。
 - csharp16.log 520/520，含 Reward_CancelDecisionOwnsInput、Reward_CancelTransitionRequiresSamePanelAndLoot。隔离测试环境下 unit16.log 263/263、mcp16.log 21/21、dsh16.log 20/20。正式 build.ps1、tools/package_v14.py、check_shipping 通过。formal16.log、package16.log、gate16.log 记录 GameBridge-1.4.0-7f53a194.zip，SHA-256 为 4fe03762c7e59f9369c34be1aef43b209b724e54f47d7ff0c99c33561c3dabb1，两个 DLL 三项 QA 标记均为 0。installed16.log 核对部署哈希未变。
 - 当前准据为 reward-end.health、reward-end.world。Save3 普通难度 Stage2_2 首领奖励放弃确认窗，队伍 HP 25/24/16/32，1191 金币、11 灵魂石，actionInFlight=false、equipWriteBlocked=false。未进 Stage 3。主控保留未决记录和现有存档快照，加载含 7f53a194 的 Save3 专用构建后，重新观察实际恢复点。重启可能回到营地，不能假定已保存胜利或奖励。禁止复用旧 ID、旧选择和旧确认意图。
+
+### LB-017 至 LB-019 · 1.4.2 专家观战反馈
+
+以下是首轮修复与验收条件。2660f9b 的实机结果及后续修复见下节。
+
+- **LB-017** 原观测把 FieldSystem 存在当作选人条件，且外庭入口反要求已组队。按 ArkCode.LucyRoom、MainArk、NowMap 与 StageStartMap.TargetPos 绑定区分区域。通过可见门调用 GoMapBlack，抵达大厅、出征门激活后才允许 GoArk。复验从露西卧室开始，卧室及外庭无 ark_start_run，沿可见出口进入大厅后可选人、切普通及专家、pre_run_start、确认起始技，最终使用传送门到 Stage1_1。已组队不得重新选人。
+- **LB-018** 空上下文与固定五秒阈值会误报。明确错误立即显示，否则只在同会话健康、明确空闲、命令不匹配且预约至少三秒时提示。复验持续十秒以上的正常动作不闪卡，真实错误仍提示，孤立预约可人工核对，聊天及恢复连接均不得解除锁。
+- **LB-019** LangDataDB.csv 与 gdata.json 对应 S_Lucy_0、S_Lucy_0_Plus。两者的原生目标均为 skill。SkillButton.Click 经 SkillTargetReturn 检查后进入 SkillTargetAdd(Skill)，BattleAlly.UseSkill 调用 SkillTargetSingle。复验公开选项只给合法其他手牌，选定后源牌离手、目标牌迅速及减费生效，加速+ 另抽两张。核对同一场战斗的绑定回执，遮蔽、自指、失效目标和其他特殊选牌不可放行。
+
+### 2026-12-14 · 2660f9b 正式版专家独立盲测
+
+`gpt-6.2-sol`，`sol62-v142-live-verify-01`，Save3，`devQaBuild=false`。击败前四层首领进入 Stage 3，最后一条 `save3-expert-accept-533` 为 `BATTLE_DEFEAT_SETTLED`。全局 533 次 `bridge_act`，526 次成功，3 次移动受阻，2 次 UNKNOWN，另有 003、123 在提交前遇到 STALE_STATE，因此命令文件有 531 条本局回执。下文编号均省略 `save3-expert-accept-`。
+
+- **LB-017** 独立盲测实机通过。卧室未暴露选人。001 离开卧室，005 进入出征大厅，008 切回专家，选人后 012 确认起始技，013 自主抵达 Stage1_1。
+- **LB-004 / LB-018** 玩家在前台点击桌宠求助卡，两次均有 `HUMAN_RESOLVED`、`cleared=true` 并恢复自主观察。玩家直接发来的 5 条消息均获直接回复（5/5）。本局观战未再反馈红框误闪，未逐帧检查全部动画。
+
+#### LB-019 · 战斗克隆牌丢失手牌目标
+
+2660f9b 在石像、刻耳柏洛斯、魔女、游行坦克战分别见到加速 #2、#6、#9、#18，均没有对应的出牌目标。石像战 #2 已显示 `targetMode=unsupported`，只有交换动作。012 及 135/136 确认起始牌为 `S_Lucy_0`，后续购买的 `S_LucyD_*` 是不同技能。未见本局升级为加速+ 的证据。
+
+`GDESkillData.ShallowClone` 为副本生成 GUID，`Skill.CloneSkill` 在空 `KeyID` 上填入原定义键。旧版发布和点击复核均拿副本 `Key` 匹配定义白名单，导致原生 `skill` 落入不支持分支。此前离线用例直接传入定义键，漏掉了克隆步骤。
+
+**Fixed / Offline Regression，待实机复验。** 两处统一使用定义身份，仅支持 `S_Lucy_0` 与 `S_Lucy_0_Plus`，仍核对实际目标类型、露西、按钮、手牌及原生排除条件。C# 检验克隆 GUID、`single_hand_card`、`candidateCardInstanceIds`、派发复核及正确／错误目标的结算见证。Python 经公开视图、`bridge_choices` 和按 `choice_id` 出牌核对源牌与目标牌分离。实机仍须验证目标牌迅速、减费和加速+ 的两张抽牌。
+
+#### LB-020 · 首领出口处移动结算超时
+
+原回执与时间线保全于 `dist/live-incidents/2026-12-14-sol-expert/` 的 `lb020-commands.jsonl`、`key-logs.txt`。坐标与动作来自同局会话观测，按下表 payload、请求序号及前态哈希复算的请求指纹均与回执一致。
+
+| 命令 / 场景 | payload / 请求序号 | 观测格坐标 | 回执序号 / 前后哈希 | 帧数 / 采样数 / 总毫秒 |
+|---|---|---|---|---|
+| 218 / Stage1_2 | `{"x":12,"y":7}` / 17513 | (11,6) → (12,7) | 17520 → 17616 / `0ed4fa5919f95cac` → `b1346a5205c0bc5b` | 1204 / 4 / 19322 |
+| 473 / Stage2_2 | `{"x":13,"y":8}` / 30881 | (13,8) → (13,8) | 30888 → 30985 / `c56c61a47b535f17` → `5cf8b36b3139ba38` | 1974 / 4 / 19211 |
+
+两次 `overworld_move_tile` 均为 overworld → overworld，`SIDE_EFFECT_POSSIBLE`，`FRAME_SETTLEMENT_DEADLINE`，状态及错误码均为 `OUTCOME_UNKNOWN`，`NONE_UNVERIFIED`。重观测分别见 S1_BossDoor、S2_BossDoor。人工核实后未重发移动，219、474 独立开门成功，222、475 再过层。
+
+`StageSystem.PlayerCollider` 用 `PosEnter.OverlapPoint` 更新格坐标，开门另看原生碰撞对象。短停后旧版要求世界位置始终距协程结束点不超过 0.005，碰撞后稍有偏移就拿不到稳定格，帧引擎跳过出口判定。原信号还缺少开门可用性，信号相同时仅在截止时再抓快照。离线可复现该漏判，原回执未保存逐帧物理位置或停止原因，不能断言具体碰撞轨迹。
+
+**Fixed / Offline Regression，待实机复验。** 原场景、同一局存档、玩家和首领格绑定仍有效且目标格原生门可用时，位移后重新开始完整的 250 ms 稳定观察。出口变化也会触发采样。持续移动、仅同格、锁定、地图遮挡、陈旧或跨层快照不能凭此成功。复验应先收到移动回执，再独立开门及过层。
+
+本次隔离离线回归通过。正式构建编译 96 个源文件，C# 528/528（测试监听 28765、28766），Python unittest 269/269，MCP 23/23，DSH 20/20，Antigravity 7/7。未部署游戏 DLL，未操作存档。

@@ -24,6 +24,10 @@ public static partial class CommandExecutorDynamicTests
         internal static void RunAll()
         {
             Run("Terminal_HarmonyTargetsInShippedGame", TerminalHookSignatures);
+            Run("Lucy_AccelerateNativeDataAndTargets", Accelerate);
+            Run("Lucy_AccelerateClonedHandPublication", ClonedAcceleration);
+            Run("Lucy_AccelerateSettlement", () => ReadyCard("skill", false));
+            Run("Lucy_AccelerateWrongTarget", () => ReadyCard("wrongAcceleration", false));
             Run("Terminal_ExplicitGroupAnchorMayBeLast", GroupAnchor);
             foreach (string shape in new[] { "Misc", "allskill", "all_ally", "all", "self", "random_enemy",
                 "enemy", "ally", "otherally", "enemy_PlusRandom", "deathally", "all_enemy", "all_onetarget",
@@ -1441,14 +1445,101 @@ public static partial class CommandExecutorDynamicTests
             check(typeof(PauseWindow), "ReturnToMainDel", typeof(void), none);
             Assert(ActionEnumerator.ClassifyTargetMode("skill") == ActionEnumerator.TargetModeUnsupported &&
                 ActionEnumerator.ClassifyTargetMode("choiceskill") == ActionEnumerator.TargetModeUnsupported,
-                "v1 exposes neither a hand target payload nor execution of a choice before it is selected");
+                "Generic skill and choiceskill targets remain unsupported");
+        }
+
+        private static void ClonedAcceleration()
+        {
+            var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+            var ptr = typeof(UnityEngine.Object).GetField("m_CachedPtr", flags);
+            var battle = Blank<BattleSystem>();
+            battle.AllyTeam = Blank<BattleTeam>();
+            var caster = Blank<BattleAlly>();
+            caster.IsLucy = true;
+            ptr.SetValue(caster, new IntPtr(1));
+            var registry = new BattleEntityRegistry();
+            var hand = new List<HandCardDto>();
+            battle.AllyTeam.Skills = new List<Skill>();
+            for (int i = 0; i < 4; i++)
+            {
+                var button = Blank<SkillButton>();
+                ptr.SetValue(button, new IntPtr(i + 2));
+                var skill = new Skill { Master = caster, MyButton = button };
+                button.Myskill = skill;
+                button.interactable = i == 1;
+                battle.AllyTeam.Skills.Add(skill);
+                hand.Add(new HandCardDto { instanceId = registry.GetOrAssignSkillId(skill), handIndex = i, masked = i == 3 });
+            }
+            var source = battle.AllyTeam.Skills[1];
+            var target = battle.AllyTeam.Skills[0];
+            var type = Blank<GameDataEditor.GDEs_targettypeData>();
+            type.GetType().GetField("_key", flags).SetValue(type, "skill");
+            var publisher = new ActionEnumerator(registry);
+            Func<SkillButton, bool> active = b => !ReferenceEquals(b, battle.AllyTeam.Skills[2].MyButton);
+            foreach (var key in new[] { "S_Lucy_0", "S_Lucy_0_Plus", "S_LucyD_1", "S_Lucy_24", "" })
+            {
+                var data = source.MySkill = NewSacrificeTestSkill(key, 1).SkillInfo;
+                hand[1].key = Guid.NewGuid().ToString();
+                data.GetType().GetField("_key", flags).SetValue(data, hand[1].key);
+                data.GetType().GetField("_Target", flags).SetValue(data, type);
+                source.AllExtendeds = new List<Skill_Extended>();
+                var action = publisher.EvaluateCard(battle, hand, source, hand[1], 1, true, "READY",
+                    new List<BattleChar>(), active);
+                if (key != "S_Lucy_0" && key != "S_Lucy_0_Plus")
+                {
+                    Assert(!action.supported && action.targetMode == "unsupported", "unknown hand-target clone");
+                    continue;
+                }
+                var wire = StateSerializer.DeserializeObject<AvailableCardActionDto>(StateSerializer.SerializeObject(action.Clone()));
+                Assert(wire.cardInstanceId == 2 && wire.targetTypeKey == "skill" && wire.targetMode == "single_hand_card"
+                    && wire.valid && wire.supported && wire.feasible && wire.requiresTarget &&
+                    wire.candidateCardInstanceIds.SequenceEqual(new[] { 1 }), "publish only the other visible active button");
+                Assert(CommandExecutor.PublishedHandTarget(wire, new CommandPayload { cardInstanceId = 2, targetCardInstanceId = 1 },
+                    new GameStateSnapshot { hand = hand }) && ActionEnumerator.CanAccelerate(battle, source, target, active),
+                    "dispatch revalidates the same cloned definition");
+                source.AllExtendeds.Add(new Skill_Extended { ChangedTarget = "Misc" });
+                Assert(!ActionEnumerator.CanAccelerate(battle, source, target, active), "changed target invalidates the binding");
+            }
+        }
+
+        private static void Accelerate()
+        {
+            var data = Newtonsoft.Json.Linq.JObject.Parse(System.IO.File.ReadAllText(Environment.GetEnvironmentVariable("GB_TEST_GDATA")));
+            var battle = Blank<BattleSystem>();
+            var state = MakeSnap(1, "1234567890abcdef", true, "READY", new List<int> { 3, 8, 9 }).state;
+            var action = new AvailableCardActionDto { cardInstanceId = 3, candidateCardInstanceIds = new List<int> { 8 } };
+            var payload = new CommandPayload { cardInstanceId = 3, targetCardInstanceId = 8 };
+            Assert(CommandExecutor.PublishedHandTarget(action.Clone(), payload, state), "Published hand target selectable");
+            state.hand[1].masked = true;
+            Assert(!CommandExecutor.PublishedHandTarget(action, payload, state), "Reject masked hand target");
+            payload.targetCardInstanceId = 9;
+            Assert(!CommandExecutor.PublishedHandTarget(action, payload, state), "Reject unpublished hand target");
+            payload.targetCardInstanceId = null;
+            Assert(!CommandExecutor.PublishedHandTarget(action, payload, state), "Reject missing hand target");
+            foreach (var key in new[] { "S_Lucy_0", "S_Lucy_0_Plus" })
+            {
+                var row = data[key];
+                Assert((string)row["User"] == "Lucy" && (string)row["Target"] == "skill" &&
+                    (int)row["Counting"] == 0 && ActionEnumerator.CardTargetMode(key, (string)row["Target"]) ==
+                    ActionEnumerator.TargetModeSingleHandCard, "Real Lucy hand-target data " + key);
+                var ext = (Skill_Extended)Activator.CreateInstance(typeof(Skill).Assembly.GetType((string)row["SkillExtended"][0], true));
+                var source = new Skill { AllExtendeds = new List<Skill_Extended> { ext } };
+                var target = new Skill();
+                Assert(battle.SkillTargetReturn(source, source) && !battle.SkillTargetReturn(source, target),
+                    "Native skill target filter rejects self and accepts another card");
+                Assert(ActionEnumerator.CardTargetMode(key, "Misc") == ActionEnumerator.TargetModeUnsupported,
+                    "Changed target fails closed");
+            }
+            Assert(ActionEnumerator.CardTargetMode("S_Lucy_24", "skill") == ActionEnumerator.TargetModeUnsupported,
+                "Other hand interactions stay unsupported");
         }
 
         private static void ReadyCard(string shape, bool counting = true)
         {
+            bool accelerate = shape == "skill" || shape == "wrongAcceleration";
             bool negative = shape == "external" || shape == "oldCast" || shape.StartsWith("wrong");
-            string key = shape == "wrongTarget" ? "enemy_PlusRandom" : negative ? "Misc" : shape;
-            string mode = ActionEnumerator.ClassifyTargetMode(key);
+            string key = accelerate ? "skill" : shape == "wrongTarget" ? "enemy_PlusRandom" : negative ? "Misc" : shape;
+            string mode = accelerate ? ActionEnumerator.CardTargetMode("S_Lucy_0", key) : ActionEnumerator.ClassifyTargetMode(key);
             bool hand = mode == ActionEnumerator.TargetModeNoTargetImmediate;
             var before = MakeSnap(1863, "9b7f9e41d69e5784", true, "READY", new List<int> { 2, 16, 17 });
             var after = MakeSnap(1993, "d2a317c4e52f74e3", true, "READY", new List<int> { 2, 16, 18 });
@@ -1457,7 +1548,7 @@ public static partial class CommandExecutorDynamicTests
             after.state.mana.current = 2;
             before.state.mana.maximum = after.state.mana.maximum = 7;
             bool scope = key == "Misc" && counting;
-            before.state.hand[2].key = scope ? "249be12c-3122-44ec-8ee3-e6e749ff20e3" : key == "Misc" ? "S_Lucy_3" : "fixture_" + key;
+            before.state.hand[2].key = accelerate ? "S_Lucy_0" : scope ? "249be12c-3122-44ec-8ee3-e6e749ff20e3" : key == "Misc" ? "S_Lucy_3" : "fixture_" + key;
             before.state.hand[2].name = scope ? "弱点追踪镜" : key;
             before.state.hand[2].owner = scope ? "约翰" : "露西";
             before.availableActions.cards[0].cardInstanceId = 17;
@@ -1473,7 +1564,8 @@ public static partial class CommandExecutorDynamicTests
             var caster = Blank<BattleAlly>();
             caster.IsLucy = !scope;
             var card = new Skill { Master = caster };
-            BattleChar target = hand ? null : key == "self" ? (BattleChar)caster :
+            var selectedCard = new Skill();
+            BattleChar target = hand || accelerate ? null : key == "self" ? (BattleChar)caster :
                 key == "ally" || key == "all_ally" || key == "otherally" || key == "deathally" ? (BattleChar)Blank<BattleAlly>() : Blank<BattleEnemy>();
             var entry = new CastingSkill { skill = shape == "wrongSkill" ? new Skill { Master = caster } : card,
                 Usestate = shape == "wrongCaster" ? Blank<BattleAlly>() : caster,
@@ -1482,6 +1574,7 @@ public static partial class CommandExecutorDynamicTests
             var casts = new List<CastingSkill>();
             if (shape == "oldCast") casts.Add(entry);
             var request = PlayReq("r3-54-azar-t1-weakness-mirror-0b3f1aee", 17, 350);
+            if (accelerate) request.payload.targetCardInstanceId = 16;
             request.expectedSequence = 1862;
             request.expectedStateHash = before.state.stateHash;
             if (mode == ActionEnumerator.TargetModeSingleChar) request.payload.targetActorId = target is BattleAlly ? "ally_1" : "enemy_1";
@@ -1503,7 +1596,9 @@ public static partial class CommandExecutorDynamicTests
                                 if (shape != "external" && shape != "oldCast") casts.Add(entry);
                                 accepted = observation.Finish(request, casts);
                             }
-                            else if (BattleTerminalSettlement.MatchesSkillExecution(card, entry.skill, entry.Usestate, true, null, null))
+                            else if (BattleTerminalSettlement.MatchesSkillExecution(card, entry.skill, entry.Usestate, true, null, null)
+                                && (!accelerate || BattleTerminalSettlement.MatchesHandTarget(selectedCard,
+                                    new List<Skill> { negative ? new Skill() : selectedCard })))
                                 accepted = "BOUND_SKILL_USED";
                             tracker.SetStage(ExecutionStage.Triggered);
                             return CommandExecutor.TriggerOutcome.Success(before);
@@ -1671,6 +1766,14 @@ public static partial class CommandExecutorDynamicTests
                     "both event minigames use the native foreground UI manager");
                 Assert(Calls(module, "B_LBossFirst_P", "Dead", "B_LBossFirst_P", "BattleEnd"), "Azar end path");
                 Assert(Calls(module, "P_King", "Dead", "P_King", "BattleEnd"), "King end path");
+                foreach (string ext in new[] { "Extended_Lucy_0", "Extended_Lucy_0_Plus" })
+                    Assert(Calls(module, ext, "SkillTargetSingle", "Skill", "ExtendedAdd_Battle") &&
+                        Calls(module, ext, "SkillTargetSingle", "Skill", "ExtendedAdd"), "Acceleration effects " + ext);
+                Assert(Calls(module, "Skill", "CloneSkill", "GameDataEditor.GDESkillData", "ShallowClone") &&
+                    Calls(module, "GameDataEditor.GDESkillData", "ShallowClone", "System.Guid", "NewGuid") &&
+                    Calls(module, "Skill", "CloneSkill", "GameDataEditor.GDESkillData", "set_KeyID"),
+                    "native clone separates runtime GUID from definition KeyID");
+                Assert(Calls(module, "SkillButton", "Click", "BattleSystem", "SkillTargetAdd"), "Native hand target click");
                 var useHandSkill = module.GetType("BattleAlly").Methods.Single(m => m.Name == "UseSkill" &&
                     m.Parameters.Count == 2 && m.Parameters[1].ParameterType.FullName == "System.Collections.Generic.List`1<Skill>");
                 Assert(useHandSkill.Body.Instructions.Select(i => i.Operand as MethodReference)

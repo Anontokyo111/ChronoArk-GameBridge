@@ -141,9 +141,9 @@ public static partial class CommandExecutorDynamicTests
                 var server = new LocalHttpServer(disp, exec, hist, null, () => new HealthDto { httpPort = port }, null, null, null,
                     msg => Console.WriteLine(msg), () => slot) { Grant = new PlayerGrant(dir, "instance-" + i) };
                 servers.Add(server);
-                Assert(server.Start(18765), "start test listener");
+                Assert(server.Start(28765), "start test listener");
                 port = server.BoundPort;
-                Assert(port >= 18765 && (i == 0 || port > servers[0].BoundPort), "distinct fallback port");
+                Assert(port >= 28765 && (i == 0 || port > servers[0].BoundPort), "distinct fallback port");
                 server.Grant.Grant(slot);
                 var record = JObject.Parse(File.ReadAllText(Path.Combine(dir, "control-" + port + ".key")));
                 keys.Add((string)record["token"]);

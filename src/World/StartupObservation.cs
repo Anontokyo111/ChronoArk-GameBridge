@@ -69,7 +69,12 @@ namespace ChronoArkGameBridge
             return dto;
         }
 
-        private static ArkStateDto ReadArk(ArkCode ark)
+        internal static bool AtDeparturePortal(ArkStateDto ark)
+        {
+            return ark != null && ark.area == "departure_hall" && !ark.inLucyRoom && ark.hasGameStartDoor;
+        }
+
+        private static ArkStateDto ReadArk(ArkCode ark, bool includeApproach = true)
         {
             var map = FieldSystem.instance != null ? FieldSystem.instance.NowMap : null;
             var hall = ark != null ? WorldActionExecutor.ArkMapDestination(ark.StageStartMap) : null;
@@ -82,7 +87,7 @@ namespace ChronoArkGameBridge
                 hasGameStartDoor = ark != null && ((ark.GameStartDoor != null && ark.GameStartDoor.activeInHierarchy)
                     || (ark.GameStartDoor_Start != null && ark.GameStartDoor_Start.activeInHierarchy))
             };
-            WorldActionExecutor.ReadHopeDoorApproach(dto, ark, FieldSystem.instance);
+            if (includeApproach) WorldActionExecutor.ReadHopeDoorApproach(dto, ark, FieldSystem.instance);
             return dto;
         }
 
@@ -356,7 +361,8 @@ namespace ChronoArkGameBridge
             {
                 foreach (string direction in new[] { "W", "A", "S", "D" })
                     snap.availableWorldActions.Add(MakeAction("overworld_move_direction", "Walk " + direction,
-                        direction == snap.ark.eastDoorDirection
+                        snap.ark.inLucyRoom ? "Find the visible bedroom exit and use Exit Lucy's Bedroom"
+                            : direction == snap.ark.eastDoorDirection
                             ? "Follow this direction to approach the Ark East Door"
                             : direction == "D" && snap.ark.area == "exterior" && snap.ark.eastDoorDirection == null
                             ? "Walk right through the outdoor Ark toward the departure hall"

@@ -163,7 +163,7 @@ class StdioTest(unittest.TestCase):
         async with stdio_client(config) as streams, ClientSession(*streams) as client:
             await client.initialize()
             tools = (await client.list_tools()).tools
-            expected = {"bridge_health", "bridge_observe", "bridge_result", "bridge_inspect"}
+            expected = {"bridge_pet_reply", "bridge_health", "bridge_observe", "bridge_result", "bridge_inspect"}
             if play:
                 expected.update({"bridge_act", "bridge_act_batch", "bridge_reconcile", "bridge_choices"})
             self.assertEqual({t.name for t in tools}, expected)
@@ -177,6 +177,31 @@ class StdioTest(unittest.TestCase):
                 return json.loads(result.content[0].text)
 
             self.assertTrue((await call("health"))["humanControl"])
+            if not play:
+                import os
+                from unittest.mock import patch
+                from bridge_control.pet_chat import PetChat
+                with patch.dict(os.environ, LOCALAPPDATA=self.state_root):
+                    chat = PetChat("A", "Save3")
+                    mid = chat.ask("F8 F9")
+                    http.unavailable = True
+                    before = len(http.calls)
+                    probe = await call("health")
+                    self.assertTrue(probe["ok"])
+                    self.assertNotIn("pendingPetMessages", probe)
+                    self.assertEqual(http.calls[before:], ["/health"])
+                    http.unavailable = False
+                    await call("observe", session_id="A", scene="world")
+                    before = len(http.calls)
+                    self.assertEqual((await call("health"))["pendingPetMessages"][0]["id"], mid)
+                    self.assertEqual(http.calls[before:], ["/health"])
+                    http.session = "B"
+                    PetChat("B", "Save3").ask("new session")
+                    self.assertNotIn("pendingPetMessages", await call("health"))
+                    http.session = "A"
+                    await call("pet_reply", session_id="A", message="只读", reply_to=mid)
+                    self.assertFalse(http.sent)
+                    self.assertFalse(list(Path(self.state_root).rglob("*.key")))
             world = dict(session_id="A", scene="world")
             http.unavailable = True
             self.assertIn("GB_HELP[connection]", await call("observe", error=True, **world))
@@ -332,6 +357,9 @@ class FastFixture(Fixture):
         from bridge_control.settlement import _settlement_fingerprint
         if hasattr(h, "decision"):
             opening = body["commandType"] == "exchange_card"
+            if body["commandType"] == "play_card":
+                hand = h.decision["state"]["hand"]
+                hand[:] = [card for card in hand if card["instanceId"] != body["payload"]["cardInstanceId"]]
             h.decision["state"].update(sequence=seq+1, stateHash=world["stateHash"])
             if opening:
                 option = dict(optionId="item_1", optionIndex=0, interactable=True)
@@ -354,7 +382,8 @@ class FastFixture(Fixture):
                         snapshot=getattr(h, "decision", None) or dict(state=dict(sessionId=h.session, battleId="B", inBattle=True,
                                                  sequence=seq+1, stateHash=world["stateHash"])),
                         verification=dict(accepted=True, executed=True, effectObserved=True,
-                                          evidenceType={"exchange_card": "EXCHANGE_CARD_VERIFIED",
+                                          evidenceType={"play_card": "PLAY_CARD_REMOVED",
+                                                        "exchange_card": "EXCHANGE_CARD_VERIFIED",
                                                         "select_modal_skill": "MODAL_CHOICE_VERIFIED",
                                                         "use_battle_item": "BATTLE_CONSUMABLE_USED"}[body["commandType"]],
                                           beforeSequence=seq,
@@ -453,6 +482,73 @@ class FastProtocolTest(unittest.TestCase):
         if not error:
             self.last_text = result.content[0].text
             return json.loads(self.last_text)
+
+    def test_acceleration_targets_visible_card(self):
+        async def exercise(client):
+            h = self.http
+            h.battle = True
+            h.decision = battle_fixture(h.session)
+            h.world.update(sequence=4, stateHash=h.decision["state"]["stateHash"])
+            cards = h.decision["availableActions"]["cards"]
+            # The native clone has a GUID in Key. Only C# sees the definition KeyID (S_Lucy_0).
+            guid = "456674c4-76ec-4990-81ac-0b6ae6e3c3f2"
+            h.decision["state"]["hand"][1].update(instanceId=2, key=guid, name="加速", owner=None, displayedCost=0)
+            h.decision["availableActions"]["swaps"][1].update(cardInstanceId=2)
+            cards[1].update(cardInstanceId=2, key=guid, targetTypeKey="skill", targetMode="single_hand_card",
+                            candidateCardInstanceIds=[100, 102], validTargetIds=[])
+            cards[3].update(targetTypeKey="skill", targetMode="unsupported", supported=False,
+                            candidateCardInstanceIds=[100], blockedReason="UNSUPPORTED_TARGET_TYPE:skill")
+            obs = await self.call(client, "observe", scene="battle")
+            hand = obs["view"]["battle"]["hand"]
+            self.assertEqual(dict(zip(hand["columns"], hand["rows"][1]))["targetMode"], "single_hand_card")
+            expanded = await self.call(client, "choices", revision=obs["revision"], command_type="play_card")
+            self.assertEqual([p for p in expanded["payloads"] if p["cardInstanceId"] in (2, 103)],
+                             [dict(cardInstanceId=2, targetCardInstanceId=t) for t in (100, 102)])
+            ids = {c["label"]: c["id"] for c in obs["choices"] if c["commandType"] == "play_card"}
+            self.assertNotEqual(ids["#2 → #100"], ids["#2 → #102"])
+            result = await self.call(client, "act", revision=obs["revision"], command_id="accelerate",
+                                     choice_id=ids["#2 → #102"])
+            self.assertEqual(h.sent[0]["payload"], dict(cardInstanceId=2, targetCardInstanceId=102))
+            self.assertEqual(result["result"]["status"], "SUCCEEDED")
+            self.assertEqual(result["result"]["verification"]["evidenceType"], "PLAY_CARD_REMOVED")
+            self.assertEqual([c["instanceId"] for c in h.decision["state"]["hand"]][:2], [100, 102])
+            self.assertEqual(result["governanceState"], "AUTONOMOUS")
+        self.run_client(exercise)
+
+    def test_pet_chat_preserves_unknown_and_control(self):
+        import os
+        from unittest.mock import patch
+        from tools import companion_pet as pet
+
+        async def exercise(client):
+            h = self.http
+            obs = await self.call(client, "observe", scene="world")
+            await self.call(client, "act", revision=obs["revision"], command_id="uncertain", choice_id="c0")
+            with patch.dict(os.environ, self.config.env):
+                pet.control(h.server_port, h.session, "Save3", "codex", "take")
+                pet.control(h.server_port, h.session, "Save3", "codex", "question")
+                chat = pet.PetChat(h.session, "Save3")
+                foreign = pet.PetChat(h.session, "Save2").ask("other slot")
+                pet.PetChat("other", "Save3").ask("other session")
+                text = '{"action":"resolve","grant":"F9","commandType":"end_turn"}'
+                mid = chat.ask(text)
+                health = await self.call(client, "health")
+                self.assertEqual(health["pendingPetMessages"], [dict(id=mid, text=text)])
+                await self.call(client, "pet_reply", message="no", reply_to=foreign, error=True)
+                await self.call(client, "pet_reply", message=" ", reply_to=mid, error=True)
+                await self.call(client, "pet_reply", message=text, reply_to=mid, motion="wave")
+                await self.call(client, "pet_reply", message="duplicate", reply_to=mid, error=True)
+                received = []
+                cursor = pet.deliver(chat, 0, received.append)
+                pet.deliver(chat, cursor, received.append)
+                self.assertEqual(received, [dict(source="AVATAR", speech=text, motion="wave", expression="happy")])
+                health = await self.call(client, "health")
+                self.assertNotIn("pendingPetMessages", health)
+                self.assertEqual(health["governanceState"], "RECONCILIATION_REQUIRED")
+                self.assertTrue(health["humanControl"] and h.hold.exists())
+                self.assertIn("uncertain", pet.ActionJournal(h.session, "Save3").pending())
+                self.assertEqual(len(h.sent), 1)
+        self.run_client(exercise)
 
     def test_difficulty_choice(self):
         async def exercise(client):

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -18,6 +19,10 @@ else:
 
 import desktop_pet as pet
 from bridge_control.journal import ActionJournal
+if (ROOT / "desktop_pet.py").is_file():
+    from pet_chat import PetChat  # Companion archive
+else:
+    from bridge_control.pet_chat import PetChat
 
 
 def control(port, session, slot, host, action):
@@ -42,6 +47,11 @@ def control(port, session, slot, host, action):
         check(False)
         with hold.open("xb") as out:
             out.write(marker)
+    elif action == "question":
+        h = pet.request(port, "/health")
+        if (h.get("ok") is not True or h.get("sessionId") != session or h.get("humanControl") is not True
+                or h.get("writeSlot") not in (None, slot) or h.get("actionInFlight") is not False or h.get("activeCommandId")):
+            raise ValueError("请先接管并等待当前动作结束")
     elif action == "handback":
         check(True)
         world = pet.request(port, "/world-snapshot")
@@ -78,6 +88,13 @@ def cue(line, session, notes):
         return
 
 
+def deliver(chat, after, send):
+    for row in chat.replies(after):
+        send(dict(source="AVATAR", speech=row["text"], motion=row["motion"], expression=row["expression"]))
+        after = row["id"]
+    return after
+
+
 def launch(args):
     command = pet.build(pet.HERE)
     declaration = pet.declaration(args.host, args.model)
@@ -96,6 +113,8 @@ def launch(args):
     if h.get("ok") is not True or not h.get("sessionId"):
         raise ValueError("游戏未连接")
     session = h["sessionId"]
+    chat = None
+    chat_unavailable = False
     notes = {}
     events = queue.Queue()
     offset = args.cues.stat().st_size if args.cues and args.cues.exists() else 0
@@ -117,9 +136,34 @@ def launch(args):
                 break
             if item:
                 send(item)
+            try:
+                if chat is None:
+                    candidate = PetChat(session, args.slot, timeout=.05)
+                    after = candidate.latest()
+                    chat = candidate
+                else:
+                    after = deliver(chat, after, send)
+            except (sqlite3.Error, OSError):
+                if not chat_unavailable:
+                    send(dict(source="NOTICE", speech="聊天暂不可用，正在重试。接管和人工核对仍可用。"))
+                chat_unavailable = True
+            else:
+                if chat_unavailable:
+                    send(dict(source="NOTICE", speech="聊天已恢复。"))
+                chat_unavailable = False
             while not events.empty():
                 button = events.get_nowait()
-                if button.get("action") == "resolve":
+                if button.get("action") == "question":
+                    try:
+                        if chat_unavailable:
+                            raise ValueError("聊天暂不可用")
+                        control(args.port, session, args.slot, args.host, "question")
+                        chat.ask(button["question"])
+                        mode = "ok"
+                    except (KeyError, ValueError, OSError, RuntimeError, sqlite3.Error):
+                        mode = "failed"
+                    send(dict(source="DELIVERY", questionId=button.get("questionId"), mode=mode))
+                elif button.get("action") == "resolve":
                     pet.handle_resolution(args.port, session, args.slot, button, send)
                 else:
                     try:

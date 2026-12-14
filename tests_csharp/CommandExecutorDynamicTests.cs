@@ -6888,6 +6888,7 @@ public static partial class CommandExecutorDynamicTests
             {
                 inBattle = InBattle,
                 hasBlockingOverlay = HasBlockingOverlay,
+                atDeparturePortal = AtPortal,
                 hasArkCode = HasArkCode,
                 hasStageSystem = HasStageSystem,
                 hasStageMap = HasStageMap,
@@ -6919,6 +6920,7 @@ public static partial class CommandExecutorDynamicTests
             if (OnDialogueNext != null) OnDialogueNext();
         }
 
+        public bool AtPortal = true;
         public WorldActionExecutor.ArkStartSnapshot ReadArkStartState()
         {
             var result = WorldActionExecutor.ArkStartSnapshot.FromSceneInput(
@@ -7185,6 +7187,13 @@ public static partial class CommandExecutorDynamicTests
         t.Start();
         try
         {
+            var room = new FakeRoutePrimitives { HasArkCode = true, AtPortal = false };
+            var early = new WorldActionExecutor(disp, () => room.CaptureSnapshot(), null, routePrimitives: room);
+            int code;
+            var denied = RunWorldCmd(early, "ark_start_run", new CommandPayload(), out code);
+            Assert(denied.errorCode == "ARK_DEPARTURE_HALL_REQUIRED" && room.ArkStartInvokeCount == 0,
+                "Bedroom must reject direct selection before native invocation");
+
             // Case 1: Party >= 2 -> StageStart("Stage1_1") enters Stage1_1
             var rt1 = new FakeRoutePrimitives { UnitySceneName = "Field", HasArkCode = true, PartyCount = 2, FieldSystemAvailable = true };
             rt1.OnArkStart = route =>

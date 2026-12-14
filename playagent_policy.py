@@ -105,7 +105,7 @@ CODEX_DISABLED_FEATURES = (
 
 # These are the v1 CommandPayload fields. The client owns the surrounding request.
 PAYLOAD_FIELDS = (
-    "cardInstanceId targetActorId modalSessionId modalRevision modalOptionId modalOptionIndex modalCancel "
+    "cardInstanceId targetCardInstanceId targetActorId modalSessionId modalRevision modalOptionId modalOptionIndex modalCancel "
     "drawOperationId drawCandidateSetId drawCandidateId drawVersion actorId x y optionIndex itemIndex "
     "itemSource itemKey optionLabel charIndex slotIndex equipSlot characterKey mode direction dx dy durationMs stopOnTileChange "
     "operatorReason"

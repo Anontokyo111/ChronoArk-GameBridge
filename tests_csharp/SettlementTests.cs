@@ -636,9 +636,18 @@ public static partial class CommandExecutorDynamicTests
         frame.lucySkills.Clear();
         Assert(WorldActionExecutor.ArkPassageBlockReason(frame, ArkPassage.BedroomExit, true, true) == null,
             "Leaving Lucy's bedroom is available before party preparation");
-        Assert(WorldActionExecutor.ArkPassageBlockReason(frame, ArkPassage.HallEntrance, true, true) == "ARK_PARTY_NOT_PREPARED"
+        Assert(WorldActionExecutor.ArkPassageBlockReason(frame, ArkPassage.HallEntrance, true, true) == null
             && WorldActionExecutor.ArkPassageBlockReason(frame, ArkPassage.ExpeditionPortal, true, true) == "ARK_PARTY_NOT_PREPARED",
-            "Expedition gates require the confirmed party and starter skill");
+            "Only the expedition portal requires the confirmed party and starter skill");
+        var room = new ArkStateDto { area = "bedroom", inLucyRoom = true, hasGameStartDoor = true };
+        Assert(!WorldStateReader.AtDeparturePortal(room), "Bedroom must not open selection");
+        room.inLucyRoom = false;
+        room.area = "exterior";
+        Assert(!WorldStateReader.AtDeparturePortal(room), "Outdoor route must lead to the hall");
+        room.area = "departure_hall";
+        Assert(WorldStateReader.AtDeparturePortal(room), "Hall with active door opens selection");
+        room.hasGameStartDoor = false;
+        Assert(!WorldStateReader.AtDeparturePortal(room), "Inactive portal during transition");
     }
 
     private static void TestStarterSkillReader()
@@ -1653,6 +1662,79 @@ public static partial class CommandExecutorDynamicTests
                     receipt.verification.effectObserved && receipt.verification.evidenceType ==
                     (leave ? "EVENT_CLOSED" : "EVENT_OPTION_APPLIED"), "a later frame verifies the event transition");
         }
+    }
+
+    private static void TestBossExitStop(bool sameTile, bool moving)
+    {
+        var job = new WorldActionExecutor.LocomotionJob(4200);
+        int x = sameTile ? 13 : 12, y = sameTile ? 8 : 7;
+        var start = FrameSnapshot("overworld", sameTile ? x : 11, sameTile ? y : 6);
+        start.overworld.stageKey = sameTile ? "Stage2_2" : "Stage1_2";
+        var position = Vector2.zero;
+        bool door = false;
+        job.ReadStoppedGrid = () => WorldActionExecutor.ObserveStoppedGrid(ref job.PathStoppedAt, position, x, y, door);
+        using (var h = new WorldFrameHarness("overworld_move_tile", before =>
+        {
+            var trigger = WorldActionExecutor.WorldTriggerResult.WithLocomotion(before, job);
+            trigger.frameSignal = () => door;
+            trigger.customSettleEvaluator = (after, deadline) =>
+                WorldActionExecutor.EvaluateBossExitAvailable(before, after, door, job.Detail);
+            return trigger;
+        }, start))
+        {
+            h.Request.payload.x = x;
+            h.Request.payload.y = y;
+            h.Tick(1, 10);
+            job.PathStopReason = sameTile ? "BLOCKED_BY_COLLISION" : "WALK_SEGMENT_TIMEOUT";
+            job.PathStoppedAt = position;
+            job.Complete(true, false, "walk");
+            h.Snapshot = FrameSnapshot("overworld", x, y);
+            h.Snapshot.sequence = 2;
+            h.Snapshot.overworld.stageKey = start.overworld.stageKey;
+            h.Tick(2, 100);
+            position.x += 0.03f;
+            door = true;
+            h.Tick(3, 300);
+            h.Tick(4, 310);
+            h.Tick(5, 559);
+            Assert(h.Commands.IsActionInFlight && h.Captures == 4, "new door sample needs a full stability window");
+            if (moving) position.x += 0.02f;
+            h.Tick(6, 560);
+            if (moving)
+            {
+                position.x += 0.02f;
+                h.Tick(7, 31000);
+                Assert(h.Receipt().status == CommandStatus.OutcomeUnknown, "moving at deadline despite door contact");
+            }
+            else
+            {
+                var receipt = h.Receipt();
+                Assert(receipt.status == CommandStatus.Succeeded && receipt.verification.evidenceType ==
+                    "LOCOMOTION_BOSS_EXIT_AVAILABLE" && h.Triggers == 1, "stop at the door without triggering it");
+            }
+        }
+    }
+
+    private static void TestBossExitRejections()
+    {
+        Vector2? anchor = Vector2.zero;
+        Assert(WorldActionExecutor.ObserveStoppedGrid(ref anchor, new Vector2(0.03f, 0), 13, 8, false) == null &&
+            anchor.Value.x == 0, "tile alone cannot rebase a stop");
+        var before = FrameSnapshot("overworld", 13, 8);
+        var after = FrameSnapshot("overworld", 13, 8);
+        before.overworld.stageKey = after.overworld.stageKey = "Stage2_2";
+        Func<bool, bool> available = door => WorldActionExecutor.EvaluateBossExitAvailable(before, after, door, "walk") != null;
+        Assert(!available(true), "stale snapshot");
+        after.sequence = 1;
+        Assert(!available(false), "same tile without a door");
+        after.overworld.movementLocked = true;
+        Assert(!available(true), "still locked");
+        after.overworld.movementLocked = false;
+        after.overworld.fullMapOpen = true;
+        Assert(!available(true), "map overlay");
+        after.overworld.fullMapOpen = false;
+        after.overworld.stageKey = "Stage1_2";
+        Assert(!available(true), "foreign stage");
     }
 
     private static void TestFrameCollision(bool zeroProgress, bool entersBattle = false, bool interact = false)
@@ -3216,6 +3298,10 @@ public static partial class CommandExecutorDynamicTests
         Run("Frame_EventChooseSettlesAfterOptionTransition", () => TestFrameRandomEvent(false));
         Run("Frame_EventCloseSettlesAfterWindowCloses", () => TestFrameRandomEvent(true));
         Run("Frame_EventOptionNoOpReturnsUnverifiedAtDeadline", () => TestFrameRandomEvent(false, true));
+        Run("Frame_BossExitStage12", () => TestBossExitStop(false, false));
+        Run("Frame_BossExitStage22AlreadyOnTile", () => TestBossExitStop(true, false));
+        Run("Frame_BossExitStillMoving", () => TestBossExitStop(true, true));
+        Run("Frame_BossExitRejections", TestBossExitRejections);
         Run("Frame_CollisionBeforeTileEventDispatch", () => TestFrameCollision(false, interact: true));
         Run("Frame_CollisionSettlesShortOfTarget", () => TestFrameCollision(false));
         Run("Frame_CollisionSettlesBattleBeforeGridStabilizes", () => TestFrameCollision(false, true));
