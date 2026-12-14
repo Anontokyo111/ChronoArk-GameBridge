@@ -377,3 +377,69 @@ runner.launch(SimpleNamespace(host='codex', model='gpt', slot='Save3', port=1876
             self.assertIn(b"PASS", result.stdout)
             messages = [json.loads(line) for line in result.stdout.splitlines() if line.startswith(b"{")]
             self.assertEqual([m["resolution"] for m in messages if m["action"] == "resolve"], list(RESOLUTIONS))
+
+
+class AutoPetTests(unittest.TestCase):
+    def setUp(self):
+        self.request = self.enterContext(patch.object(pet, "request"))
+        self.launch = self.enterContext(patch.object(runner, "launch"))
+
+    def test_auto_full_range_and_defaults(self):
+        def response(port, path):
+            if port == 18765:
+                raise ConnectionRefusedError
+            if port == 18774:
+                return dict(ok=True, writeSlot="Save3")
+            return dict(ok=1, writeSlot="Save1")
+
+        self.request.side_effect = response
+        runner.main(["--auto"])
+        args = self.launch.call_args.args[0]
+        self.assertEqual((args.port, args.slot, args.host, args.model), (18774, "Save3", "mcp", "auto"))
+        self.assertCountEqual([call.args for call in self.request.call_args_list],
+                              [(port, "/health") for port in range(18765, 18775)])
+
+    def test_auto_explicit_port_and_health_read_only(self):
+        self.request.return_value = dict(ok=True, writeSlot=None, activeSaveSlot="Save1")
+        runner.main(["--auto", "--host", "codex", "--model", "gpt", "--port", "18900"])
+        self.request.assert_called_once_with(18900, "/health")
+        args = self.launch.call_args.args[0]
+        self.assertEqual((args.port, args.slot, args.host, args.model), (18900, "Save1", "codex", "gpt"))
+
+    def test_auto_legacy_snapshot_only_for_missing_field(self):
+        self.request.side_effect = [dict(ok=True, sessionId="s"),
+                                    dict(sessionId="s", activeSaveSlot=dict(index=1, slotName="Save2"))]
+        runner.main(["--auto", "--host", "antigravity"])
+        self.assertEqual(self.launch.call_args.args[0].slot, "Save2")
+        self.assertEqual(self.request.call_args.args, (18765, "/world-snapshot"))
+        self.request.side_effect = [dict(ok=True, sessionId="s"),
+                                    dict(sessionId="other", activeSaveSlot=dict(index=1, slotName="Save2"))]
+        self.assertEqual(runner.detect_slot(18765), (True, None))
+
+    def test_auto_no_slot_or_mismatch(self):
+        for slot in (None, "Save03", "Save2"):
+            self.request.reset_mock()
+            self.request.return_value = dict(ok=True, activeSaveSlot=slot)
+            with patch.object(runner, "report_error") as report:
+                self.assertEqual(runner.main(["--auto", "--slot", "Save1"]), 1)
+                self.assertIn("载入存档", report.call_args.args[0])
+            self.assertTrue(all(c.args[1] == "/health" for c in self.request.call_args_list))
+            self.launch.assert_not_called()
+
+    def test_auto_game_offline_dialog(self):
+        import ctypes
+        self.request.side_effect = ConnectionRefusedError
+        with patch.object(sys, "platform", "win32"), patch.object(sys, "stderr", None), \
+                patch.object(ctypes, "windll", create=True) as api:
+            self.assertEqual(runner.main(["--auto", "--port", "18770"]), 1)
+            self.assertIn("先启动《超时空方舟》", api.user32.MessageBoxW.call_args.args[1])
+        self.assertEqual(self.request.call_args_list[0].args, (18770, "/health"))
+        self.assertEqual(self.request.call_count, 10)
+        self.launch.assert_not_called()
+
+    def test_manual_cli_does_not_scan(self):
+        runner.main(["--host", "dsh", "--slot", "Save3", "--model", "deepseek"])
+        self.request.assert_not_called()
+        self.assertEqual(self.launch.call_args.args[0].port, 18765)
+        with patch.object(sys, "stderr"), self.assertRaises(SystemExit):
+            runner.main(["--host", "mcp"])

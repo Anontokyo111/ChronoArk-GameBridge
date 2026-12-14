@@ -1,5 +1,6 @@
 """Standalone Windows companion. No game decisions or prompt injection."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 import os
@@ -112,6 +113,8 @@ def launch(args):
     h = pet.request(args.port, "/health")
     if h.get("ok") is not True or not h.get("sessionId"):
         raise ValueError("游戏未连接")
+    if getattr(args, "auto", False) and active_slot(args.port, h) != args.slot:
+        raise ValueError("当前存档已变化，请载入目标存档后重新打开桌宠。")
     session = h["sessionId"]
     chat = None
     chat_unavailable = False
@@ -183,19 +186,89 @@ def launch(args):
                             send(event)
 
 
-def main():
+def detect_slot(port):
+    try:
+        health = pet.request(port, "/health")
+    except (OSError, ValueError):
+        return False, None
+    if not isinstance(health, dict) or health.get("ok") is not True:
+        return False, None
+    return True, active_slot(port, health)
+
+
+def active_slot(port, health):
+    slot = health.get("writeSlot") or health.get("activeSaveSlot")
+    if not slot and "activeSaveSlot" not in health:
+        try:
+            world = pet.request(port, "/world-snapshot")
+        except (OSError, ValueError):
+            return None
+        if not isinstance(world, dict) or world.get("sessionId") != health.get("sessionId"):
+            return None
+        slot = world.get("activeSaveSlot")
+        if isinstance(slot, dict):
+            name = slot.get("slotName")
+            if "index" in slot and (type(slot["index"]) is not int or name != f"Save{slot['index'] + 1}"):
+                return None
+            slot = name
+    if isinstance(slot, str) and re.fullmatch(r"Save[1-9][0-9]*", slot):
+        return slot
+    return None
+
+
+def discover(port, slot):
+    first = port or 18765
+    found, active = detect_slot(first)
+    if active and slot in (None, active):
+        return first, active
+    # Windows can take seconds to refuse each connection. Probe the rest together.
+    ports = [p for p in range(18765, 18775) if p != first]
+    with ThreadPoolExecutor(max_workers=len(ports)) as pool:
+        for candidate, (ok, active) in zip(ports, pool.map(detect_slot, ports)):
+            found |= ok
+            if active and slot in (None, active):
+                return candidate, active
+    if found:
+        raise ValueError(f"未找到{slot or '当前存档'}。请在《超时空方舟》中载入存档后，再打开桌宠。")
+    raise ValueError("未连接到 GameBridge。请先启动《超时空方舟》，启用 GameBridge 并载入存档，再打开桌宠。")
+
+
+def report_error(message):
+    if sys.platform == "win32" and (sys.stderr is None or Path(sys.executable).name.lower() == "pythonw.exe"):
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, message, "GameBridge 桌宠", 0x30)
+    else:
+        print(message, file=sys.stderr)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", required=True, choices=pet.HOSTS)
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--slot", required=True)
-    parser.add_argument("--port", type=int, default=18765)
+    parser.add_argument("--auto", action="store_true")
+    parser.add_argument("--host", choices=pet.HOSTS)
+    parser.add_argument("--model")
+    parser.add_argument("--slot")
+    parser.add_argument("--port", type=int)
     parser.add_argument("--asset-dir", type=Path)
     parser.add_argument("--cues", type=Path, help="Optional append-only UTF-8 JSONL")
-    args = parser.parse_args()
-    if not re.fullmatch("Save[1-9][0-9]*", args.slot) or not 1 <= args.port <= 65535:
+    args = parser.parse_args(argv)
+    if (args.slot is not None and not re.fullmatch("Save[1-9][0-9]*", args.slot)
+            or args.port is not None and not 1 <= args.port <= 65535):
         parser.error("Invalid slot or port")
-    launch(args)
+    if not args.auto:
+        if None in (args.host, args.model, args.slot):
+            parser.error("请提供 --host、--model 和 --slot，或使用 --auto")
+        args.port = args.port or 18765
+        launch(args)
+        return
+    args.host = args.host or "mcp"
+    args.model = args.model or "auto"
+    try:
+        args.port, args.slot = discover(args.port, args.slot)
+        launch(args)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        report_error(f"桌宠启动失败：{exc}")
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

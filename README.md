@@ -2,13 +2,23 @@
 
 让 Agent 读取《超时空方舟》中玩家可见的局面，在授权后通过游戏原生流程行动，并用命令回执核对结果。当前版本面向 Windows x64 和游戏 v1.2.10，测试基线为 Steam build 24139319。
 
-[Steam 创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3854968042) · [Core 和 Connect Lite 1.4.1-beta.2](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/v1.4.1-beta.2) · [DSH NEXT 桌宠 0.2.1](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/companion-v0.2.1)
+[Steam 创意工坊 Core](https://steamcommunity.com/sharedfiles/filedetails/?id=3854968042) · [Steam 桌宠与连接包（免 GitHub）](https://steamcommunity.com/sharedfiles/filedetails/?id=3855069228) · [二合一合集](https://steamcommunity.com/sharedfiles/filedetails/?id=3855069642) · [Core & Connect Lite 1.4.2-beta.4](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/v1.4.2-beta.4) · [Companion 桌宠 0.2.6](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/companion-v0.2.6)
 
-## 遇到问题时
+## 30 秒选好你要用的 AI 客户端
 
-Connect Lite 1.4.1-beta.2 和桌宠 0.2.1 新增玩家协助提示。游戏里的 Core 仍为 1.4.1。已有玩家只需在结束接管后更新客户端及可选桌宠，重新配置宿主。
+| 客户端 | 怎么连网 | 桌宠体验 | 最适合谁 |
+| --- | --- | --- | --- |
+| **DSH NEXT** | 国内直接能用（支持 DeepSeek 等国产模型） | **最完整**：自带小桥桌宠，随时点「提问」打断、接管，答完一键「交还并继续」 | 想用中文边玩边聊、随时插嘴指挥的玩家 |
+| **Google Antigravity（反重力）** | 需要能正常访问 Google 服务 | 可选独立小桥桌宠（支持桌宠聊天框直聊） | 已有 Google 账号，想让向导全自动装好插件 |
+| **OpenAI Codex** | 需要能正常访问 OpenAI 服务 | 可选独立小桥桌宠（支持桌宠聊天框直聊） | 平时就用 Codex，想直接拿专家难度/残局考考模型 |
 
-画面过期时 Agent 可重新观察。遇到背包满、弹窗或寻路障碍，可以按提示接管，处理后点「交还并继续」。上一条命令结果不明时请保留原会话，先查回执，避免重复消费。普通 MCP 宿主可通过 `feedback` 和 `GB_HELP` 获取处理建议，是否显示在聊天中取决于宿主与 Agent。详见[桌宠使用说明](integrations/dsh/COMPANION.md)。
+> **国内打不开 GitHub？** 直接在 Steam 订阅 [二合一合集（3855069642）](https://steamcommunity.com/sharedfiles/filedetails/?id=3855069642) 或 [桌宠与连接包（3855069228）](https://steamcommunity.com/sharedfiles/filedetails/?id=3855069228)，Steam 会自动把 `Connect-Lite` 连接包下到本机，解压后双击 **`Setup.cmd`** 跟着中文向导即可完成**一键备份存档、选客户端、选只读/代玩、一键生成桌面「GameBridge 桌宠」快捷方式**。
+
+## 1.4.2-beta.4 / Companion 0.2.6 更新亮点
+
+- **非程序员一键中文安装向导**：`Setup.cmd` 自动检测 64 位 Python 3.11（缺失时直接给出 `winget` 一键命令），支持一键备份存档、按 DSH NEXT / Antigravity / Codex 引导配置、几秒快速切换存档，并一键创建无黑框二次元图标的桌面「GameBridge 桌宠」快捷方式。
+- **跨平台桌宠直聊与自动发现**：`companion_pet.py --auto` 自动探测本机端口（`18765..18774`）与当前存档，游戏未开时弹窗友好提醒；支持在桌宠聊天框直接对话、求助卡人工确认解冻与防误闪。
+- **实机验证稳定性**：累计 1,000+ 条真机普通/专家难度命令实机验证，包含只读换档实时同步（`/health.activeSaveSlot`）、露西克隆牌「加速」、地图技能书、开局普通/熟练难度选择与 DSH 防挂死 9 项回归。
 
 ## 这一回合，谁来打？
 
@@ -20,14 +30,17 @@ Connect Lite 1.4.1-beta.2 和桌宠 0.2.1 新增玩家协助提示。游戏里�
 
 ## 选择接入方式
 
-- **Google Antigravity**　安装 Core 与 Connect Lite，按[原生插件指南](integrations/antigravity/README.md)配置。
-- **MCP 宿主**　安装 Core 与 Connect Lite，按下方流程配置。
-- **DSH NEXT 桌宠**　安装 Core 与 Connect Lite，再按[桌宠说明](integrations/dsh/COMPANION.md)配置原生插件。不要同时注册另一份 GameBridge MCP。默认形象「小桥」无需外部素材。可加载自备的 Live2D 模型和运行库。
-- **中途提问**　鼠标悬停后点「提问」，等正在执行的动作结束再发送。接管不会暂停游戏。交还后，Agent 会收到在原会话重新观察并继续未完成目标的请求。实际行为取决于模型和授权状态。
+- **DSH NEXT 桌宠**　订阅或下载 Core + Companion（已内置 Connect Lite），先双击 `GameBridge-Connect\Setup.cmd` 选 `3. DSH NEXT`，再双击 `GameBridge-Companion\Configure.cmd` 生成原生插件并装入 DSH NEXT（不要重复注册 MCP）。默认形象「小桥」无需外部素材，也可加载自备 Live2D 模型。详见[桌宠说明](integrations/dsh/COMPANION.md)。
+- **Google Antigravity（反重力）**　双击 `GameBridge-Connect\Setup.cmd` 选 `1. Google Antigravity`，向导会自动安装原生插件（含 `chronoark-play` 技能与规则）并可一键创建桌面桌宠快捷方式；首次安装或切换模式后，在 **Customizations → MCP Servers** 中将 `chronoark-gamebridge` 开关一次即可。详见[原生插件指南](integrations/antigravity/README.md)。
+- **OpenAI Codex**　双击 `GameBridge-Connect\Setup.cmd` 选 `2. OpenAI Codex`，向导会同时生成 `codex-mcp-config.toml` 与一行 PowerShell 接入命令，任选其一配置后重启 Codex，并可一键创建桌面桌宠快捷方式。
+- **中途提问**　鼠标悬停小桥后点「提问」，等正在执行的动作结束再发送。接管不会暂停游戏。DSH NEXT 中点击「交还并继续」后，Agent 会自动重新观察并继续原目标；Antigravity / Codex 交还后回到原聊天框让它重新观察继续即可。
 
-Google Antigravity 原生插件由 `tools/antigravity_setup.py` 安装，包含 `chronoark-play` 技能和 `rules/AGENTS.md`。stdio MCP 默认提供四个只读工具，指定 `--play-slot SaveN` 后提供八个工具（含 choice_id、nextObservation 与 bridge_act_batch）。首次安装或切换模式后，在 **Customizations → MCP Servers** 中将 `chronoark-gamebridge` 关闭再开启一次。
+### 四句开场白，复制就能用
 
-Antigravity 实际宿主经备用端口连接模拟 Bridge，MCP 验证 5/5 步通过。Unity 实机游玩证据来自 Python MCP SDK 和 DSH NEXT。详见 [MCP 文档](docs/MCP.md)。
+- **新手参谋问诊（只读）**：`帮我看看现在的局面：队里谁最危险？这回合怎么打最稳，顺便用大白话告诉我原因。先只给建议，别动手操作。`
+- **专家难度盲打挑战（代玩）**：`我开好了专家难度。请你只看当前能读到的游戏信息，自己选人、配卡、打完全局，别查攻略。每到营地用几句话说说你的构筑思路；遇到要我帮忙或者结果没确认的时候停下来告诉我，千万别重复乱点。`
+- **领队 + 副驾驶模式（逐步代玩）**：`先看看当前局面，给我两个方案并说清各自的代价。等我挑好并回复「执行」后，只帮我做这一步，报一下结果再等我下指令。`
+- **残局考题（只读）**：`这回合我想保住全队。结合手牌、费用和敌人下一步行动，帮我排一下出牌顺序和目标，再给一套备选方案。看不清的信息直接说，别瞎猜，也别替我出牌。`
 
 ## 从只读开始
 

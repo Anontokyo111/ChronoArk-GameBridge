@@ -1,31 +1,58 @@
-# Chrono Ark GameBridge · 创意工坊页面草案
+# 超时空方舟 GameBridge · 让 AI 陪你打这一局
 
-## 把当前局面交给你的 AI 助手
+想自己打、让 AI 在旁边当参谋？还是想考考 DeepSeek、GPT、Gemini 能不能替你打穿专家难度？
+装好 GameBridge 后，AI 就能直接看到你这局的队伍、手牌、遗物、技能说明和地图——既可以只给建议不动手，也可以在你亲手授权后帮你出牌、走地图。
 
-想问队伍里谁最需要治疗，或让 Agent 接手一段探索？GameBridge 把地图、手牌、队伍和当前选择提供给支持的客户端。你可以只让它观察，也可以授权它操作指定存档。
+## 30 秒选好你要用的 AI 客户端
 
-**订阅内容只有游戏内接口。** 连接 Agent 另需 GameBridge Connect 和兼容的 MCP 宿主。Mod 不提供模型、账号、额度或桌宠素材。使用在线模型可能产生费用。
+| 客户端 | 怎么连网 | 桌宠体验 | 最适合谁 |
+| --- | --- | --- | --- |
+| **DSH NEXT** | 国内直接能用（支持 DeepSeek 等国产模型） | **最完整**：自带小桥桌宠，随时点「提问」打断、接管，答完一键「交还并继续」 | 想用中文边玩边聊、随时插嘴指挥的玩家 |
+| **Google Antigravity（反重力）** | 需要能正常访问 Google 服务 | 可选独立小桥桌宠（支持桌宠聊天框直聊） | 已有 Google 账号，想让向导全自动装好插件 |
+| **OpenAI Codex** | 需要能正常访问 OpenAI 服务 | 可选独立小桥桌宠（支持桌宠聊天框直聊） | 平时就用 Codex，想直接拿专家难度/残局考考模型 |
 
-Google Antigravity 原生插件由 Connect 中的 `tools/antigravity_setup.py` 安装，包含 `chronoark-play` 技能和 `rules/AGENTS.md`。stdio MCP 默认提供四个只读工具，`--play-slot SaveN` 提供八个工具。Antigravity 实际宿主通过备用端口连接模拟 Bridge，MCP 验证 5/5 步通过，覆盖宿主接入。
+> **国内打不开 GitHub？不用折腾！** 直接订阅 [二合一合集（3855069642）](https://steamcommunity.com/sharedfiles/filedetails/?id=3855069642)（或单独订阅 [桌宠与连接包 3855069228](https://steamcommunity.com/sharedfiles/filedetails/?id=3855069228)），Steam 会自动把 `Connect-Lite` 连接包下到你电脑本地，三款客户端都通用。
 
-动作结果未知时，客户端只暂停原游戏会话和存档槽位的写入，MCP 适配器重启后仍可按原命令 ID 对账。客户端使用实际监听的端口（`18765..18774`），在同一条 HTTP Keep-Alive 连接通过健康检查后才发送授权凭据。
+## 三步就能开玩
 
-### 第一次使用
+1. **订阅并解压。** 在 Steam 订阅 [游戏本体插件 Core](https://steamcommunity.com/sharedfiles/filedetails/?id=3854968042) 和 [桌宠与连接包](https://steamcommunity.com/sharedfiles/filedetails/?id=3855069228)。下完后打开 Steam 游戏库所在盘的 `steamapps\workshop\content\1188930\3855069228`，把里面的压缩包解压到工坊目录外的一个新文件夹里（你会看到并排的 `GameBridge-Connect` 和 `GameBridge-Companion`）。
+2. **双击 `GameBridge-Connect\Setup.cmd` 跟着中文提示点。** 向导会顺手帮你一键备份存档、选你用的 AI 客户端、选「只当参谋」还是「代玩几号存档」，还能一键把无黑框的「GameBridge 桌宠」放到桌面。
+3. **开游戏、粘贴一句话开聊。** 从 Steam 启动《超时空方舟》，在 Mod 管理器里只启用一份 GameBridge，进到你的存档；然后打开选好的 AI 客户端，发下面任意一句开场白就能开始！想用独立桌宠的话，进档后双击桌面的「GameBridge 桌宠」就行。
 
-1. 备份存档，停用其他版本的 GameBridge。从 Steam 启动游戏并启用本 Mod。
-2. 配置 Connect，先用只读模式查看队伍。Antigravity 首次安装插件或切换模式后，在 **Customizations → MCP Servers** 中将 `chronoark-gamebridge` 关闭再开启一次。
-3. 需要代玩时手动载入存档，按 F8 核对槽名，按 F9 允许本机程序控制。再次按 F8 可撤销。切换存档或退出后需要重新授权。
+> **代玩安全锁（防 AI 乱动存档）：** 就算你在向导里选了代玩，进游戏后默认依然是锁住的。只有等你进到对应存档，亲手按 **F8** 看清左上角存档名，再按 **F9** 放行，AI 才能操作；随时再按一次 **F8** 就能立刻收回控制权。
 
-**测试版提醒**　操作可能消耗资源、自动保存或解锁成就。撤销不会中断已经开始的动作。请只在可信电脑上使用，不要公开本机端口。同一 Windows 用户下的其他进程也可能使用当前授权。
+## 四句开场白，复制就能用
 
-测试平台为 Windows x64，游戏 v1.2.10。反馈时请附游戏版本、复现步骤与错误码，隐去个人信息。
+### 1. 新手参谋问诊（只读，AI 绝对不动手）
 
-## English
+> 帮我看看现在的局面：队里谁最危险？这回合怎么打最稳，顺便用大白话告诉我原因。先只给建议，别动手操作。
 
-Connect Chrono Ark to an agent for observation, questions and optional play. This Workshop item contains the in-game bridge only. GameBridge Connect and a compatible MCP host are required separately. No model account, API credits or avatar assets are included.
+### 2. 专家难度盲打挑战（代玩）
 
-Connect includes a native Google Antigravity plugin installer, `tools/antigravity_setup.py`, with the `chronoark-play` skill and `rules/AGENTS.md`. It exposes four read-only stdio MCP tools by default and seven with `--play-slot SaveN`. After installing or switching modes, toggle `chronoark-gamebridge` off and back on under **Customizations → MCP Servers**. A live Antigravity host passed all five MCP checks against a mock bridge on a fallback port. This check covered host integration.
+> 我开好了专家难度。请你只看当前能读到的游戏信息，自己选人、配卡、打完全局，别查攻略。每到营地用几句话说说你的构筑思路；遇到要我帮忙或者结果没确认的时候停下来告诉我，千万别重复乱点。
 
-If an action outcome is unknown, the client keeps the affected game session and save slot locked for writes across adapter restarts. Use the original command ID to reconcile the outcome. On the active loopback port (`18765..18774`), the client sends the grant only on the same HTTP keep-alive connection that passed the health check.
+### 3. 领队 + 副驾驶模式（你拍板，它执行）
 
-Back up your saves, disable duplicate copies and launch via Steam. Start in read-only mode. Load a save manually, press F8 to check its name and F9 to allow local control. Press F8 again to revoke. Existing actions may finish. Local programs under your Windows account can use an active grant. Do not forward the port. Play can spend items, autosave and unlock achievements. Tested on Windows x64 with Chrono Ark v1.2.10.
+> 先看看当前局面，给我两个方案并说清各自的代价。等我挑好并回复「执行」后，只帮我做这一步，报一下结果再等我下指令。
+
+### 4. 残局考题（只读，考考模型思路）
+
+> 这回合我想保住全队。结合手牌、费用和敌人下一步行动，帮我排一下出牌顺序和目标，再给一套备选方案。看不清的信息直接说，别瞎猜，也别替我出牌。
+
+## 向导跑完后的最后一步（按你选的软件看）
+
+- **DSH NEXT**：双击隔壁 `GameBridge-Companion\Configure.cmd`，填上你正在玩的存档名（比如 `Save3`——就算只当参谋也要填，进游戏别按 F9 就行），再把生成的 `DSH-Plugin` 装进 DSH NEXT，小桥桌宠会自动出现（不要再手动加 MCP）。
+- **Google Antigravity**：向导已经自动把插件装好了。打开 Antigravity 的 **Customizations → MCP Servers**，把 `chronoark-gamebridge` 关掉再打开一次就生效。
+- **OpenAI Codex**：把向导最后印出来的那整行命令粘进 PowerShell 回车运行（或者把生成的 `codex-mcp-config.toml` 内容粘进 Codex 的 `config.toml`），重启 Codex 即可。
+
+## 常见问题
+
+- **双击 `Setup.cmd` 提示缺 Python 3.11**：按黑框里提示的那一行 `winget` 命令粘进 PowerShell 回车就能自动装好 64 位 Python 3.11，装完重新双击 `Setup.cmd`。
+- **AI 说连不上游戏**：确认《超时空方舟》已经打开、Mod 管理器里只启用了一份 GameBridge（别把工坊版和本地版同时勾上），并且代理软件没有拦截 `127.0.0.1`。
+- **想换个存档让 AI 打**：重新双击 `Setup.cmd` 改一下存档号就行（已有环境几秒就完事，不用重新下依赖），改完按上面步骤刷新一下客户端配置。
+- **中途卡住或想接管**：随时按 **F8** 收回控制权；如果 AI 提示某步动作结果没确认，先别让它重做，按桌宠求助卡或提示核对现场即可。
+
+## 提醒与版本信息
+
+- **安全与费用**：游戏本体与 AI 账号/额度需自备；代玩可能消耗道具、触发自动保存或解锁成就，请善用向导的一键备份。不要同时开两个写入客户端，也不要把本机端口转发到公网。
+- **测试基线**：Windows x64、《超时空方舟》v1.2.10（Core 1.4.2-beta.4 / Companion 0.2.6）。详细技术更新日志与源码见 [GitHub 仓库](https://github.com/Anontokyo111/ChronoArk-GameBridge)。

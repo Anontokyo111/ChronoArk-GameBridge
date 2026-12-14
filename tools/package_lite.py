@@ -16,6 +16,25 @@ ANTIGRAVITY = ("tools/antigravity_setup.py", "integrations/antigravity/plugin.js
                "integrations/antigravity/rules/AGENTS.md")
 APP = ("bridge_mcp","agent_view","agent_observation","bridge_client","governance","draw_results",
        "playagent_eval","playagent_policy","playagent_runner","playagent_telemetry")
+SETUP_CMD = """@echo off
+setlocal DisableDelayedExpansion
+chcp 65001 >nul
+py -3.11 --version >nul 2>&1
+if errorlevel 1 goto missing
+py -3.11 -I -c "import sys; sys.exit(sys.version_info[:2] != (3, 11) or sys.maxsize <= 2**32)"
+if errorlevel 1 goto missing
+py -3.11 -I -X utf8 "%~dp0setup_connect.py" %*
+set "result=%errorlevel%"
+pause
+exit /b %result%
+:missing
+echo 未找到 64 位 Python 3.11。请打开 PowerShell，复制以下一行并按回车：
+echo winget install -e --id Python.Python.3.11 --architecture x64
+echo 也可从 https://www.python.org/downloads/windows/ 下载 Python 3.11 的 Windows installer 64-bit，安装时勾选 py 启动器。
+echo 安装完成后，请关闭此窗口，再双击 Setup.cmd。
+pause
+exit /b 1
+"""
 
 
 def build(path):
@@ -40,8 +59,7 @@ def build(path):
     with ZipFile(path, "x", ZIP_DEFLATED) as z:
         for name, data in contents.items():
             z.writestr("GameBridge-Connect/"+name, data)
-        z.writestr("GameBridge-Connect/Setup.cmd",
-                   b'@echo off\r\npy -3.11 -I -X utf8 "%~dp0setup_connect.py"\r\nif errorlevel 1 echo Setup failed. Check Python 3.11 x64 and network access.\r\npause\r\n')
+        z.writestr("GameBridge-Connect/Setup.cmd", SETUP_CMD.replace("\n", "\r\n").encode("utf-8"))
 
 
 if __name__ == "__main__":

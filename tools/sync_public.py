@@ -22,7 +22,8 @@ else:
 EXTRA = {"bridge_control/pet_chat.py", "tools/companion_pet.py", "tools/package_companion.py", "tools/dsh_next.py", "test_wave2.py",
          *("integrations/dsh/"+name for name in (*FILES, "PreviewCheck.cs", "check.py", "test_loop.py")),
          "tools/resolve_unknown.py", "docs/LIVE_BUG_REGISTRY.md", "test_wave1.py", "tools/package_lite.py","tools/verify.ps1", "tools/verify_python.py", ".github/workflows/verify.yml",
-         "tests/fixtures/draw_parity.json", "tools/antigravity_setup.py", "tools/sync_public.py"}
+         "tests/fixtures/draw_parity.json", "tools/antigravity_setup.py", "tools/sync_public.py",
+         "tools/setup_connect.py", "test_release.py", "release/CONNECT.md", "release/WORKSHOP.md"}
 ANTIGRAVITY = "integrations/antigravity"
 PRIVATE = re.compile(rb"(?i)[A-Z]:[\\/]+Users[\\/]|(?<![A-Za-z0-9._-])/(?:home|Users)/|\b7656119[0-9]{10}\b|sk-[A-Za-z0-9_-]{24,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{22,}|BEGIN [A-Z ]*PRIVATE KEY")
 
