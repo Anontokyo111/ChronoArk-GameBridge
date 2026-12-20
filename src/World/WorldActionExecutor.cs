@@ -99,11 +99,8 @@ namespace ChronoArkGameBridge
 
         internal WorldWriteProtectionDto GetWriteProtectionState()
         {
-            try
-            {
-                CheckPostCompensationEquipDrift();
-            }
-            catch (Exception) { }
+            // Snapshot and health readers only copy the equip latch. Equip execution
+            // and explicit reconciliation own drift detection (native stat reads can mutate HP).
             return new WorldWriteProtectionDto
             {
                 equipWriteBlocked = !string.IsNullOrEmpty(equipReconciliationReason),

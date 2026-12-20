@@ -31,6 +31,11 @@ function Get-MethodInstructions($method) {
     }
 }
 try {
+    # Python owns the reviewed MVID/SHA256 pairs. Keep report open for new builds.
+    $moduleId = $assembly.MainModule.Mvid
+    if ($Mode -ne 'report' -and $moduleId -eq [Guid]::Empty) {
+        throw 'Cannot check or generate with an empty assembly MVID.'
+    }
     $types = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     foreach ($type in $assembly.MainModule.GetTypes()) {$types[$type.FullName]=$type}
     $rows = foreach ($type in $types.Values) {
@@ -101,8 +106,8 @@ try {
     $metadata = Join-Path $OutDir 'metadata.json'
     [pscustomobject]@{
         sha256=(Get-FileHash $path -Algorithm SHA256).Hash
-        module=$assembly.MainModule.Mvid.ToString()
-        types=$rows
+        module=$moduleId.ToString()
+        types=@($rows)
     } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 -LiteralPath $metadata
 } finally {$assembly.Dispose()}
 python (Join-Path $PSScriptRoot 'tooltip_audit.py') $metadata (Join-Path $GameData 'StreamingAssets') $Mode

@@ -9,22 +9,15 @@ import unittest
 from unittest.mock import Mock, patch
 
 from bridge_control.journal import ActionJournal, RESOLUTIONS
-from bridge_control.policy import AUTO_ACTION_TYPES, BATTLE_ACTION_TYPES
+from bridge_control.mcp_protocol import candidates, valid_selector, wire_view
+from bridge_control.policy import AUTO_ACTION_TYPES, BATTLE_ACTION_TYPES, INTERNAL_ACTION_TYPES
 from bridge_control.requests import PendingUnknownCommand
+from playagent_runner import RunConditions, action_payloads
 from tools.resolve_unknown import resolve_unknown
 
 
 class WorldPublication(unittest.TestCase):
     def test_every_auto_action_has_a_producer(self):
-        # Legacy aliases are internal to old direct clients. They are never MCP choices.
-        internal = {
-            "overworld_move": "legacy policy name, use overworld_move_direction",
-            "camp_heal": "legacy alias of camp_use_item",
-            "pre_run_toggle_difficulty": "legacy alias of pre_run_set_difficulty",
-            "pre_run_toggle_mode": "internal navigation back to mode_select",
-            "close_char_stat": "battle modal handoff",
-            "equip_reconcile_verify": "operator reconciliation only",
-        }
         root = Path(__file__).parent / "src/World"
         sources = {p.name: re.sub(r"//[^\n]*|/\*.*?\*/", "", p.read_text("utf-8-sig"), flags=re.S)
                    for p in root.rglob("*.cs")}
@@ -36,14 +29,52 @@ class WorldPublication(unittest.TestCase):
                 owner, _, field = symbol.rpartition(".")
                 published.update(re.findall(r'const string ' + field + r'\s*=\s*"(\w+)"',
                                             code if owner else source))
+        if "availableWorldActions.Add(StoreBuyAction(" in code:
+            published.update(re.findall(r'return MakeAction\("(store_buy_item)"', code))
         if "availableWorldActions.Add(MakeFieldObjectAction(" in code:
             published.update(re.findall(r'return MakeAction\("(field_interact_object)"', code))
+        if "availableWorldActions.Add(StoreBuyAction(" in code:
+            published.update(re.findall(r'return MakeAction\("(store_buy_item)"', code))
         if re.search(r'var action = MakeNearbyInteractionAction\([^;]+;[^;]*availableWorldActions.Add\(action\)', code):
             published.update(re.findall(r'return MakeAction\("(overworld_interact_nearby)"', code))
         if re.search(r'command = EndgameFieldCommand\(route\);[^{}]*' + added + 'command,', code):
             for field in re.findall(r'return EndgameTrueEndingActions\.(\w+);', sources["EndgameFieldActions.cs"]):
                 published.update(re.findall(r'const string ' + field + r' = "(\w+)"', code))
-        self.assertEqual(AUTO_ACTION_TYPES - BATTLE_ACTION_TYPES - published, set(internal))
+        self.assertEqual(AUTO_ACTION_TYPES - BATTLE_ACTION_TYPES - published, INTERNAL_ACTION_TYPES)
+
+    def test_direct_slot_selection_never_becomes_an_mcp_choice(self):
+        guard = RunConditions(allowed_save_slot=2)
+        command, payload = "save_slot_select", {"slotIndex": 2}
+        view = dict(kind="world", world=dict(sceneMode="save_select"),
+                    modal=dict(saveSelect=dict(slots=[dict(index=2, slotName="Save3")])),
+                    actions=dict(world=[dict(commandType=command, enabled=True, payload=payload)]))
+        self.assertIsNone(guard.guard(command, payload, view))
+        self.assertFalse(valid_selector(dict(command_type=command, match={}), True))
+        for grant in (True, False):
+            with self.subTest(requiresPlayerGrant=grant):
+                play = dict(view, requiresPlayerGrant=grant)
+                table, choices = candidates(play, guard)
+                self.assertEqual((table, choices), ({}, []))
+                self.assertEqual(wire_view(play, choices)["actions"]["enabled"], [])
+                self.assertEqual(list(action_payloads(play, command)), [])
+        self.assertIsNone(guard.guard(command, payload, view))
+
+    def test_internal_actions_stay_hidden_even_if_advertised(self):
+        public = "char_stat_close"
+        rows = [dict(commandType=c, enabled=True, payload={}) for c in sorted(INTERNAL_ACTION_TYPES | {public})]
+        view = dict(kind="world", actions=dict(world=rows))
+        guard = Mock()
+        guard.guard.return_value = None
+        table, choices = candidates(view, guard)
+        self.assertEqual([c for c, _, _ in table.values()], [public])
+        self.assertEqual([c["commandType"] for c in choices], [public])
+        self.assertTrue(valid_selector(dict(command_type=public, match={}), False))
+        wire_view(view, choices)
+        for command in INTERNAL_ACTION_TYPES:
+            with self.subTest(command=command):
+                self.assertFalse(valid_selector(dict(command_type=command, match={}), False))
+                self.assertEqual(list(action_payloads(view, command)), [])
+        self.assertEqual(list(action_payloads(view, public)), [{}])
 
 
 class HumanResolution(unittest.TestCase):

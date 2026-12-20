@@ -1,12 +1,20 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
-using UnityEngine;
-using UnityEngine.UI;
 using GameDataEditor;
 
 namespace ChronoArkGameBridge
 {
+    internal sealed partial class WorldStateReader
+    {
+        // Reuse the observer's full pass (including prices and sealed artwork).
+        // Never reconstruct a buyable row from a partial or compacted shelf.
+        internal static StoreStateDto ReadCheckoutShelf(BuyWindow window, out List<ItemBase> shelf)
+        {
+            var detail = ReadStore(window, 0, out shelf);
+            return detail.subMode == "buy" && ShelfMatches(detail, shelf) ? detail : null;
+        }
+    }
+
     internal sealed partial class WorldActionExecutor
     {
         // ==================== Low-Level Native Store Primitives Seam ====================
@@ -19,6 +27,7 @@ namespace ChronoArkGameBridge
             internal int unitPrice;
             internal int stackCount;
             internal bool soldOut;
+            internal bool inventoryFull;
             internal object nativeBuyWindow;
             internal object nativeItemButton;
             internal object nativeItemRef;
@@ -50,65 +59,90 @@ namespace ChronoArkGameBridge
             void InvokeNativeStoreBuyRaw(StoreItemSnapshot target);
         }
 
+        // BuyWindow.InventoryCheck stages a single unit on a scratch inventory.
+        // Occupied desks are rejected separately. Scratch inventories do not
+        // apply the party's currency / reward branches of AddNewItem.
+        internal static bool StoreInventoryFull(List<ItemBase> slots, ItemBase item)
+        {
+            if (!item.GetisEquip && item.OutInventory) return false;
+            return item.itemkey == GDEItemKeys.Item_Active_LucysNecklace ||
+                LacksBagSpace(slots, item.itemkey, 1);
+        }
+
         private sealed class UnityNativeStorePrimitives : INativeStorePrimitives
         {
             internal static readonly UnityNativeStorePrimitives Instance = new UnityNativeStorePrimitives();
 
-            public bool IsStoreBuyActive()
+            private static BuyWindow ActiveShelf()
             {
-                BuyWindow buyUi = WorldStateReader.FindActive<BuyWindow>();
-                return buyUi != null && (buyUi.Identify == null || !buyUi.Identify.isActiveAndEnabled);
+                BuyWindow buyUi = WorldStateReader.ForegroundWindow<BuyWindow>(UIManager.NowActiveUI);
+                return buyUi != null && !WorldStateReader.StoreIdentificationActive(buyUi) ? buyUi : null;
             }
+
+            public bool IsStoreBuyActive() { return ActiveShelf() != null; }
 
             public int GetActiveStoreItemCount()
             {
-                BuyWindow buyUi = WorldStateReader.FindActive<BuyWindow>();
+                BuyWindow buyUi = ActiveShelf();
                 if (buyUi == null) return 0;
-                return CollectActiveSellButtons(buyUi).Count;
+                var buttons = CollectActiveSellButtons(buyUi);
+                return buttons != null ? buttons.Count : -1;
             }
 
             public bool TryReadStoreItem(int optionIndex, out StoreItemSnapshot item, out string error)
             {
                 item = null;
                 error = null;
-                BuyWindow buyUi = WorldStateReader.FindActive<BuyWindow>();
+                BuyWindow buyUi = ActiveShelf();
                 if (buyUi == null)
                 {
                     error = "BuyWindow unavailable.";
                     return false;
                 }
-                List<StoreItemButton> active = CollectActiveSellButtons(buyUi);
-                if (optionIndex < 0 || optionIndex >= active.Count)
+                List<ItemBase> shelf;
+                var detail = WorldStateReader.ReadCheckoutShelf(buyUi, out shelf);
+                var active = CollectActiveSellButtons(buyUi);
+                if (detail == null || active == null || active.Count != shelf.Count ||
+                    optionIndex < 0 || optionIndex >= active.Count)
                 {
-                    error = "optionIndex out of range.";
+                    error = "Shelf incomplete or index unavailable.";
                     return false;
+                }
+                for (int i = 0; i < active.Count; i++)
+                {
+                    if (!ReferenceEquals(active[i].Item, shelf[i]))
+                    {
+                        error = "Shelf changed during observation.";
+                        return false;
+                    }
                 }
                 StoreItemButton btn = active[optionIndex];
-                if (btn == null || btn.Item == null)
-                {
-                    error = "StoreItemButton or Item is null.";
-                    return false;
-                }
+                var bound = shelf[optionIndex];
+                var quote = detail.items[optionIndex];
+                bool full = StoreInventoryFull(WorldStateReader.PartySlots(), bound);
+                if (!quote.price.HasValue || quote.soldOut != btn.SoldOut ||
+                    !ReferenceEquals(btn.Item, bound) || !ReferenceEquals(buyUi, ActiveShelf())) return false;
                 string dlcKind = null;
-                if (string.Equals(btn.Item.itemkey, GameDataEditor.GDEItemKeys.Item_Consume_DLC_Ticket_SwimDLC, StringComparison.Ordinal))
+                if (string.Equals(bound.itemkey, GDEItemKeys.Item_Consume_DLC_Ticket_SwimDLC, StringComparison.Ordinal))
                 {
                     dlcKind = "swim";
                 }
-                else if (string.Equals(btn.Item.itemkey, GameDataEditor.GDEItemKeys.Item_Consume_DLC_Ticket_CasinoDLC, StringComparison.Ordinal))
+                else if (string.Equals(bound.itemkey, GDEItemKeys.Item_Consume_DLC_Ticket_CasinoDLC, StringComparison.Ordinal))
                 {
                     dlcKind = "casino";
                 }
                 item = new StoreItemSnapshot
                 {
                     optionIndex = optionIndex,
-                    itemKey = btn.Item.itemkey,
+                    itemKey = bound.itemkey,
                     dlcTicketKind = dlcKind,
-                    unitPrice = WorldStateReader.StoreCheckoutPrice(buyUi, btn.Item),
-                    stackCount = btn.Item.StackCount,
+                    unitPrice = quote.price.Value,
+                    stackCount = bound.StackCount,
                     soldOut = btn.SoldOut,
+                    inventoryFull = full,
                     nativeBuyWindow = buyUi,
                     nativeItemButton = btn,
-                    nativeItemRef = btn.Item
+                    nativeItemRef = bound
                 };
                 return true;
             }
@@ -180,7 +214,8 @@ namespace ChronoArkGameBridge
             {
                 BuyWindow buyUi = target != null ? target.nativeBuyWindow as BuyWindow : null;
                 StoreItemButton btn = target != null ? target.nativeItemButton as StoreItemButton : null;
-                if (buyUi == null || btn == null)
+                if (buyUi == null || btn == null || !ReferenceEquals(buyUi, ActiveShelf()) ||
+                    !ReferenceEquals(btn.Item, target.nativeItemRef))
                 {
                     throw new InvalidOperationException("Native BuyWindow or StoreItemButton handle is unavailable.");
                 }
@@ -196,19 +231,21 @@ namespace ChronoArkGameBridge
             private static List<StoreItemButton> CollectActiveSellButtons(BuyWindow buyUi)
             {
                 var active = new List<StoreItemButton>();
-                if (buyUi == null) return active;
+                if (buyUi == null) return null;
                 StoreItemButton[] btns = buyUi.ItemList != null
                     ? buyUi.ItemList.GetComponentsInChildren<StoreItemButton>(false)
                     : buyUi.GetComponentsInChildren<StoreItemButton>(false);
-                if (btns == null) return active;
-                for (int i = 0; i < btns.Length; i++)
+                if (btns == null) return null;
+                bool complete = WorldStateReader.ReadShelfRows(btns.Length, i =>
                 {
-                    if (btns[i] != null && btns[i].gameObject.activeInHierarchy && !btns[i].CashDesk && btns[i].Item != null)
-                    {
-                        active.Add(btns[i]);
-                    }
-                }
-                return active;
+                    var button = btns[i];
+                    if (button == null) return false;
+                    if (!button.gameObject.activeInHierarchy || button.CashDesk) return true;
+                    if (button.Item == null) return false;
+                    active.Add(button);
+                    return true;
+                });
+                return complete ? active : null;
             }
 
             private static void CountMatchingItems(

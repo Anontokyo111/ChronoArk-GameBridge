@@ -79,11 +79,11 @@ namespace ChronoArkGameBridge
                 fieldEventSelectUi = FindActive<FieldEventSelect>();
                 randomEventUi = FindActive<RandomEventUI>();
                 selectButtonsUi = FindActive<SelectButtons>();
-                buyWindowUi = FindActive<BuyWindow>();
-                storeUi = FindActive<StoreUIMain>();
+                buyWindowUi = ForegroundWindow<BuyWindow>(eventOutcomeWindow);
+                storeUi = ForegroundWindow<StoreUIMain>(eventOutcomeWindow);
                 rewardUi = FindActive<RewardInven>();
                 popup = ResolveActivePopupRoot();
-                charStatUi = FindActive<CharStatV4>();
+                charStatUi = ForegroundWindow<CharStatV4>(eventOutcomeWindow) ?? FindActive<CharStatV4>();
                 if (!ReferenceEquals(reader.observedCharStat, charStatUi))
                 {
                     reader.observedCharStat = charStatUi;
@@ -112,12 +112,13 @@ namespace ChronoArkGameBridge
 
             private bool TryPublishPriorityWindow(WorldSnapshotDto snap, WorldStateReader reader)
             {
-                if (giftUi != null && GiftItemActions.OwnsOrContendsForInput(giftUi))
-                    GiftItemActions.Publish(snap, giftUi);
-                else if (inBattle && popup is UnlockWindow)
+                bool giftContends = GiftContends(giftUi);
+                if (BattleUnlockOwnsInput(inBattle, popup, giftContends))
                 {
                     PublishBattleUnlock(snap, popup.GetInstanceID());
                 }
+                else if (giftContends)
+                    GiftItemActions.Publish(snap, giftUi);
                 else if (dialogueUi != null)
                 {
                     snap.sceneMode = "dialogue";
@@ -169,11 +170,12 @@ namespace ChronoArkGameBridge
                 else if (eventOutcomeMode != null && (eventOutcomeMode != "enforce" ||
                     selectSkillUi == null && selectItemUi == null && identifyUi == null))
                 {
-                    bool visible = IsVisibleEventOutcomeWindow(eventOutcomeWindow);
+                    bool visible = eventOutcomeWindow is UnlockWindow
+                        ? ReferenceEquals(popup, eventOutcomeWindow) : IsVisibleEventOutcomeWindow(eventOutcomeWindow);
                     if (visible && eventOutcomeWindow is UI_Enforce)
                     {
                         snap.enforce = CampEnforceActions.Read((UI_Enforce)eventOutcomeWindow);
-                        PopulateEnforceActions(snap);
+                        PopulateEnforceActions(snap, eventOutcomeWindow.DisableBack);
                     }
                     else if (visible && (eventOutcomeWindow is UI_EnforceComplete || eventOutcomeWindow is UnlockWindow))
                     {
@@ -227,7 +229,9 @@ namespace ChronoArkGameBridge
                     snap.fieldEventSelect = ReadFieldEventSelect(fieldEventSelectUi);
                     PopulateFieldEventSelectActions(snap);
                 }
-                else if (randomEventUi != null && !EventCoveredByResult(randomEventUi, rewardUi, buyWindowUi, storeUi))
+                // An event that opened the shop can also remain alive beneath the sheet.
+                else if (randomEventUi != null && !(charStatUi != null && ReferenceEquals(charStatUi, eventOutcomeWindow)) &&
+                    !EventCoveredByResult(randomEventUi, rewardUi, buyWindowUi, storeUi))
                 {
                     snap.sceneMode = "event";
                     snap.activeEvent = ReadRandomEvent(randomEventUi);
@@ -243,12 +247,13 @@ namespace ChronoArkGameBridge
                 else if (buyWindowUi != null || storeUi != null)
                 {
                     snap.sceneMode = "store";
-                    snap.storeDetail = ReadStore(buyWindowUi, storeUi, snap.economy != null ? snap.economy.gold : 0);
+                    List<ItemBase> shelf;
+                    snap.storeDetail = ReadStore(buyWindowUi, snap.economy != null ? snap.economy.gold : 0, out shelf);
                     if (snap.storeDetail != null && snap.storeDetail.items != null && snap.storeDetail.items.Count > 0)
                     {
                         snap.activeStore = snap.storeDetail.items;
                     }
-                    PopulateStoreActions(snap);
+                    PopulateStoreActions(snap, buyWindowUi, shelf);
                 }
                 else if (rewardUi != null)
                 {
@@ -271,7 +276,7 @@ namespace ChronoArkGameBridge
                     else if (snap.rewardDetail.cancelConfirmOpen)
                         PublishRewardCancel(snap, RewardCancelButton(rewardUi, false) != null,
                             RewardCancelButton(rewardUi, true) != null);
-                    else PopulateRewardActions(snap);
+                    else PopulateRewardActions(snap, PartySlots(), rewardUi.MyInven != null ? rewardUi.MyInven.InventoryItems : null);
                 }
                 else if (popup is ArkPartsUI)
                 {
@@ -287,12 +292,14 @@ namespace ChronoArkGameBridge
                     snap.sceneMode = "char_stat";
                     snap.charStat = ReadCharStat(charStatUi);
                     PopulateCharStatActions(snap, charStatUi);
+                    PublishPanelEquipmentActions(snap);
                 }
                 else if (campUi != null && IsCampUiVisible(campUi))
                 {
                     snap.sceneMode = "camp";
                     snap.camp = CampActions.ReadFacilities(campUi);
                     CampActions.PublishFacilities(snap);
+                    PublishPanelEquipmentActions(snap);
                 }
                 else return false;
                 return true;
@@ -315,7 +322,8 @@ namespace ChronoArkGameBridge
                     snap.availableWorldActions.Add(MakeAction("skin_skill_confirm", "Confirm Starting Skills",
                         "Confirm Lucy's selected starting skill and finish preparing the expedition",
                         null, canConfirm, canConfirm ? null : "STARTER_SKILL_NOT_SELECTED"));
-                    snap.availableWorldActions.Add(MakeAction("world_cancel_ui", "Cancel", "Close SkinSkillSelectWindow"));
+                    if (!skinSkillUi.DisableBack)
+                        snap.availableWorldActions.Add(MakeAction("world_cancel_ui", "Cancel", "Close SkinSkillSelectWindow"));
                 }
                 else if (charSelectUi != null)
                 {

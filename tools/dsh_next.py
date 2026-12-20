@@ -29,6 +29,10 @@ def overlay(slot, port, model):
 
 
 def native_entry(slot, companion=None, *, desktop=False, port=18765):
+    for name in ("index.mjs", "worker.py"):
+        path = ROOT / "integrations/dsh" / name
+        if not path.is_file():
+            raise ValueError(f"Missing DSH plugin file: {path}")
     config = {"python": sys.executable, "port": port}
     if slot:
         config["playSlot"] = slot
@@ -47,7 +51,8 @@ def native_entry(slot, companion=None, *, desktop=False, port=18765):
 
 def export_bundle(folder, entry):
     """Local installation only. The shim resolves the existing checkout and Python environment."""
-    folder.mkdir(parents=True, exist_ok=False)
+    if folder.exists():
+        raise FileExistsError(f"Bundle already exists, choose a new directory: {folder}")
     name = "@local/chronoark-gamebridge"
     manifest = {"name": name, "version": "0.1.0", "private": True, "type": "module",
                 "description": "GameBridge and optional companion tools for Chrono Ark",
@@ -55,13 +60,18 @@ def export_bundle(folder, entry):
     module = Path(entry["insert"][0]["name"]).as_uri()
     shim = "export * from " + json.dumps(module) + "\n"
     layer = {"insert": [dict(entry["insert"][0], name=name)]}
-    (folder / "index.mjs").write_text(shim, encoding="utf-8")
-    (folder / "package.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    (folder / "cordis.patch.yml").write_text(json.dumps([layer], indent=2), encoding="utf-8")
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
+        stage = Path(tmp) / "bundle"
+        stage.mkdir()
+        (stage / "index.mjs").write_text(shim, encoding="utf-8")
+        (stage / "package.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        (stage / "cordis.patch.yml").write_text(json.dumps([layer], indent=2), encoding="utf-8")
+        stage.rename(folder)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("task", nargs="?", default="")
     parser.add_argument("--native", action="store_true", help="Use native DSH tools without an MCP transport")
     parser.add_argument("--companion", type=Path, help="Trusted presentation/desktop path for native Live2D")
@@ -73,6 +83,13 @@ def main():
     parser.add_argument("--log", type=Path, help="New JSONL file for game calls, usage and final answer")
     parser.add_argument("--install", type=Path, default=Path(os.getenv("LOCALAPPDATA", ".")) / "Programs/DSH NEXT")
     args = parser.parse_args()
+    try:
+        return run(args, parser)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+
+def run(args, parser):
     if args.play_slot is not None and not re.fullmatch(r"Save[1-9][0-9]*", args.play_slot):
         parser.error("Expected SaveN")
     if args.export_native and args.bundle:
@@ -85,14 +102,21 @@ def main():
             export_bundle(args.bundle, entry)
             return 0
         if args.export_native:
-            with args.export_native.open("x", encoding="utf-8") as out:
-                json.dump([entry], out, indent=2)
+            out = args.export_native.open("x", encoding="utf-8")
+            try:
+                with out:
+                    json.dump([entry], out, indent=2)
+            except OSError:
+                args.export_native.unlink()
+                raise
             return 0
     elif args.companion:
         parser.error("--companion requires --native")
     if not 1 <= args.port <= 65535 or not args.task.strip():
         parser.error("Invalid port or empty task")
-    exe = (args.install / "DSH NEXT.exe").resolve(strict=True)
+    exe = (args.install / "DSH NEXT.exe").resolve()
+    if not exe.is_file():
+        parser.error(f"Check --install, expected DSH NEXT.exe at {exe}")
     cli = exe.parent / "resources/app.asar/node_modules/@deepseek-ai/dsh/lib/bin.js"
     prefix = ("Use only mcp__gamebridge__ tools. No files, shell, web or other tools. "
               "Read bridge_health first. Stop on human control, wrong slot or uncertain action. "

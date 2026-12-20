@@ -1,13 +1,14 @@
 """Produce a code-only Windows installer. Do not redistribute the development runtime."""
 from pathlib import Path
-import re
 from zipfile import ZipFile, ZIP_DEFLATED
 import sys
 
 if __package__:
     from .package_companion import PET
+    from .sync_public import PRIVATE, REGISTRY, public_data
 else:
     from package_companion import PET
+    from sync_public import PRIVATE, REGISTRY, public_data
 
 ROOT = Path(__file__).resolve().parents[1]
 ANTIGRAVITY = ("tools/antigravity_setup.py", "integrations/antigravity/plugin.json",
@@ -15,7 +16,7 @@ ANTIGRAVITY = ("tools/antigravity_setup.py", "integrations/antigravity/plugin.js
                "integrations/antigravity/skills/chronoark-play/SKILL.md",
                "integrations/antigravity/rules/AGENTS.md")
 APP = ("bridge_mcp","agent_view","agent_observation","bridge_client","governance","draw_results",
-       "playagent_eval","playagent_policy","playagent_runner","playagent_telemetry")
+       "playagent_eval","playagent_policy","playagent_recovery","playagent_runner","playagent_telemetry")
 SETUP_CMD = """@echo off
 setlocal DisableDelayedExpansion
 chcp 65001 >nul
@@ -47,14 +48,15 @@ def build(path):
         name = "bridge_control/"+module+".py"
         files["app/"+name] = ROOT/name
     files.update({"app/tools/resolve_unknown.py": ROOT/"tools/resolve_unknown.py",
-                  "app/docs/LIVE_BUG_REGISTRY.md": ROOT/"docs/LIVE_BUG_REGISTRY.md",
                   "app/tools/check_mcp.py": ROOT/"tools/check_mcp.py",
                   "setup_connect.py": ROOT/"tools/setup_connect.py",
                   "requirements-connect-win311.txt": ROOT/"requirements-connect-win311.txt",
                   "README.md": ROOT/"release/CONNECT.md", "LICENSE": ROOT/"LICENSE"})
     contents = {name: file.read_bytes() for name, file in files.items()}
+    for name in ("docs/MCP.md", REGISTRY):
+        contents["app/"+name] = public_data(name, (ROOT/name).read_bytes())
     for name, data in contents.items():
-        if name.lower().endswith(".dll") or re.search(rb"(?i)[A-Z]:[\\/]+Users[\\/]|/(home|Users)/", data):
+        if name.lower().endswith(".dll") or PRIVATE.search(data):
             raise ValueError("Review Connect input before publication: "+name)
     with ZipFile(path, "x", ZIP_DEFLATED) as z:
         for name, data in contents.items():

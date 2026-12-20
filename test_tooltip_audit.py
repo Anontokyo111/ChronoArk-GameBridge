@@ -1,6 +1,8 @@
 """Synthetic IL and asset fixtures. No game install needed."""
+import re
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 
 from tools import replay_tooltips, sample_tooltips, tooltip_audit as audit
 
@@ -64,6 +66,68 @@ class TooltipReplayTests(unittest.TestCase):
             sample_tooltips.targets(d, 's')
         with self.assertRaises(ValueError):
             sample_tooltips.targets(d, 'another')
+
+
+class ReviewedModuleTests(unittest.TestCase):
+    builds = (
+        ('24139319', '8c332201-57dd-4e3d-9374-38c16172bf2d',
+         'C4C187948B0B7A2227EE58E38243362222134193EB6A345EFFDDE2F26163191E'),
+        ('27371340', '11de4614-cf07-457f-bc3a-9752786aec56',
+         '19608C101B40D7393E8416D76B71ADF96BA0DD86C2572C810328B2F2FD1BF3B4'),
+    )
+
+    def test_single_reviewed_build(self):
+        _, module, sha = self.builds[0]
+        with patch.object(audit, 'REVIEWED_BUILDS', audit.REVIEWED_BUILDS[:1]):
+            code = audit.generate(dict(module=module, sha256=sha, types=[]), {'Local': 'local'})
+            self.assertIn('internal static bool IsReviewedModule(System.Guid module)', code)
+            self.assertIn('return module == Legacy;', code)
+            self.assertIn(module, code)
+            self.assertIn(f'// 24139319 SHA256 {sha}', code)
+            self.assertNotIn(self.builds[1][1], code)
+
+    def test_either_assembly_regenerates_same_shared_gate(self):
+        classes = {'Local': 'local', 'Other': 'callback'}
+        outputs = []
+        for _, module, sha in self.builds:
+            meta = dict(module=module, sha256=sha, types=[])
+            code = audit.generate(meta, classes)
+            self.assertEqual(code, audit.generate(meta, classes))
+            outputs.append(code)
+            for build, mvid, digest in self.builds:
+                self.assertIn(f'// {build} SHA256 {digest}', code)
+                self.assertEqual(code.count(f'new System.Guid("{mvid}")'), 1)
+            self.assertIn('return module == Legacy || module == Steam27371340;', code)
+            self.assertIn('return IsReviewedModule(module) && (false);', code)
+            self.assertIn('if (!IsReviewedModule(module)) return false;', code)
+            self.assertNotIn('case "Other"', code)
+        self.assertEqual(*outputs)
+
+    def test_reject_empty_unknown_and_cross_paired_identities(self):
+        (_, old, first), (_, new, second) = self.builds
+        for module, sha in [('', first), ('00000000-0000-0000-0000-000000000000', second),
+                            ('11111111-1111-1111-1111-111111111111', first),
+                            (old, second), (new, first), (new, '')]:
+            with self.subTest(module=module), self.assertRaisesRegex(ValueError, 'MVID/SHA256'):
+                audit.generate(dict(module=module, sha256=sha, types=[]), {'Local': 'local'})
+
+    def test_checked_in_source_round_trips_with_synthetic_inventory(self):
+        actual = (audit.PROTOCOL / 'LocalBuffInitializers.cs').read_text(encoding='utf-8-sig')
+        classes = {name: 'local' for name in re.findall(r'case "([^"]+)":', actual)}
+        ops = ['ldarg.0', 'call System.String Skill_Extended::ExtendedDes()', 'ldstr &a',
+               'ldarg.0', 'callvirt BattleChar Passive_Char::get_BChar()',
+               'callvirt Stat BattleChar::get_GetStat()', 'ldfld System.Single Stat::def',
+               'ldc.r4', 'mul', 'conv.i4', 'stloc.0', 'ldloca.s',
+               'call System.String System.Int32::ToString()',
+               'callvirt System.String System.String::Replace(System.String,System.String)', 'ret']
+        types = [dict(name=f'Extended_Joey_7_{i}', root='Skill_Extended', extended=ops)
+                 for i in (8, 7, 6, 4, 3)]
+        for _, module, sha in self.builds:
+            expected = audit.generate(dict(module=module, sha256=sha, types=types), classes)
+            audit.check_generated(actual, expected)
+            audit.check_generated(expected, expected)
+            with self.assertRaises(SystemExit):
+                audit.check_generated(actual.replace(' || module == Steam27371340', ''), expected)
 
 
 class TooltipAuditTests(unittest.TestCase):

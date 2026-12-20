@@ -323,6 +323,24 @@ class CompactViewTests(unittest.TestCase):
                          {"single_char": "targetActorId", "single_hand_card": "cardInstanceId"})
         self.assertEqual(actions["cards"]["targetModePayloadFields"]["single_hand_card"], "targetCardInstanceId")
         self.assertEqual(actions["battleItems"]["targetModePayloadFields"]["single_hand_card"], "cardInstanceId")
+        self.assertEqual(actions["targetModePayloadFieldOverridesByCommand"], {
+            "play_card": {"single_hand_card": "targetCardInstanceId"},
+            "use_battle_item": {"single_hand_card": "cardInstanceId"},
+        })
+
+    def test_single_hand_card_target_for_each_command_alone(self):
+        for group, command, field in (
+            ("cards", "play_card", "targetCardInstanceId"),
+            ("battleItems", "use_battle_item", "cardInstanceId"),
+        ):
+            with self.subTest(group=group):
+                actions = compact_view({
+                    "state": {"inBattle": True, "battleId": "B"},
+                    "availableActions": {group: [{"targetMode": "single_hand_card"}]},
+                })["actions"]
+                expected = {"single_hand_card": field}
+                self.assertEqual(actions[group]["targetModePayloadFields"], expected)
+                self.assertEqual(actions["targetModePayloadFieldOverridesByCommand"], {command: expected})
 
     def test_battle_keeps_public_data_targets_feasibility_and_modal_binding(self):
         raw = {
@@ -380,6 +398,12 @@ class CompactViewTests(unittest.TestCase):
         self.assertEqual(target_fields[item["targetMode"]], "cardInstanceId")
         self.assertEqual(item["description"], "原文")
         self.assertEqual(view["modal"], raw["modalSelection"])
+        self.assertNotIn("modalActions", view["actions"])
+        self.assertNotIn("modalCancel", view["actions"])
+        raw["modalSelection"]["optionsComplete"] = True
+        self.assertNotIn("modalCancel", compact_view(raw)["actions"])
+        raw["modalSelection"]["unreadableOptionCount"] = 0
+        view = compact_view(raw)
         self.assertEqual(view["actions"]["modalActions"][0]["payload"], {
             "modalSessionId": "modal-7", "modalRevision": 19, "modalOptionId": "opt", "modalOptionIndex": 3,
         })
@@ -388,6 +412,25 @@ class CompactViewTests(unittest.TestCase):
         })
         self.assertNotIn("end_turn", view["actions"])
 
+
+    def test_unreadable_world_skills_exclude_partial_choices_and_cancel_but_keep_bound_draw(self):
+        select = dict(commandType="world_select_skill", enabled=True, payload={"optionIndex": 0})
+        cancel = dict(commandType="world_cancel_ui", enabled=True, payload={})
+        raw = dict(sceneMode="select_skill", decisionReadiness="UNREADABLE_DECISION",
+                   selectSkill=dict(optionsComplete=False, canCancel=True, unreadableOptionCount=1),
+                   availableWorldActions=[select, cancel])
+        self.assertEqual(compact_view(raw)["actions"]["world"], [])
+        draw = dict(select, payload=dict(drawOperationId="op", drawCandidateSetId="set",
+                                         drawCandidateId="candidate", drawVersion="version"))
+        raw["availableWorldActions"].append(draw)
+        self.assertEqual(compact_view(raw)["actions"]["world"], [])
+        raw["writeProtection"] = {"drawWriteBlocked": True}
+        self.assertEqual(compact_view(raw)["actions"]["world"], [draw])
+        raw.update(writeProtection=None, availableWorldActions=[select, cancel],
+                   selectSkill=dict(optionsComplete=True, canCancel=True))
+        self.assertEqual(compact_view(raw)["actions"]["world"], [])
+        raw["decisionReadiness"] = "READY"
+        self.assertEqual(compact_view(raw)["actions"]["world"], [select, cancel])
 
     def test_swap_family_uses_hand_display_and_instance_payload(self):
         hand = [

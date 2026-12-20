@@ -51,6 +51,39 @@ class PartyMpReceiptTests(unittest.TestCase):
         gate.complete_command(self.command_id, self.command_type, None, 500, partial)
         self.assertEqual(gate.state, governance.GovernanceState.SAFE_STOP)
 
+    def test_mp_success_binds_fingerprint_and_session_live_and_in_history(self):
+        for slot in (None, "Save3"):
+            pending = governance.PendingUnknownCommand(
+                command_id=self.command_id, command_type=self.command_type, expected_battle_id=None,
+                reconciliation_epoch=1, reason="transport", request_fingerprint="fp", session_id="s", grant_slot=slot)
+            for fp, session in (("fp", "s"), ("other", "s"), ("fp", "other"), (None, "s"), ("fp", None)):
+                with self.subTest(slot=slot, fp=fp, session=session):
+                    body = self.receipt()
+                    if fp:
+                        body["requestFingerprint"] = fp
+                    if session:
+                        body["worldSnapshot"] = {"sessionId": session}
+                    live = governance.classify_command_result(
+                        body, self.command_id, 200, expected_command_type=self.command_type,
+                        expected_fingerprint="fp", expected_session_id="s")
+                    history = governance.classify_recorded_command_result(body, 200, pending)
+                    expected = (governance.ResultClassification.TERMINAL_OK if (fp, session) == ("fp", "s")
+                                else governance.ResultClassification.UNKNOWN)
+                    self.assertEqual((live.kind, history.kind), (expected, expected))
+
+    def test_mp_lease_without_journal_retains_identity_for_history(self):
+        gate = governance.GovernanceGate()
+        gate.evaluate_action(self.command_type, {}, command_id=self.command_id, expected_session_id="s",
+                             expected_sequence=10, expected_state_hash="h10", acquire_lease=True)
+        fingerprint = gate.active_command.request_fingerprint
+        self.assertTrue(fingerprint)
+        body = dict(self.receipt(), requestFingerprint="unrelated", worldSnapshot={"sessionId": "s"})
+        gate.observe_command_result(body, self.command_id, http_status=200)
+        pending = gate.pending_unknown_commands[self.command_id]
+        self.assertEqual((pending.request_fingerprint, pending.session_id), (fingerprint, "s"))
+        self.assertEqual(governance.classify_recorded_command_result(body, 200, pending).kind,
+                         governance.ResultClassification.UNKNOWN)
+
     def reserve_shared(self, action, payload):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -144,6 +177,62 @@ class PartyMpReceiptTests(unittest.TestCase):
         client.get_result = lambda _: (200, self.receipt("CONFIRMED_PARTIAL_EFFECT"))
         self.assertTrue(client.reconcile_world_pending(self.command_id)[0])
         self.assertEqual(gate.state, governance.GovernanceState.SAFE_STOP)
+
+    def test_settlement_history_unavailable_consistency_and_missing_evidence(self):
+        fallback = {
+            "commandId": self.command_id,
+            "commandType": self.command_type,
+            "requestFingerprint": "fp-mp",
+            "status": "OUTCOME_UNKNOWN",
+            "ok": False,
+            "errorCode": "SETTLEMENT_HISTORY_UNAVAILABLE",
+            "executionStage": "SIDE_EFFECT_POSSIBLE",
+            "verification": None,
+        }
+        pending = governance.PendingUnknownCommand(
+            command_id=self.command_id,
+            expected_battle_id=None,
+            reconciliation_epoch=1,
+            reason="TRANSPORT",
+            command_type=self.command_type,
+            request_fingerprint="fp-mp",
+            session_id="s",
+        )
+        for http_status in (200, 409, 500):
+            with self.subTest(http_status=http_status):
+                live = governance.classify_command_result(
+                    fallback, self.command_id, http_status, expected_command_type=self.command_type
+                )
+                recorded = governance.classify_recorded_command_result(fallback, 200, pending)
+                self.assertEqual(live.kind, governance.ResultClassification.UNKNOWN)
+                self.assertEqual(live.error_code, "SETTLEMENT_HISTORY_UNAVAILABLE")
+                self.assertEqual(recorded.kind, governance.ResultClassification.UNKNOWN)
+                self.assertEqual(recorded.error_code, "SETTLEMENT_HISTORY_UNAVAILABLE")
+
+        gate = governance.GovernanceGate()
+        gate.complete_command(self.command_id, self.command_type, None, 200, fallback)
+        self.assertEqual(gate.state, governance.GovernanceState.RECONCILIATION_REQUIRED)
+        client = bridge_client.GameBridgeClient(governance_gate=gate)
+        client.world_snapshot_checked = lambda: (200, {"sequence": 2, "stateHash": "later-world"})
+        client.get_result = lambda _: (200, fallback)
+        self.assertFalse(client.reconcile_world_pending(self.command_id)[0])
+        self.assertEqual(gate.state, governance.GovernanceState.RECONCILIATION_REQUIRED)
+
+        # Clean pre-execution rejection without verification remains TERMINAL_REJECT_CLEAN,
+        # whereas post-invocation FAILED (PARTY_MP_NOT_APPLIED) without verification is UNKNOWN.
+        pre_reject = {
+            "commandId": self.command_id,
+            "commandType": self.command_type,
+            "status": "REJECTED",
+            "ok": False,
+            "errorCode": "UPGRADE_NOT_AVAILABLE",
+            "executionStage": "VALIDATING",
+            "verification": None,
+        }
+        self.assertEqual(self.classify(pre_reject, 409), governance.ResultClassification.TERMINAL_REJECT_CLEAN)
+        stripped_fail = self.receipt("CONFIRMED_NOT_APPLIED")
+        stripped_fail["verification"] = None
+        self.assertEqual(self.classify(stripped_fail, 200), governance.ResultClassification.UNKNOWN)
 
 
 class EndgameReceiptTests(unittest.TestCase):
@@ -291,11 +380,99 @@ class EndgameReceiptTests(unittest.TestCase):
 
 
 class SettlementReceiptTests(unittest.TestCase):
+    def test_field_victory_history_needs_later_outside_snapshot(self):
+        for kind, summary, ended in (
+            ("PROGRAM_MASTER_BATTLE_VICTORY", "win actionWitness=BOUND_SKILL_USED", False),
+            ("STAGE_BOSS_VICTORY_HANDOFF", "use_fixed_ability nativeWitness=BOUND_SKILL_USED "
+                                          "nativeVictory=True stage_boss_victory surface=field", True),
+        ):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as root, patch.dict(os.environ, LOCALAPPDATA=root):
+                client = bridge_client.GameBridgeClient("http://127.0.0.1:1")
+                gate = client.governance
+                gate.bind_journal("s", "Save3")
+                pending = governance.PendingUnknownCommand("cmd", "battle", 1, "transport", "use_fixed_ability",
+                    request_fingerprint="fp", session_id="s", submitted_state_version="battle:9:h9")
+                self.assertTrue(gate.journal.reserve(pending))
+                gate.bind_journal("s", "Save3")
+                state = dict(sessionId="s", inBattle=False, battleEnded=ended, battleId=None,
+                             sequence=16, stateHash="h16", stageBossVictorySurface="field", status="outside")
+                receipt = dict(commandId="cmd", commandType=pending.command_type, ok=True, errorCode=None,
+                               status="SUCCEEDED", requestFingerprint="fp", executionStage="COMPLETED",
+                               snapshot=dict(state=state), verification=dict(accepted=True, executed=True,
+                               effectObserved=True, beforeSequence=10, beforeStateHash="h9", afterSequence=16,
+                               afterStateHash="h16", diffSummary=summary, evidenceType=kind))
+                client.get_result = lambda _: (200, receipt)
+                later = dict(sessionId="s", inBattle=False, battleId=None, status="outside", sequence=17, stateHash="h17")
+                for bad in (dict(sessionId="alien"), dict(sequence=16), dict(sequence=15), dict(inBattle=True),
+                            dict(battleId="other"), dict(battleId="battle"), dict(status="between_waves"),
+                            dict(stateHash="hash_err"), dict(activeSaveSlot=dict(index=1, slotName="Save2"))):
+                    client.decision_snapshot_checked = lambda: (200, dict(state=dict(later, **bad)))
+                    self.assertFalse(client.reconcile_pending("cmd")[0], bad)
+                    self.assertIn("cmd", gate.journal.pending())
+                client.decision_snapshot_checked = lambda: (200, dict(state=later))
+                self.assertTrue(client.reconcile_pending("cmd")[0])
+                self.assertFalse(gate.journal.pending())
+
+    def test_reward_history_clears_only_after_bound_delivery(self):
+        for kind, facts in (
+            ("ANVIL_RELIC_DELIVERED", ["exact_selected_relic_delivered", "reward_slot_cleared"]),
+            ("REWARD_PARTIAL_INVENTORY_FULL", ["REWARD_PARTIAL_INVENTORY_FULL", "inventory_free_slots:0",
+                "remaining:bookx1", "gold_gain:0", "soul_gain:0", "time_money_gain:0", "special_rewards_delivered:1"]),
+        ):
+            with self.subTest(kind=kind):
+                client = bridge_client.GameBridgeClient("http://127.0.0.1:1")
+                pending = governance.PendingUnknownCommand("claim", None, 1, "timeout", "reward_claim_all",
+                    request_fingerprint="fp", session_id="s", submitted_state_version="world:9:h9")
+                client.governance.pending_unknown_commands["claim"] = pending
+                world = dict(sessionId="s", sequence=16, stateHash="h16", sceneMode="reward",
+                             inventoryFreeSlots=0, rewardDetail=dict(itemCount=1))
+                receipt = dict(commandId="claim", commandType=pending.command_type, ok=True, errorCode=None,
+                               status="SUCCEEDED", requestFingerprint="fp", executionStage="COMPLETED",
+                               worldSnapshot=world, verification=dict(accepted=True, executed=True, effectObserved=True,
+                               beforeSequence=10, beforeStateHash="h9", afterSequence=16, afterStateHash="h16",
+                               lifecyclePhase=kind, evidenceType=kind, riskTier="IRREVERSIBLE",
+                               retryPolicy="DO_NOT_RETRY_SAME_INTENT", provenFacts=facts))
+                client.world_snapshot_checked = lambda: (200, dict(world, sequence=17))
+                client.get_result = lambda _: (200, dict(receipt, requestFingerprint="wrong"))
+                self.assertFalse(client.reconcile_world_pending("claim")[0])
+                client.get_result = lambda _: (200, receipt)
+                self.assertTrue(client.reconcile_world_pending("claim")[0])
+
+    def test_wait_paid_wave_and_scripted_victory(self):
+        state = dict(sessionId="s", battleId="battle", sequence=16, stateHash="h16",
+                     inBattle=True, battleEnded=False)
+
+        def check(summary, kind="WAIT_TURN_USED", **changes):
+            return self.classify_receipt("wait_turn", kind, None, dict(diffSummary=summary),
+                                         snapshot=dict(state=dict(state, **changes)), executionStage="COMPLETED")
+
+        ok = governance.ResultClassification.TERMINAL_OK
+        paid = "WaitAct entered EnemyTurn(false), AP -1"
+        self.assertEqual(check(paid).kind, ok)
+        self.assert_invalid_settlement(check(paid, victoryRewardReady=True))
+        self.assert_invalid_settlement(check(paid, inBattle=False, battleEnded=True))
+        wave = dict(battleWave=1, waveRewardReady=True, battleEnded=True, inBattle=False)
+        self.assertEqual(check("WAIT_TURN_USED first_wave_reward_ready", **wave).kind, ok)
+        self.assert_invalid_settlement(check(paid, **wave))
+        self.assert_invalid_settlement(check(paid, "FIRST_WAVE_ACTION_OBSERVED", **wave))
+        end = dict(inBattle=False, battleEnded=True)
+        boss = "STAGE_BOSS_VICTORY_HANDOFF"
+        for surface in ("field", "unlock", "dialogue"):
+            summary = "WAIT_TURN_USED nativeVictory=True surface=" + surface
+            self.assertEqual(check(summary, boss, stageBossVictorySurface=surface, **end).kind, ok)
+            self.assert_invalid_settlement(check(summary, boss, stageBossVictorySurface=surface,
+                                                 victoryRewardReady=True, **end))
+        scripted = "PROGRAM_MASTER_BATTLE_VICTORY"
+        self.assertEqual(check("win actionWitness=WAIT_TURN_USED", scripted, **end).kind, ok)
+        self.assert_invalid_settlement(check("win", scripted, **end))
+
     def classify(self, command, evidence, phase, extra, **changes):
         return self.classify_receipt(command, evidence, phase, extra, **changes).kind
 
     def classify_receipt(self, command, evidence, phase, extra, **changes):
         snapshot = dict(sessionId="s", sequence=16, stateHash="h16")
+        if command == "use_battle_item" and evidence != "BATTLE_DEFEAT_SETTLED":
+            snapshot["battleId"] = "battle"
         world = command in ("char_stat_close", "close_char_stat", "ui_click_button", "gift_item_confirm",
                             "overworld_open_map", "overworld_close_map", "reward_claim_all")
         overrides = changes.pop("window", {})
@@ -375,11 +552,11 @@ class SettlementReceiptTests(unittest.TestCase):
                 self.assertEqual(wrong_id.kind, governance.ResultClassification.UNKNOWN)
                 self.assertEqual(wrong_id.error_code, "RESPONSE_COMMAND_ID_MISMATCH")
                 # Full-map readiness and direction are verified by C# VerifyFullMapToggle.
-                # Python uses generic terminal classification for this command.
+                # A mismatched request fingerprint still invalidates the receipt.
                 tampered = dict(world, overworld=dict(fullMapOpen=not opened, mapReady=False))
                 self.assertEqual(self.classify(command, evidence, evidence, v,
                                                worldSnapshot=tampered, requestFingerprint="wrong"),
-                                 governance.ResultClassification.TERMINAL_OK)
+                                 governance.ResultClassification.UNKNOWN)
 
     def test_partial_full_bag_requires_native_remainder_and_slot_facts(self):
         command = "reward_claim_all"
@@ -436,6 +613,26 @@ class SettlementReceiptTests(unittest.TestCase):
             self.assertEqual(check("char_stat_close", handoff, window=bad), governance.ResultClassification.UNKNOWN)
         self.assertEqual(check("close_char_stat", handoff, worldSnapshot=dict(sessionId="other", sequence=16, stateHash="h16")),
                          governance.ResultClassification.UNKNOWN)
+
+    def test_ordinary_item_receipt_requires_bound_battle_live_and_in_history(self):
+        pending = governance.PendingUnknownCommand(
+            command_id="cmd", command_type="use_battle_item", expected_battle_id="battle", reconciliation_epoch=1,
+            reason="transport", request_fingerprint="fp", session_id="s", submitted_state_version="battle:9:h9")
+        for kind in ("BATTLE_POTION_USED", "BATTLE_CONSUMABLE_USED", "BATTLE_ACTIVE_ITEM_USED"):
+            for battle in ("battle", "other", None):
+                with self.subTest(kind=kind, battle=battle):
+                    state = dict(sessionId="s", sequence=16, stateHash="h16", battleId=battle)
+                    body = dict(commandId="cmd", commandType="use_battle_item", requestFingerprint="fp",
+                                ok=True, status="SUCCEEDED", errorCode=None, snapshot={"state": state},
+                                verification=dict(accepted=True, executed=True, effectObserved=True, evidenceType=kind,
+                                                  beforeSequence=10, beforeStateHash="h9", afterSequence=16, afterStateHash="h16"))
+                    live = governance.classify_command_result(
+                        body, "cmd", 200, expected_command_type=pending.command_type, expected_fingerprint="fp",
+                        expected_battle_id="battle", expected_session_id="s", submitted_state_version="battle:9:h9")
+                    history = governance.classify_recorded_command_result(body, 200, pending)
+                    expected = (governance.ResultClassification.TERMINAL_OK if battle == "battle"
+                                else governance.ResultClassification.UNKNOWN)
+                    self.assertEqual((live.kind, history.kind), (expected, expected))
 
     def test_defeat_requires_original_action_and_matching_end_type(self):
         t = dict(commandId="cmd", requestFingerprint="fp", sessionId="s", sourceBattleId="battle", sourceTurn=2,

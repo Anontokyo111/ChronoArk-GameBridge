@@ -574,6 +574,51 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(report["termination_code"], "STOP_AT_STAGE")
         policy.assert_not_called()
 
+    def test_difficulty_payload_is_command_specific(self):
+        command = "pre_run_set_difficulty"
+        for value in ("normal", "expert"):
+            payload = {"difficulty": value}
+            parsed = parse_decision(wire(dict(commandType=command, payload=payload, rationale="choose")))
+            self.assertEqual(parsed, {"command_type": command, "payload": payload})
+            view = compact_view(world(1, "pre_run_char_select", actions=[action(command, payload)]))
+            self.assertIsNone(RunConditions().guard(command, parsed["payload"], view))
+        for payload in ({}, *({"difficulty": v} for v in ("hope", "Expert", "", None, True, 1, []))):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                parse_decision(wire(dict(commandType=command, payload=payload, rationale="invalid")))
+        with self.assertRaises(ValueError):
+            parse_decision(wire(dict(commandType="mode_select", difficulty="expert", rationale="wrong action")))
+
+    def test_reward_abandon_requires_open_confirmation_and_exact_advertisement(self):
+        from bridge_control.mcp_protocol import candidates
+        guard = RunConditions()
+        abandon = {"mode": "abandon_remaining"}
+        close = action("reward_close", abandon)
+        back = action("world_cancel_ui")
+        detail = dict(itemCount=1, cancelConfirmOpen=True)
+        frame = world(2, "reward", actions=[back, close], rewardDetail=detail)
+        view = compact_view(frame)
+        table, _ = candidates(view, guard)
+        self.assertCountEqual([(cmd, p) for cmd, p, _ in table.values()],
+                              [("world_cancel_ui", {}), ("reward_close", abandon)])
+        self.assertIsNone(guard.guard("reward_close", abandon, view))
+        self.assertEqual(guard.guard("reward_close", {}, view), "ACTION_NOT_ADVERTISED")
+        for bad in (dict(frame, sceneMode="camp"), dict(frame, rewardDetail=None),
+                    dict(frame, rewardDetail=dict(detail, cancelConfirmOpen=False)),
+                    dict(frame, rewardDetail=dict(detail, confirmOnly=True)),
+                    dict(frame, rewardDetail=dict(detail, itemCount=0)),
+                    dict(frame, availableWorldActions=[back]),
+                    dict(frame, availableWorldActions=[dict(close, enabled=False)]),
+                    dict(frame, availableWorldActions=[dict(close, blockedReason="blocked")])):
+            with self.subTest(frame=bad):
+                self.assertIsNotNone(guard.guard("reward_close", abandon, compact_view(bad)))
+        for cmd, payload in (("equip_reconcile_verify", {"mode": "verify_and_clear"}),
+                             ("camp_open", abandon), ("reward_close", dict(abandon, itemIndex=0)),
+                             ("reward_close", dict(abandon, operatorReason="x")),
+                             ("reward_close", {"mode": "verify_and_clear"})):
+            forged = compact_view(dict(frame, availableWorldActions=[action(cmd, payload)]))
+            self.assertEqual(guard.guard(cmd, payload, forged), "OPERATOR_ACTION_FORBIDDEN")
+            self.assertFalse(candidates(forged, guard)[1])
+
     def test_blocks_admin_unadvertised_disabled_and_wrong_bindings(self):
         modal = {"modalSessionId": "menu", "modalRevision": 2, "modalOptionId": "choice"}
         frame = world(1, "camp", actions=[

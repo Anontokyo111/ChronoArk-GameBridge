@@ -9,6 +9,16 @@ namespace ChronoArkGameBridge
 {
     internal sealed partial class WorldActionExecutor
     {
+        private const int BlackMarketSkillCost = 3;
+
+        // UseButton1/2 charge on skill selection. UseButton3 charges before opening UI_Enforce.
+        // The native ButtonList index survives filtering of hidden buttons in the public view.
+        internal static string BlackMarketBlockedReason(int nativeIndex, int soul)
+        {
+            int cost = nativeIndex == 0 || nativeIndex == 1 ? BlackMarketSkillCost : nativeIndex == 2 ? 1 : 0;
+            return cost > 0 && soul < cost ? "INSUFFICIENT_SOULSTONES" : null;
+        }
+
         private WorldTriggerResult ExecPublishedEventChoice(CommandRequest request, WorldSnapshotDto before, CommandPayload p)
         {
             if (!p.optionIndex.HasValue)
@@ -213,6 +223,7 @@ namespace ChronoArkGameBridge
         private static WorldTriggerResult RejectEventOption(WorldSnapshotDto before, string reason, int? goldCost = null)
         {
             string message = reason == "INSUFFICIENT_GOLD" && goldCost.HasValue ? "The event option costs " + goldCost.Value + " gold." :
+                reason == "INSUFFICIENT_SOULSTONES" ? "Not enough Soul Stones for this Black Market option." :
                 reason == "EVENT_ITEM_REQUIRED" ? "Place an eligible item in the event slot first." :
                 reason == "EVENT_ITEM_INELIGIBLE" ? "The item in the event slot is ineligible." :
                 reason == "EVENT_ITEM_SLOT_UNAVAILABLE" ? "The event item slot is unavailable." :

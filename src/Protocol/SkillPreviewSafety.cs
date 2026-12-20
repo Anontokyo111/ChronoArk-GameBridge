@@ -10,17 +10,28 @@ namespace ChronoArkGameBridge
             return SafeToRender(skill, null);
         }
 
+        // Even a skill without Buff.Init overrides enters SkillToolTip.Input.
+        // PlusSkillView builds a TempSkill/CloneSkill and consumes Unity RNG in
+        // CharInfoSkillData even outside battle.
+        internal static bool ReviewedDefinition(Guid module, Skill skill)
+        {
+            return LocalBuffInitializers.IsReviewedModule(module) &&
+                skill != null && skill.MySkill != null && skill.AllExtendeds != null &&
+                string.IsNullOrEmpty(skill.MySkill.PlusSkillView);
+        }
+
         // Only the live selector can supply this exact target-effect object. No
         // exception is inherited by buffs attached to extensions or self effects.
         private static bool SafeToRender(Skill skill, GameDataEditor.GDEBuffData freeze)
         {
+            if (!ReviewedDefinition(typeof(Skill).Module.ModuleVersionId, skill)) return false;
+
             // Native AP initializes UsedApNum on countdown instances. Input can also
             // add hit bonuses to BuffTag objects shared by multiple extensions.
-            if (skill == null || skill.MySkill == null || skill.AllExtendeds == null ||
-                (BattleSystem.instance != null && skill.IsNowCounting)) return false;
             bool battle = BattleSystem.instance != null;
-            if (battle && (!SafeBattleEffects(skill.MySkill.Effect_Target, skill.Master, freeze) ||
-                           !SafeBattleEffects(skill.MySkill.Effect_Self, skill.Master))) return false;
+            if (battle && (skill.IsNowCounting ||
+                           !SafeBattleEffects(skill.MySkill.Effect_Target, skill, freeze) ||
+                           !SafeBattleEffects(skill.MySkill.Effect_Self, skill))) return false;
             float dot = 0, debuff = 0, control = 0;
             foreach (var ext in skill.AllExtendeds)
             {
@@ -35,37 +46,30 @@ namespace ChronoArkGameBridge
                 foreach (var tag in ext.TargetBuff.Concat(ext.SelfBuff))
                 {
                     if (tag == null || tag.BuffData == null || tag.BuffData.BuffTag == null) return false;
-                    if (battle && !SafeBattleBuff(tag.BuffData, skill.Master)) return false;
+                    if (battle && !SafeBattleBuff(tag.BuffData, skill)) return false;
                     if (ChangesSharedTag(tag.BuffData.BuffTag.Key, dot, debuff, control)) return false;
                 }
             }
             return true;
         }
 
-        private static bool SafeBattleEffects(GameDataEditor.GDESkillEffectData effect, BattleChar owner,
+        private static bool SafeBattleEffects(GameDataEditor.GDESkillEffectData effect, Skill skill,
             GameDataEditor.GDEBuffData freeze = null)
         {
             return effect == null || effect.Buffs == null ||
-                effect.Buffs.All(b => SafeBattleBuff(b, owner, freeze != null && ReferenceEquals(b, freeze)));
+                effect.Buffs.All(b => SafeBattleBuff(b, skill, freeze != null && ReferenceEquals(b, freeze)));
         }
 
         // SkillToolTip.ViewBuffs invokes Init even for a temporary display object.
         // Some overrides change team AP or enqueue an action regardless of View.
-        private static bool SafeBattleBuff(GameDataEditor.GDEBuffData data, BattleChar owner, bool freeze = false)
+        private static bool SafeBattleBuff(GameDataEditor.GDEBuffData data, Skill skill, bool freeze = false)
         {
             if (data == null) return false;
             if (data.Hide) return true;
-            // ViewBuffs constructs a fresh definition by key before calling
-            // DataToBuff. Check that same class without creating a live Buff.
+            // Reconstructing a definition by key dispatches Mod GDE callbacks.
             if (string.IsNullOrEmpty(data.Key)) return false;
-            var resolved = new GameDataEditor.GDEBuffData(data.Key);
-            if (resolved.Hide || !string.Equals(data.ClassName, resolved.ClassName, StringComparison.Ordinal))
-                return false;
-            // ViewBuffs passes a null target. DataToBuff then uses the caster as
-            // BChar. Even Buff.Init can dispatch IP_BuffUpdate to live equipment.
-            if (owner == null || owner.Info == null || owner.Info.Equip == null ||
-                owner.Info.Equip.OfType<Item_Equip>().Any(e =>
-                    e.ItemScript is IP_BuffUpdate || e.Curse is IP_BuffUpdate)) return false;
+            var owner = skill.Master;
+            if (owner == null || !SafeBattleEquipment(owner, BattleSystem.instance)) return false;
             if (string.IsNullOrEmpty(data.ClassName)) return true;
             var type = ChronoArkMod.ModManager.GetType(data.ClassName);
             if (type == null || type.Assembly != typeof(Buff).Assembly || !typeof(Buff).IsAssignableFrom(type))
@@ -74,30 +78,71 @@ namespace ChronoArkGameBridge
             if (init == null) return false;
             if (init.DeclaringType == typeof(Buff)) return true;
             if (Mod_StatChangeMod.Main == null || Mod_StatChangeMod.Main.UseMod) return false;
-            if (init.DeclaringType != type || type.Module.ModuleVersionId != ReviewedModule) return false;
+            if (init.DeclaringType != type || !LocalBuffInitializers.IsReviewedModule(type.Module.ModuleVersionId)) return false;
             // This override calls Buff.Init then sets Stun on the display buff only.
             if (freeze) return type == typeof(B_ProgramMaster_1_Select_T);
-            if (type.FullName == "B_Leryn_8") return ReviewedHandExtension();
+            if (type.FullName == "B_Leryn_8") return ReviewedHandExtension(skill.AllExtendeds);
             return ReviewedInit(type.Module.ModuleVersionId, type.FullName,
                 (type.FullName == "B_SilverStein_T_2" || type.FullName == "B_Joey_T_0" ||
                  type.FullName == "B_Lian_10_S") && CachedStats(owner.Info));
         }
 
+        // Buff.Init -> BuffStatUpdate dispatches IP_BuffUpdate through BattleSystem.IReturn.
+        // Inspect the backing rosters, since Global and AliveChars rebuild shared caches.
+        internal static bool SafeBattleEquipment(BattleChar owner, BattleSystem battle)
+        {
+            if (ReferenceEquals(battle, null) || !SafeEquipment(owner)) return false;
+            var allies = battle.AllyTeam;
+            var enemies = battle.EnemyTeam;
+            return allies != null && allies.Chars != null && allies.Chars.All(SafeEquipment) &&
+                enemies != null && enemies.Chars != null && enemies.Chars.All(SafeEquipment) &&
+                SafeEquipment(allies.DummyCharAlly) && SafeEquipment(allies.LucyAlly);
+        }
+
+        private static bool SafeEquipment(BattleChar actor)
+        {
+            return !ReferenceEquals(actor, null) && actor.Info != null && actor.Info.Equip != null &&
+                !actor.Info.Equip.OfType<Item_Equip>().Any(e =>
+                    e.ItemScript is IP_BuffUpdate || e.Curse is IP_BuffUpdate);
+        }
+
+        // The icon passes a live Buff to BuffTooltip.Input. A nonempty reward list
+        // goes through CreateInven, and description overrides can write to the buff.
+        // The temporary skill display's reviewed Init list does not authorize either.
+        internal static bool SafeLiveBuff(Buff buff, int frame)
+        {
+            if (buff == null || buff.CautionView || (buff.Itemviews != null && buff.Itemviews.Count != 0))
+                return false;
+            var type = buff.GetType();
+            if (type.Assembly != typeof(Buff).Assembly || !LocalBuffInitializers.IsReviewedModule(type.Module.ModuleVersionId) ||
+                type.GetMethod("NameExtended", new[] { typeof(string) }).DeclaringType != typeof(Buff) ||
+                type.GetMethod("DescInit", Type.EmptyTypes).DeclaringType != typeof(Buff) ||
+                type.GetMethod("DescExtended", Type.EmptyTypes).DeclaringType != typeof(Buff)) return false;
+
+            // Even base DescInit reads GetStat for each stack source in battle.
+            return buff.StackInfo != null && buff.StackInfo.Count > 0 && buff.StackInfo.All(stack =>
+                stack != null && !ReferenceEquals(stack.UseState, null) && CachedStats(stack.UseState.Info, frame));
+        }
+
         // B_Leryn_8.Init creates a local extension through DataToExtended.
         // Only the inspected empty constructor chain is allowed. Do not invoke
         // the factory to test it or permit an addressable load on this path.
-        private static bool ReviewedHandExtension()
+        internal static bool ReviewedHandExtension(System.Collections.Generic.IEnumerable<Skill_Extended> extensions)
         {
-            var definition = new GameDataEditor.GDESkillExtendedData(GameDataEditor.GDEItemKeys.SkillExtended_Leryn_8_Ex);
+            var matches = extensions.Where(e => e != null && e.Data != null &&
+                e.Data.Key == GameDataEditor.GDEItemKeys.SkillExtended_Leryn_8_Ex).Take(2).ToArray();
+            if (matches.Length != 1) return false;
+            var definition = matches[0].Data;
             if (string.IsNullOrEmpty(definition.ClassName)) return false;
-            var type = ChronoArkMod.ModManager.GetType(definition.ClassName);
-            return type != null && type.Assembly == typeof(Buff).Assembly &&
+            var type = matches[0].GetType();
+            return type.FullName == definition.ClassName && type.Assembly == typeof(Buff).Assembly &&
                 ReviewedExtension(type.Module.ModuleVersionId, type.FullName, definition.Image_Path);
         }
 
         internal static bool ReviewedExtension(Guid module, string type, string imagePath)
         {
-            return module == ReviewedModule && type == "Leryn_8_Ex" && string.IsNullOrEmpty(imagePath);
+            return LocalBuffInitializers.IsReviewedModule(module) && type == "Leryn_8_Ex" &&
+                string.IsNullOrEmpty(imagePath);
         }
 
         private static readonly System.Reflection.FieldInfo LastUpdate = typeof(Character).GetField(
@@ -114,9 +159,16 @@ namespace ChronoArkGameBridge
                 (int)LastUpdate.GetValue(owner) + 180 > frame;
         }
 
+        // SkillToolTip reads the displayed actor's GetStat even without any buffs.
+        // The skill's own effects can consult its master, including a different actor.
+        internal static bool FreshSkillStats(Character actor, Character master, int frame)
+        {
+            return CachedStats(actor, frame) && (ReferenceEquals(actor, master) || CachedStats(master, frame));
+        }
+
         internal static bool FreshFreezePair(Character ally, Character caster, int frame)
         {
-            return !ReferenceEquals(ally, caster) && CachedStats(ally, frame) && CachedStats(caster, frame);
+            return !ReferenceEquals(ally, caster) && FreshSkillStats(ally, caster, frame);
         }
 
         // The option belongs to the ally. DescExtended reads the enemy's ATK,
@@ -126,7 +178,7 @@ namespace ChronoArkGameBridge
             var battle = BattleSystem.instance;
             if (battle == null || battle.MainQueueData == null ||
                 battle.MainQueueData.Key != EndgameTrueEndingActions.MasterQueue ||
-                typeof(S_ProgramMaster_1_Select).Module.ModuleVersionId != ReviewedModule ||
+                !LocalBuffInitializers.IsReviewedModule(typeof(S_ProgramMaster_1_Select).Module.ModuleVersionId) ||
                 skill == null || skill.MySkill == null ||
                 skill.MySkill.KeyID != GameDataEditor.GDEItemKeys.Skill_S_ProgramMaster_1_Select ||
                 skill.AllExtendeds == null || skill.AllExtendeds.Count != 1 ||
@@ -180,13 +232,10 @@ namespace ChronoArkGameBridge
             return matches == 1;
         }
 
-        // 24139319. These exact overrides only initialize the temporary buff
-        // and its own stats. Never opt in subclasses or another game assembly.
-        private static readonly Guid ReviewedModule = new Guid("8c332201-57dd-4e3d-9374-38c16172bf2d");
-
+        // Exact overrides only. Never opt in subclasses or another game assembly.
         internal static bool ReviewedInit(Guid module, string type, bool cachedStats)
         {
-            if (module != ReviewedModule) return false;
+            if (!LocalBuffInitializers.IsReviewedModule(module)) return false;
             switch (type)
             {
                 case "B_Joey_T_0": // DescExtended reads HIT_DOT.

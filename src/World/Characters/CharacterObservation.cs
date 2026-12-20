@@ -43,25 +43,35 @@ namespace ChronoArkGameBridge
             return dto;
         }
 
+        internal static void PublishPartyMemberActions(WorldSnapshotDto snap, PartyMemberDto p)
+        {
+            snap.availableWorldActions.Add(MakeAction(
+                "char_stat_select_char",
+                "Inspect " + (p.name ?? p.key),
+                "Select character tab",
+                new Dictionary<string, object> { { "charIndex", p.index } }));
+            if (snap.economy == null || p.level >= Character.MAXLV || p.levelUpSoulCost <= 0
+                || snap.economy.soulstones < p.levelUpSoulCost) return;
+
+            string blockedReason = null;
+            if (snap.writeProtection != null && snap.writeProtection.upgradeWriteBlocked)
+                blockedReason = snap.writeProtection.upgradePendingPhase == "UPGRADE_UNKNOWN"
+                    ? "UPGRADE_RECONCILIATION_REQUIRED" : "UPGRADE_ALREADY_PENDING";
+            snap.availableWorldActions.Add(MakeAction(
+                "char_stat_level_up",
+                "Level Up " + (p.name ?? p.key) + " (" + p.levelUpSoulCost + " Soul)",
+                "Level up party member via native CharFace.Upgrade() and open skill selection",
+                new Dictionary<string, object> { { "charIndex", p.index } },
+                blockedReason == null, blockedReason));
+        }
+
         private static void PopulateCharStatActions(WorldSnapshotDto snap, CharStatV4 panel)
         {
             for (int i = 0; i < snap.party.Count; i++)
             {
                 var p = snap.party[i];
                 if (WorldActionExecutor.ResolvePartyFace(panel, p.index) == null) continue;
-                snap.availableWorldActions.Add(MakeAction(
-                    "char_stat_select_char",
-                    "Inspect " + (p.name ?? p.key),
-                    "Select character tab",
-                    new Dictionary<string, object> { { "charIndex", p.index } }));
-                if (snap.economy != null && p.level < Character.MAXLV && p.levelUpSoulCost > 0 && snap.economy.soulstones >= p.levelUpSoulCost)
-                {
-                    snap.availableWorldActions.Add(MakeAction(
-                        "char_stat_level_up",
-                        "Level Up " + (p.name ?? p.key) + " (" + p.levelUpSoulCost + " Soul)",
-                        "Level up party member via native CharFace.Upgrade() and open skill selection",
-                        new Dictionary<string, object> { { "charIndex", p.index } }));
-                }
+                PublishPartyMemberActions(snap, p);
             }
             if (snap.charStat != null)
             {

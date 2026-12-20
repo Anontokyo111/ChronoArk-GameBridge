@@ -62,15 +62,31 @@ class CompanionTests(unittest.TestCase):
             world.assert_not_called()
             self.assertEqual(three.pending(), [dict(id=old, text="three")])
 
-            # A legacy cached scope must not survive an explicit null, even if the field later disappears.
-            del health["activeSaveSlot"]
-            tools["bridge_observe"]("s", "world")
-            self.assertEqual(probe()["pendingPetMessages"], three.pending())
-            health["activeSaveSlot"] = None
-            self.assertNotIn("pendingPetMessages", probe())
-            del health["activeSaveSlot"]
-            self.assertNotIn("pendingPetMessages", probe())
-            world.assert_called_once()
+            # A save switch need not change the session or the old grant.
+            for write in ("Save3", None):
+                health.pop("activeSaveSlot", None)
+                health["writeSlot"] = write
+                snapshot["activeSaveSlot"] = dict(index=2, slotName="Save3")
+                tools["bridge_observe"]("s", "world")
+                self.assertEqual(probe()["pendingPetMessages"], three.pending())
+                snapshot["activeSaveSlot"] = dict(index=1, slotName="Save2")
+                data = probe()
+                if write:
+                    self.assertNotIn("pendingPetMessages", data)
+                    with self.assertRaises(bridge_mcp.ToolError):
+                        reply("s", "wrong grant")
+                else:
+                    self.assertEqual(data["pendingPetMessages"], two.pending())
+                with self.assertRaises(bridge_mcp.ToolError):
+                    reply("s", "stale", old)
+                self.assertEqual(three.pending(), [dict(id=old, text="three")])
+                for bad in (dict(snapshot, sessionId="other"), dict(snapshot, ok=False), dict(snapshot, activeSaveSlot=None),
+                            dict(snapshot, activeSaveSlot=dict(index=True, slotName="Save2"))):
+                    world.return_value = bad
+                    self.assertNotIn("pendingPetMessages", probe())
+                    with self.assertRaises(bridge_mcp.ToolError):
+                        reply("s", "unverified")
+                world.return_value = snapshot
 
     def test_health_skips_unknown_slot_and_never_waits_for_chat_writer(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -95,8 +111,27 @@ class CompanionTests(unittest.TestCase):
             chat = runner.PetChat("s", "Save3")
             mid = chat.ask("question")
             self.assertNotIn("pendingPetMessages", probe())
-            world.assert_not_called()
+            world.assert_called_once()
             health["writeSlot"] = "Save3"
+            self.assertNotIn("pendingPetMessages", probe())
+            entered, release = Event(), Event()
+
+            def stalled_snapshot():
+                entered.set()
+                release.wait(3)
+                raise TimeoutError
+
+            world.side_effect = stalled_snapshot
+            with ThreadPoolExecutor(2) as pool:
+                legacy = pool.submit(probe)
+                try:
+                    self.assertTrue(entered.wait(1))
+                    health["activeSaveSlot"] = "Save3"
+                    self.assertEqual(pool.submit(probe).result(timeout=.5)["pendingPetMessages"], chat.pending())
+                finally:
+                    release.set()
+                self.assertNotIn("pendingPetMessages", legacy.result(timeout=1))
+            world.reset_mock()
             self.assertEqual(probe()["pendingPetMessages"][0]["id"], mid)
             with chat.connect() as db:
                 db.execute("BEGIN EXCLUSIVE")
@@ -141,7 +176,7 @@ class CompanionTests(unittest.TestCase):
             idle = dict(ok=True, sessionId="s", writeSlot="Save3", actionInFlight=False, humanControl=False)
             busy = dict(idle, actionInFlight=True)
             self.assertEqual(pet.step_card(j, busy), {"source": "STEP"})
-            self.assertTrue(pet.step_card(j, idle)["canResolve"])
+            self.assertFalse(pet.step_card(j, idle)["canResolve"])  # No original fingerprint.
             with patch("bridge_control.journal.ActionJournal", LegacyJournal), patch.object(
                     pet, "request", side_effect=[busy, idle, busy, idle]), patch.object(pet.time, "sleep"):
                 stream = pet.agent("s", "Save3", lambda: True)
@@ -150,7 +185,11 @@ class CompanionTests(unittest.TestCase):
                 self.assertIsNone(next(stream))
                 card = next(stream)
                 self.assertEqual(card["commandId"], "old")
-                self.assertTrue(card["unknown"] and card["canResolve"])
+                self.assertTrue(card["unknown"] and card["autoShow"])
+                self.assertFalse(card["canResolve"])
+                card = next(stream)
+                self.assertFalse(card["canResolve"])
+                self.assertIn("原操作记录", card["resolutionHint"])
                 with patch.object(LegacyJournal, "step_failure", side_effect=TypeError("internal")) as broken:
                     self.assertIsNone(next(stream))
                     self.assertFalse(next(stream)["canResolve"])
@@ -163,7 +202,7 @@ class CompanionTests(unittest.TestCase):
     def test_chat_outage_preserves_standalone_takeover_and_unknown(self):
         from contextlib import closing
         from bridge_control import pet_chat
-        for fault in ("corrupt", "exclusive", "latest"):
+        for fault in ("corrupt", "exclusive", "displayed"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp, patch.dict(
                     os.environ, LOCALAPPDATA=temp):
                 session = "a"*32
@@ -173,7 +212,8 @@ class CompanionTests(unittest.TestCase):
                 self.assertTrue(j.reserve(PendingUnknownCommand("lost", None, 1, "OUTCOME_UNKNOWN",
                                                               session_id=session, grant_slot=args.slot)))
                 j.report_failure("lost", {}, dict(errorCode="OUTCOME_UNKNOWN"))
-                h = dict(ok=True, sessionId=session, writeSlot=args.slot, actionInFlight=False, humanControl=False)
+                h = dict(ok=True, sessionId=session, writeSlot=args.slot, activeSaveSlot=args.slot,
+                         actionInFlight=False, humanControl=False)
                 db_path = pet_chat.path()
                 if fault == "corrupt":
                     db_path.write_bytes(b"damaged chat file")
@@ -187,8 +227,8 @@ class CompanionTests(unittest.TestCase):
                         db.execute("BEGIN EXCLUSIVE")
                     child = start.return_value.__enter__.return_value
                     child.poll.return_value = None
-                    if fault == "latest":
-                        with patch.object(runner.PetChat, "latest", side_effect=[OSError(), 0]):
+                    if fault == "displayed":
+                        with patch.object(runner.PetChat, "displayed", side_effect=[OSError(), 0]):
                             runner.launch(args)
                     else:
                         runner.launch(args)
@@ -198,9 +238,11 @@ class CompanionTests(unittest.TestCase):
                 self.assertEqual(events[1]["mode"], "agent")
                 card = next(e for e in events if e["source"] == "STEP")
                 self.assertEqual(card["commandId"], "lost")
-                self.assertTrue(card["unknown"] and card["canResolve"])
+                self.assertTrue(card["unknown"] and card["autoShow"])
+                self.assertFalse(card["canResolve"])
                 notices = [e["speech"] for e in events if e["source"] == "NOTICE"]
-                self.assertEqual(len(notices), 2 if fault == "latest" else 1)
+                self.assertEqual(notices[0], "已连接 · 端口 18765 · Save3")
+                self.assertEqual(len(notices), 3 if fault == "displayed" else 2)
                 self.assertEqual(db_path.read_bytes(), original)
                 self.assertIn("lost", j.pending())
 
@@ -241,7 +283,7 @@ import sys, time
 from types import SimpleNamespace
 from tools import companion_pet as runner
 runner.pet.build = lambda _: [sys.executable, '-c', 'import sys; sys.stdin.read()']
-runner.pet.request = lambda *_: dict(ok=True, sessionId='a'*32)
+runner.pet.request = lambda *_: dict(ok=True, sessionId='a'*32, activeSaveSlot='Save3')
 def stream(*args):
     time.sleep(.3)
     yield None
@@ -312,7 +354,8 @@ runner.launch(SimpleNamespace(host='codex', model='gpt', slot='Save3', port=1876
                     self.assertEqual(pet.step_card(journal, health), {"source": "STEP"})
                 orphan = pet.step_card(journal, idle)
                 self.assertEqual(orphan["errorCode"], "OUTCOME_UNKNOWN")
-                self.assertTrue(orphan["canResolve"])
+                self.assertFalse(orphan["canResolve"])
+                self.assertIn("禁止重发", orphan["resolutionHint"])
                 journal.report_failure("slow", {}, dict(errorCode="RECONCILIATION_REQUIRED"))
                 alert = pet.step_card(journal, dict(idle, actionInFlight=True))
                 self.assertEqual(alert["errorCode"], "RECONCILIATION_REQUIRED")
@@ -334,12 +377,21 @@ runner.launch(SimpleNamespace(host='codex', model='gpt', slot='Save3', port=1876
             self.assertIsNone(j.step_failure())
             error = dict(errorCode="TIMEOUT", errorMessage="技能窗口未确认")
             j.report_failure("original", context, error)
-            health = dict(sessionId="s", ok=True, actionInFlight=False, humanControl=False, writeSlot="Save3")
-            with patch.object(pet, "request", return_value=health):
+            health = dict(sessionId="s", ok=True, actionInFlight=False, humanControl=False, writeSlot="Save3",
+                          grantId="g", inBattle=False)
+            with patch.object(pet, "request", return_value=health), patch("bridge_client.GameBridgeClient") as client:
+                client.return_value.get_result.return_value = (200, dict(
+                    commandId="original", commandType=record.command_type, requestFingerprint="a"*64,
+                    status="OUTCOME_UNKNOWN", ok=False))
+                client.return_value.world_snapshot.return_value = dict(
+                    sessionId="s", activeSaveSlot=dict(index=2, slotName="Save3"), stateHash="world")
                 stream = pet.agent("s", "Save3", lambda: True)
                 self.assertEqual(next(stream)["source"], "PILOT")
+                self.assertFalse(next(stream)["canResolve"])
+                client.return_value.get_result.assert_not_called()
                 self.assertEqual(next(stream), dict(context, **error, commandId="original", unknown=True,
-                                                      source="STEP", note="", canResolve=True))
+                                                      source="STEP", note="", canResolve=True, autoShow=True,
+                                                      resolutionHint=""))
             for change in [dict(actionInFlight=True), dict(actionInFlight=None), dict(sessionId="other"),
                            dict(activeCommandId="action"), dict(writeSlot="Save1")]:
                 self.assertFalse(pet.step_card(j, dict(health, **change))["canResolve"])
@@ -351,6 +403,8 @@ runner.launch(SimpleNamespace(host='codex', model='gpt', slot='Save3', port=1876
             self.assertFalse(pet.step_card(j, health)["canResolve"])
 
     def test_companion_archive(self):
+        import importlib.util
+        import zipimport
         with tempfile.TemporaryDirectory() as temp:
             target = Path(temp)/"pet.zip"
             package_companion.build(target)
@@ -358,7 +412,14 @@ runner.launch(SimpleNamespace(host='codex', model='gpt', slot='Save3', port=1876
                 self.assertIn("GameBridge-Companion/tools/companion_pet.py", z.namelist())
                 self.assertEqual(z.read("GameBridge-Companion/pet.ico"), (pet.HERE/"pet.ico").read_bytes())
                 self.assertFalse(any(n.lower().endswith((".dll", ".model3.json")) for n in z.namelist()))
+            # Older Connect installations import the packaged copy as a standalone module.
+            loader = zipimport.zipimporter(str(target / "GameBridge-Companion"))
+            spec = loader.find_spec("companion_feedback")
+            feedback = importlib.util.module_from_spec(spec)
+            loader.exec_module(feedback)
+            self.assertIn("背包满了", feedback.MESSAGES["partial"][0])
 
+    @unittest.skipIf(os.getenv("GB_HEADLESS") == "1", "Requires a visible WPF window")
     def test_wpf_controls(self):
         if os.name != "nt":
             return  # WPF requires a Windows desktop.
@@ -389,7 +450,7 @@ class AutoPetTests(unittest.TestCase):
             if port == 18765:
                 raise ConnectionRefusedError
             if port == 18774:
-                return dict(ok=True, writeSlot="Save3")
+                return dict(ok=True, sessionId="s", writeSlot="Save3", activeSaveSlot="Save3")
             return dict(ok=1, writeSlot="Save1")
 
         self.request.side_effect = response
@@ -400,7 +461,7 @@ class AutoPetTests(unittest.TestCase):
                               [(port, "/health") for port in range(18765, 18775)])
 
     def test_auto_explicit_port_and_health_read_only(self):
-        self.request.return_value = dict(ok=True, writeSlot=None, activeSaveSlot="Save1")
+        self.request.return_value = dict(ok=True, sessionId="read", writeSlot=None, activeSaveSlot="Save1")
         runner.main(["--auto", "--host", "codex", "--model", "gpt", "--port", "18900"])
         self.request.assert_called_once_with(18900, "/health")
         args = self.launch.call_args.args[0]
@@ -433,8 +494,16 @@ class AutoPetTests(unittest.TestCase):
                 patch.object(ctypes, "windll", create=True) as api:
             self.assertEqual(runner.main(["--auto", "--port", "18770"]), 1)
             self.assertIn("先启动《超时空方舟》", api.user32.MessageBoxW.call_args.args[1])
-        self.assertEqual(self.request.call_args_list[0].args, (18770, "/health"))
-        self.assertEqual(self.request.call_count, 10)
+        self.request.assert_called_once_with(18770, "/health")
+        self.launch.assert_not_called()
+
+    def test_explicit_slot_mismatch_does_not_use_other_matching_instance(self):
+        self.request.side_effect = lambda p, _: dict(ok=True, sessionId=str(p),
+                                                   activeSaveSlot="Save1" if p == 18770 else "Save3")
+        with patch.object(runner, "report_error") as report:
+            self.assertEqual(runner.main(["--auto", "--port", "18770", "--slot", "Save3"]), 1)
+        self.request.assert_called_once_with(18770, "/health")
+        self.assertRegex(report.call_args.args[0], "18770.*Save1.*Save3")
         self.launch.assert_not_called()
 
     def test_manual_cli_does_not_scan(self):

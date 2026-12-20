@@ -1,10 +1,46 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 
 namespace ChronoArkGameBridge
 {
     internal sealed partial class WorldActionExecutor
     {
+        // A world lease stays bound through native completion, even after HTTP timeout.
+        private CommandExecutor.CommandLease boundLease;
+
+        internal void BindLease(CommandExecutor.CommandLease lease)
+        {
+            if (Interlocked.CompareExchange(ref boundLease, lease, null) != null)
+                throw new InvalidOperationException("World command already active.");
+        }
+
+        internal void UnbindLease(CommandExecutor.CommandLease lease)
+        {
+            Interlocked.CompareExchange(ref boundLease, null, lease);
+        }
+
+        private Func<string> WorldPermission(CommandRequest request)
+        {
+            var lease = Volatile.Read(ref boundLease);
+            if (lease != null)
+            {
+                if (!ReferenceEquals(lease.Request, request)) return () => "PLAYER_GRANT_REQUIRED";
+                return lease.WriteDenial;
+            }
+            var grant = request.CheckGrant;
+            return () => grant == null || grant() ? null : "PLAYER_GRANT_REQUIRED";
+        }
+
+        private static WorldTriggerResult CheckWorldWrite(Func<string> permission, WorldSnapshotDto before)
+        {
+            string denial = permission();
+            if (denial == null) return null;
+            return denial == "HUMAN_CONTROL"
+                ? WorldTriggerResult.Reject(409, denial, "Player took control. Discard this intent.", before)
+                : WorldTriggerResult.Reject(403, denial, "Load the intended save manually and grant control.", before);
+        }
+
         private WorldTriggerResult ValidateAndTriggerOnMainThread(CommandRequest request)
         {
             return ValidateAndTriggerOnMainThread(request, captureWorldOnMainThread != null ? captureWorldOnMainThread() : null);
@@ -12,7 +48,11 @@ namespace ChronoArkGameBridge
 
         private WorldTriggerResult ValidateAndTriggerOnMainThread(CommandRequest request, WorldSnapshotDto before)
         {
-            if (request.CheckGrant != null && (!request.CheckGrant() || request.commandType == "save_slot_select"))
+            var permission = WorldPermission(request);
+            var denied = CheckWorldWrite(permission, before);
+            if (denied != null) return denied;
+            var lease = Volatile.Read(ref boundLease);
+            if (request.commandType == "save_slot_select" && (request.CheckGrant != null || lease != null && lease.HasGrantCheck))
                 return WorldTriggerResult.Reject(403, "PLAYER_GRANT_REQUIRED", "Load the intended save manually and grant control.", before);
             // Fail-Closed stateHash validation: NEVER treat null snapshot, "hash_err", or empty stateHash
             // as valid or equal across consecutive snapshots. Reject BEFORE invoking any native write method.
@@ -62,6 +102,11 @@ namespace ChronoArkGameBridge
             string cmd = request.commandType;
             CommandPayload p = request.payload ?? new CommandPayload();
 
+            if (before.sceneMode == "select_skill" &&
+                (cmd == "world_cancel_ui" || cmd == "world_select_skill" && !HasDrawSelectionFields(p)) &&
+                (before.decisionReadiness == "UNREADABLE_DECISION" || !WorldStateReader.CompleteSkillOptions(before.selectSkill)))
+                return WorldTriggerResult.Reject(409, "STALE_MODAL_STATE", "Skill selection is incomplete.", before);
+
             if (before.rewardDetail != null && before.rewardDetail.confirmOnly == true &&
                 !CanConfirmCredit(before, request))
                 return WorldTriggerResult.Reject(409, "CREDIT_CONFIRM_REQUIRED",
@@ -75,7 +120,7 @@ namespace ChronoArkGameBridge
                 if (!CanResolveRewardCancel(before, request))
                     return WorldTriggerResult.Reject(409, "REWARD_CONFIRM_REQUIRED",
                         "Choose a current confirmation action before changing rewards.", before);
-                return ExecRewardClose(before, cmd == "reward_close");
+                return CheckWorldWrite(permission, before) ?? ExecRewardClose(before, cmd == "reward_close");
             }
             if (cmd == "reward_close" && !string.IsNullOrEmpty(p.mode))
                 return WorldTriggerResult.Reject(409, "REWARD_CONFIRM_NOT_ACTIVE", "No active reward confirmation.", before);
@@ -87,7 +132,7 @@ namespace ChronoArkGameBridge
 
             if (WorldStateReader.IsPopupSnapshot(before, typeof(PassiveUnlock).Name))
                 return cmd == "world_cancel_ui" && !string.IsNullOrEmpty(request.expectedStateHash)
-                    ? ExecDismissPassiveUnlock(before)
+                    ? CheckWorldWrite(permission, before) ?? ExecDismissPassiveUnlock(before)
                     : WorldTriggerResult.Reject(409, "PASSIVE_UNLOCK_PENDING",
                         "Confirm the passive unlock using the current popup state hash.", before);
 
@@ -99,7 +144,18 @@ namespace ChronoArkGameBridge
             WorldRoute route = FindRoute(cmd);
             if (route == null)
                 return WorldTriggerResult.Reject(400, "UNSUPPORTED_COMMAND_TYPE", "Unknown world command: " + cmd, before);
-            return route.Trigger(this, request, before, p);
+            denied = CheckWorldWrite(permission, before);
+            if (denied != null) return denied;
+
+            // StartCoroutine runs synchronously up to the first yield. Install the check
+            // before any of the field, Ark or directional walk constructors can run.
+            var previous = LocomotionJob.StartPermission;
+            LocomotionJob.StartPermission = permission;
+            try
+            {
+                return route.Trigger(this, request, before, p);
+            }
+            finally { LocomotionJob.StartPermission = previous; }
         }
 
         // Only the gate above may dispatch a route. The delegates never capture a Unity object.
@@ -254,7 +310,7 @@ namespace ChronoArkGameBridge
             { MidasScrollActions.Select, new WorldRoute(FrameMode.Direct,
                 (executor, request, before, p) => MidasScrollActions.Execute(before, p, request.expectedStateHash)) },
             { "equip_inventory_item", new WorldRoute(FrameMode.Direct,
-                (executor, request, before, p) => executor.ExecEquipInventoryItem(before, p)) },
+                (executor, request, before, p) => executor.ExecEquipInventoryItem(before, p, ReadFieldInput())) },
             { "equip_reconcile_verify", new WorldRoute(FrameMode.Direct,
                 (executor, request, before, p) => executor.ExecEquipReconcileVerify(before, p)) },
             { "discard_inventory_item", new WorldRoute(FrameMode.Required,

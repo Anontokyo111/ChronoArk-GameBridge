@@ -6,6 +6,11 @@ using System.Threading.Tasks;
 
 namespace ChronoArkGameBridge
 {
+    internal sealed class DispatchQueueFullException : Exception
+    {
+        internal DispatchQueueFullException() : base("Unity main thread queue is full.") { }
+    }
+
     internal enum DispatchResultKind
     {
         Completed = 0,
@@ -30,7 +35,9 @@ namespace ChronoArkGameBridge
     /// </summary>
     internal sealed class MainThreadDispatcher
     {
-        private const int MaxActionsPerFrame = 16;
+        internal const int MaxActionsPerFrame = 16;
+        internal const int MaxPendingReads = 16;
+        private const int MaxPendingPriority = 24;
 
         private const int StateQueued = 0;
         private const int StateRunning = 1;
@@ -39,14 +46,20 @@ namespace ChronoArkGameBridge
 
         private sealed class WorkItem
         {
-            internal Action Execute;
+            internal Func<bool> TryExecute;
             internal Action CancelOnShutdown;
+            internal long Sequence;
         }
 
         private readonly object queueGate = new object();
-        private readonly Queue<WorkItem> queue = new Queue<WorkItem>();
+        private readonly LinkedList<WorkItem> reads = new LinkedList<WorkItem>();
+        private readonly LinkedList<WorkItem> priority = new LinkedList<WorkItem>();
+        private long nextSequence;
         private volatile bool accepting = true;
         private volatile int stopGeneration;
+
+        // Test seam for the interval between the shutdown CAS and publication to waiters.
+        internal Action AfterShutdownCancellation { get; set; }
 
         internal bool IsAccepting { get { return accepting; } }
 
@@ -56,7 +69,7 @@ namespace ChronoArkGameBridge
             {
                 lock (queueGate)
                 {
-                    return queue.Count;
+                    return reads.Count + priority.Count;
                 }
             }
         }
@@ -76,10 +89,12 @@ namespace ChronoArkGameBridge
                 }
                 accepting = false;
                 stopGeneration++;
-                if (queue.Count > 0)
+                if (reads.Count + priority.Count > 0)
                 {
-                    drained = new List<WorkItem>(queue);
-                    queue.Clear();
+                    drained = new List<WorkItem>(priority);
+                    drained.AddRange(reads);
+                    priority.Clear();
+                    reads.Clear();
                 }
             }
 
@@ -105,29 +120,32 @@ namespace ChronoArkGameBridge
 
         internal void Drain()
         {
-            List<WorkItem> batch = null;
-            int generation;
+            // Freeze the frame boundary, but leave unclaimed work visible to StopAccepting.
+            long boundary;
             lock (queueGate)
             {
-                generation = stopGeneration;
-                int count = Math.Min(MaxActionsPerFrame, queue.Count);
-                if (count == 0)
-                {
-                    return;
-                }
-                batch = new List<WorkItem>(count);
-                for (int i = 0; i < count; i++)
-                {
-                    batch.Add(queue.Dequeue());
-                }
+                if (reads.Count + priority.Count == 0) return;
+                boundary = nextSequence;
             }
 
-            for (int i = 0; i < batch.Count; i++)
+            int executed = 0;
+            while (executed < MaxActionsPerFrame)
             {
+                WorkItem item;
+                int generation;
+                lock (queueGate)
+                {
+                    var queue = priority.First != null && priority.First.Value.Sequence <= boundary
+                        ? priority : reads;
+                    if (queue.First == null || queue.First.Value.Sequence > boundary) return;
+                    generation = stopGeneration;
+                    item = queue.First.Value;
+                    queue.RemoveFirst();
+                }
                 try
                 {
-                    if (accepting && generation == stopGeneration) batch[i].Execute();
-                    else batch[i].CancelOnShutdown();
+                    if (!accepting || generation != stopGeneration) item.CancelOnShutdown();
+                    else if (item.TryExecute()) executed++;
                 }
                 catch (Exception)
                 {
@@ -136,9 +154,9 @@ namespace ChronoArkGameBridge
             }
         }
 
-        internal T Invoke<T>(Func<T> func, int timeoutMs, CancellationToken cancellationToken)
+        internal T Invoke<T>(Func<T> func, int timeoutMs, CancellationToken cancellationToken, bool highPriority = false)
         {
-            DispatchOutcome<T> outcome = InvokeCancellable(func, timeoutMs, cancellationToken, null);
+            DispatchOutcome<T> outcome = InvokeCancellable(func, timeoutMs, cancellationToken, null, highPriority: highPriority);
             if (outcome.Kind == DispatchResultKind.Completed)
             {
                 return outcome.Value;
@@ -147,7 +165,8 @@ namespace ChronoArkGameBridge
             {
                 throw new OperationCanceledException("MainThreadDispatcher is shutting down.", cancellationToken);
             }
-            if (outcome.Kind == DispatchResultKind.Faulted && outcome.Exception != null)
+            if (outcome.Exception is DispatchQueueFullException ||
+                (outcome.Kind == DispatchResultKind.Faulted && outcome.Exception != null))
             {
                 throw outcome.Exception;
             }
@@ -164,7 +183,8 @@ namespace ChronoArkGameBridge
             int timeoutMs,
             CancellationToken cancellationToken,
             Action onLateCompletion,
-            int completionTimeoutMs = 0)
+            int completionTimeoutMs = 0,
+            bool highPriority = true)
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -194,24 +214,29 @@ namespace ChronoArkGameBridge
                 {
                     if (Interlocked.CompareExchange(ref state, StateCancelled, StateQueued) == StateQueued)
                     {
-                        tcs.TrySetCanceled();
+                        try
+                        {
+                            var afterCancel = AfterShutdownCancellation;
+                            if (afterCancel != null) afterCancel();
+                        }
+                        finally { tcs.TrySetCanceled(); }
                     }
                 },
-                Execute = () =>
+                TryExecute = () =>
                 {
                     if (cancellationToken.IsCancellationRequested || !accepting)
                     {
                         if (Interlocked.CompareExchange(ref state, StateCancelled, StateQueued) == StateQueued)
                         {
                             tcs.TrySetCanceled();
-                            return;
+                            return false;
                         }
                     }
 
                     // Atomically claim QUEUED -> RUNNING. If already CANCELLED, skip without executing func.
                     if (Interlocked.CompareExchange(ref state, StateRunning, StateQueued) != StateQueued)
                     {
-                        return;
+                        return false;
                     }
 
                     try
@@ -231,10 +256,12 @@ namespace ChronoArkGameBridge
                             fireLateCleanupOnce();
                         }
                     }
+                    return true;
                 }
             };
 
             Stopwatch completionTimer = completionTimeoutMs > timeoutMs ? Stopwatch.StartNew() : null;
+            LinkedListNode<WorkItem> node;
             // A2-06: Atomic accepting check + enqueue so StopAccepting() can never leave an orphan in queue.
             lock (queueGate)
             {
@@ -246,7 +273,16 @@ namespace ChronoArkGameBridge
                         Exception = new OperationCanceledException("MainThreadDispatcher is shutting down.")
                     };
                 }
-                queue.Enqueue(item);
+                var queue = highPriority ? priority : reads;
+                if (queue.Count >= (highPriority ? MaxPendingPriority : MaxPendingReads))
+                {
+                    // Command callers already handle this outcome as proof of no side effects.
+                    return new DispatchOutcome<T> {
+                        Kind = DispatchResultKind.CancelledBeforeStart, Exception = new DispatchQueueFullException()
+                    };
+                }
+                item.Sequence = ++nextSequence;
+                node = queue.AddLast(item);
             }
 
             bool finishedInTime;
@@ -257,8 +293,11 @@ namespace ChronoArkGameBridge
                 {
                     // A queued callback can still be cancelled. Once it starts, wait for that
                     // same callback within the caller's deadline without enqueueing another.
-                    if (Interlocked.CompareExchange(ref state, StateCancelled, StateQueued) == StateQueued)
-                        return new DispatchOutcome<T> { Kind = DispatchResultKind.CancelledBeforeStart };
+                    int prior = Interlocked.CompareExchange(ref state, StateCancelled, StateQueued);
+                    if (prior == StateQueued) UnlinkCancelled(node);
+                    if (prior != StateRunning && prior != StateCompleted)
+                        return new DispatchOutcome<T> { Kind = prior == StateCancelled
+                            ? DispatchResultKind.ShuttingDown : DispatchResultKind.CancelledBeforeStart };
 
                     long remaining = completionTimer != null ? completionTimeoutMs - completionTimer.ElapsedMilliseconds : 0;
                     if (remaining > 0)
@@ -286,8 +325,10 @@ namespace ChronoArkGameBridge
             }
             catch (OperationCanceledException ex)
             {
-                // Try to cancel before start; if already running, hand off cleanup.
-                if (Interlocked.CompareExchange(ref state, StateCancelled, StateQueued) == StateQueued)
+                // A shutdown cancellation may have won the CAS without signaling the task yet.
+                int prior = Interlocked.CompareExchange(ref state, StateCancelled, StateQueued);
+                if (prior == StateQueued) UnlinkCancelled(node);
+                if (prior != StateRunning && prior != StateCompleted)
                 {
                     return new DispatchOutcome<T>
                     {
@@ -336,6 +377,14 @@ namespace ChronoArkGameBridge
             }
 
             return new DispatchOutcome<T> { Kind = DispatchResultKind.TimedOutWhileRunning };
+        }
+
+        private void UnlinkCancelled(LinkedListNode<WorkItem> node)
+        {
+            lock (queueGate)
+            {
+                if (node.List != null) node.List.Remove(node);
+            }
         }
     }
 }

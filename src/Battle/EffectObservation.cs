@@ -1,9 +1,30 @@
 using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using GameDataEditor;
 
 namespace ChronoArkGameBridge
 {
     internal sealed partial class CommandExecutor
     {
+        // This is only a shape check on the native resolver's return value. The
+        // observer also requires the exact list to reach the bound skill effect.
+        internal static bool IsResolvedSingleTarget(BattleSystem battle, string type, BattleChar selected,
+            List<BattleChar> targets)
+        {
+            if (ReferenceEquals(battle, null) || ReferenceEquals(selected, null) ||
+                !ReferenceEquals(selected.BattleInfo, battle) || targets == null || targets.Count != 1 ||
+                ReferenceEquals(targets[0], null) || !ReferenceEquals(targets[0].BattleInfo, battle)) return false;
+            if (type == GDEItemKeys.s_targettype_random_enemy)
+                return selected is BattleEnemy && targets[0] is BattleEnemy;
+            // In particular, enemy_PlusRandom must always retain its primary target.
+            if (!ReferenceEquals(selected, targets[0])) return false;
+            if (type == GDEItemKeys.s_targettype_enemy) return selected is BattleEnemy;
+            if (type == GDEItemKeys.s_targettype_ally || type == GDEItemKeys.s_targettype_otherally ||
+                type == GDEItemKeys.s_targettype_deathally) return selected is BattleAlly;
+            return type == GDEItemKeys.s_targettype_all_onetarget;
+        }
+
         internal static bool HasNewCardCast(CastingSkill[] prior, System.Collections.Generic.List<CastingSkill> casts,
             Skill skill, BattleChar target, Skill handTarget = null)
         {
@@ -285,13 +306,17 @@ namespace ChronoArkGameBridge
             int beforeUsed = before.turnActions.turnUseWaitNum;
             int afterUsed = after.turnActions.turnUseWaitNum;
 
-            if ((beforeWait > 0 && afterWait < beforeWait) || (afterUsed > beforeUsed))
+            bool paid = beforeWait <= 0 && afterWait == beforeWait && afterUsed == beforeUsed + 1 &&
+                before.mana != null && after.mana != null && before.mana.current >= 1 &&
+                after.mana.current == before.mana.current - 1;
+            if (paid || beforeWait > 0 && (afterWait < beforeWait || afterUsed > beforeUsed))
             {
                 return new EffectObservation
                 {
                     Kind = EffectObservationKind.Confirmed,
                     EvidenceType = "WAIT_TURN_USED",
                     Summary = "wait=" + beforeWait + "->" + afterWait + " used=" + beforeUsed + "->" + afterUsed
+                        + (paid ? " AP=" + before.mana.current + "->" + after.mana.current : "")
                 };
             }
 
@@ -335,13 +360,26 @@ namespace ChronoArkGameBridge
                 return new EffectObservation { Kind = EffectObservationKind.Indeterminate, IndeterminateReason = "BATTLE_ENDED_BEFORE_CONFIRMATION", ErrorCode = "BATTLE_ENDED_BEFORE_CONFIRMATION" };
             }
 
-            if (!BattleTerminalSettlement.SameEncounterLater(before, after) || !before.inBattle || before.battleEnded)
+            if (!BattleTerminalSettlement.SameEncounterLater(before, after) || !before.inBattle || before.battleEnded ||
+                request == null || request.commandType != "use_fixed_ability" ||
+                (!string.IsNullOrEmpty(request.expectedBattleId) && request.expectedBattleId != before.battleId))
                 return new EffectObservation { Kind = EffectObservationKind.Indeterminate,
                     IndeterminateReason = "FIXED_ABILITY_BINDING_CHANGED", ErrorCode = "EFFECT_INDETERMINATE" };
-            string actorId = request != null && request.payload != null ? request.payload.actorId : null;
+            string actorId = request.payload != null ? request.payload.actorId : null;
             ActorDto bActor = FindActor(before.allies, actorId);
+            if (bActor == null || bActor.fixedAbility == null ||
+                (string.IsNullOrEmpty(bActor.fixedAbility.skillKey) && string.IsNullOrEmpty(bActor.fixedAbility.name)))
+                return new EffectObservation { Kind = EffectObservationKind.Indeterminate,
+                    IndeterminateReason = "FIXED_ABILITY_DATA_MISSING", ErrorCode = "EFFECT_INDETERMINATE" };
+
+            // The lease matched the command and native skill before execution. Its button may
+            // disappear or be rebound while the effect is resolving.
+            if (boundSkillUsed)
+                return new EffectObservation { Kind = EffectObservationKind.Confirmed,
+                    EvidenceType = "FIXED_ABILITY_USED", Summary = "fixedAbility=" + actorId + " nativeWitness=BOUND_SKILL_USED" };
+
             ActorDto aActor = FindActor(after.allies, actorId);
-            if (bActor == null || aActor == null || bActor.fixedAbility == null || aActor.fixedAbility == null)
+            if (aActor == null || aActor.fixedAbility == null)
             {
                 return new EffectObservation
                 {
@@ -356,7 +394,7 @@ namespace ChronoArkGameBridge
             // The native button can regenerate its per-instance key after use.
             bool sameAbility = before.turn.HasValue && before.turn == after.turn &&
                 !string.IsNullOrEmpty(bActor.fixedAbility.name) && bActor.fixedAbility.name == aActor.fixedAbility.name;
-            if (boundSkillUsed || (sameAbility && (usedChanged || cdChanged)))
+            if (sameAbility && (usedChanged || cdChanged))
             {
                 int bAp = before.mana != null ? before.mana.current : -1;
                 int aAp = after.mana != null ? after.mana.current : -1;
@@ -366,7 +404,6 @@ namespace ChronoArkGameBridge
                     EvidenceType = "FIXED_ABILITY_USED",
                     Summary = "fixedAbility=" + actorId + " ap=" + bAp + "->" + aAp
                         + " used=" + usedChanged + " cd=" + bActor.fixedAbility.cooldown + "->" + aActor.fixedAbility.cooldown
-                        + (boundSkillUsed ? " nativeWitness=BOUND_SKILL_USED" : "")
                 };
             }
 
@@ -411,10 +448,43 @@ namespace ChronoArkGameBridge
                 before == null;
         }
 
+        // Keep native references on the main thread, scoped to one trigger. Public hand IDs
+        // may change in either direction when masking changes, including on the target.
+        private readonly ConditionalWeakTable<TriggerOutcome, Func<ExchangeChange>> exchangeHands =
+            new ConditionalWeakTable<TriggerOutcome, Func<ExchangeChange>>();
+
+        internal struct ExchangeChange
+        {
+            internal bool removed, replacement;
+        }
+
+        internal void BindExchangeHand(TriggerOutcome trigger, BattleSystem battle, Skill target)
+        {
+            var team = battle.AllyTeam;
+            var generation = registry.Generation;
+            var prior = new HashSet<Skill>(team.Skills, BattleEntityRegistry.ReferenceEqualityComparer<Skill>.Instance);
+            exchangeHands.Add(trigger, () => ReferenceEquals(battle, BattleSystem.instance) &&
+                generation == registry.Generation && ReferenceEquals(team, battle.AllyTeam)
+                ? ReadExchangeHand(prior, target, team.Skills) : default(ExchangeChange));
+        }
+
+        private static ExchangeChange ReadExchangeHand(HashSet<Skill> prior, Skill target, List<Skill> current)
+        {
+            if (current == null || target == null || !prior.Contains(target)) return default(ExchangeChange);
+            bool replacement = false;
+            foreach (var skill in current)
+            {
+                if (skill == null || ReferenceEquals(skill, target)) return default(ExchangeChange);
+                if (!prior.Contains(skill)) replacement = true;
+            }
+            return new ExchangeChange { removed = true, replacement = replacement };
+        }
+
         internal static EffectObservation CheckExchangeCardObserved(
             CommandRequest request,
             GameStateSnapshot before,
             GameStateSnapshot after,
+            ExchangeChange change,
             bool cantDrawWitnessed = false,
             bool oracleModalWitnessed = false, bool requireReplacement = false)
         {
@@ -424,8 +494,8 @@ namespace ChronoArkGameBridge
                 return new EffectObservation { Kind = EffectObservationKind.Indeterminate, IndeterminateReason = "SNAPSHOT_MISSING", ErrorCode = "EFFECT_INDETERMINATE" };
             }
             int cardId = request != null && request.payload != null ? request.payload.cardInstanceId.GetValueOrDefault() : 0;
-            if (!after.inBattle || after.battleEnded || before.battleId != after.battleId ||
-                before.sessionId != after.sessionId || before.turn != after.turn ||
+            if (!before.inBattle || before.battleEnded || !after.inBattle || after.battleEnded ||
+                !BattleTerminalSettlement.SameEncounterLater(before, after) || before.turn != after.turn ||
                 cardId <= 0 || !before.hand.Exists(card => card != null && card.instanceId == cardId))
             {
                 return new EffectObservation { Kind = EffectObservationKind.Indeterminate, IndeterminateReason = "EXCHANGE_BASELINE_MISMATCH", ErrorCode = "EFFECT_INDETERMINATE" };
@@ -433,15 +503,12 @@ namespace ChronoArkGameBridge
 
             int beforeDisc = before.turnActions.discardCount;
             int afterDisc = after.turnActions.discardCount;
-            bool removed = !after.hand.Exists(card => card != null && card.instanceId == cardId);
             HandSwapCandidateDto swap = before.FindSwapCandidate(cardId);
             bool skipsReplacement = swap != null && swap.skipsReplacement;
             bool? publicDiscardOnly = swap != null ? swap.discardOnly : null;
-            bool replacementObserved = after.hand.Exists(card => card != null && card.instanceId > 0 &&
-                !before.hand.Exists(previous => previous != null && previous.instanceId == card.instanceId));
-            bool drawVerified = replacementObserved || oracleModalWitnessed ||
+            bool drawVerified = change.replacement || oracleModalWitnessed ||
                 !requireReplacement && (skipsReplacement || cantDrawWitnessed);
-            if (removed && beforeDisc > 0 && afterDisc == beforeDisc - 1 && drawVerified)
+            if (change.removed && beforeDisc > 0 && afterDisc == beforeDisc - 1 && drawVerified)
             {
                 return new EffectObservation
                 {
@@ -449,10 +516,10 @@ namespace ChronoArkGameBridge
                     EvidenceType = oracleModalWitnessed ? "EXCHANGE_CARD_ORACLE_CHOICE" : "EXCHANGE_CARD_VERIFIED",
                     Summary = "exchange cardId=" + cardId + " discard=" + beforeDisc + "->" + afterDisc +
                         (publicDiscardOnly.HasValue ? " discardOnly=" + publicDiscardOnly.Value : "") +
-                        " replacementObserved=" + replacementObserved
+                        " replacementObserved=" + change.replacement
                 };
             }
-            if (removed || beforeDisc != afterDisc || !string.Equals(before.stateHash, after.stateHash, StringComparison.Ordinal))
+            if (change.removed || beforeDisc != afterDisc || !string.Equals(before.stateHash, after.stateHash, StringComparison.Ordinal))
             {
                 return new EffectObservation { Kind = EffectObservationKind.Indeterminate, IndeterminateReason = "EXCHANGE_STATE_DRIFT", ErrorCode = "EFFECT_INDETERMINATE" };
             }

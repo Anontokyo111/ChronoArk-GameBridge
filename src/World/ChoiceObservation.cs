@@ -88,36 +88,34 @@ namespace ChronoArkGameBridge
             {
                 canCancel = WorldActionExecutor.CanCancelItemSelector(ui)
             };
+            List<RandomItemBtn> buttons;
+            try { buttons = CampAnvilActions.ResultButtons(ui); }
+            catch (Exception) { return dto; }
+            for (int index = 0; index < buttons.Count; index++)
+                ReadSelectItemOption(dto, buttons[index], index, PlayData.TSavedata);
+            return dto;
+        }
+
+        internal static void ReadSelectItemOption(SelectItemStateDto dto, RandomItemBtn button, int index, TempSaveData run)
+        {
             try
             {
-                List<RandomItemBtn> buttons = CampAnvilActions.ResultButtons(ui);
-                for (int index = 0; index < buttons.Count; index++)
+                var item = CampAnvilActions.ResultItem(button);
+                var row = ReadItem(item, "select_item", index, run);
+                if (row != null && (row.identified || row.identificationStatus == "UNIDENTIFIED"))
                 {
-                    RandomItemBtn btn = buttons[index];
-                    ItemBase item = CampAnvilActions.ResultItem(btn);
-                    if (item != null)
-                    {
-                        WorldItemDto w = ReadItem(item, "select_item", index, PlayData.TSavedata);
-                        if (w != null)
-                        {
-                            dto.items.Add(w);
-                            dto.itemInstances.Add(index, CampAnvilActions.Identity(item));
-                            continue;
-                        }
-                    }
-                    dto.items.Add(new WorldItemDto
-                    {
-                        index = index,
-                        name = btn.Name != null ? Clean(btn.Name.text) : ("Item " + index),
-                        itemType = "select_item",
-                        stackCount = 1,
-                        identified = true,
-                        identificationStatus = "IDENTIFIED"
-                    });
+                    dto.itemInstances.Add(index, CampAnvilActions.Identity(item));
+                    dto.items.Add(row);
+                    return;
                 }
             }
             catch (Exception) { }
-            return dto;
+
+            // A recycled button can retain a previous item's label. Keep the slot
+            // without publishing either its text or a selectable instance.
+            var unavailable = UnreadableItem("select_item", 1);
+            unavailable.index = index;
+            dto.items.Add(unavailable);
         }
 
         private static CampAnvilDto ReadCampAnvil(CampAnvilEvent ev, List<WorldItemDto> inventory)
@@ -153,14 +151,25 @@ namespace ChronoArkGameBridge
                     dto.options.Add(new FieldEventOptionDto
                     {
                         index = dto.options.Count,
-                        eventKey = btns[i].EventKey,
-                        name = btns[i].Name != null ? Clean(btns[i].Name.text) : btns[i].EventKey,
-                        description = btns[i].Desc != null ? Clean(btns[i].Desc.text) : null
+                        eventKey = null,
+                        name = PublicEventLabel(Clean(ReadRenderedText(btns[i].Name)), dto.options.Count),
+                        description = Clean(ReadRenderedText(btns[i].Desc))
                     });
                 }
             }
             catch (Exception) { }
             return dto;
+        }
+
+        internal static string PublicEventLabel(string text, int index)
+        {
+            return string.IsNullOrWhiteSpace(text) ? "Event " + (index + 1) : text;
+        }
+
+        internal static bool SelectionReady(Button button)
+        {
+            return button != null && button.isActiveAndEnabled && button.IsInteractable() &&
+                PopupGraphicVisible(button.targetGraphic);
         }
 
         private static SelectButtonsStateDto ReadSelectButtons(SelectButtons ui)
@@ -179,7 +188,7 @@ namespace ChronoArkGameBridge
                     {
                         index = dto.options.Count,
                         text = btns[i].Text != null ? Clean(btns[i].Text.text) : ("Button " + dto.options.Count),
-                        interactable = btns[i].mybtn == null || btns[i].mybtn.interactable
+                        interactable = SelectionReady(btns[i].mybtn)
                     });
                 }
             }
@@ -187,23 +196,31 @@ namespace ChronoArkGameBridge
             return dto;
         }
 
-        private static void PopulateSelectSkillActions(WorldSnapshotDto snap)
+        internal static bool CompleteSkillOptions(ModalSelectionDto modal)
         {
-            if (snap.selectSkill == null) return;
-            if (!snap.selectSkill.optionsComplete || snap.selectSkill.options.Count == 0)
+            return modal != null && modal.optionsComplete && modal.unreadableOptionCount == 0 &&
+                modal.options != null && modal.options.Count > 0 && modal.options.Count == modal.rawOptionCount;
+        }
+
+        internal static void PopulateSelectSkillActions(WorldSnapshotDto snap)
+        {
+            // ApplyDrawProtection publishes only the bound purchase candidates.
+            if (snap.writeProtection != null && snap.writeProtection.drawWriteBlocked) return;
+            if (!CompleteSkillOptions(snap.selectSkill))
             {
                 snap.decisionReadiness = "UNREADABLE_DECISION";
                 snap.unreadableDecisionReason = "SELECT_SKILL_OPTIONS_INCOMPLETE";
+                return;
             }
-            for (int i = 0; i < snap.selectSkill.options.Count; i++)
+            if (snap.selectSkill.enforcement == null &&
+                snap.selectSkill.options.Exists(opt => CampEnforceActions.TargetEffect(opt.worldSkill) != null))
             {
-                var opt = snap.selectSkill.options[i];
-                if (CampEnforceActions.TargetEffect(opt.worldSkill) != null && snap.selectSkill.enforcement == null)
-                {
-                    snap.decisionReadiness = "UNREADABLE_DECISION";
-                    snap.unreadableDecisionReason = "ENFORCEMENT_EFFECT_UNREADABLE";
-                    continue;
-                }
+                snap.decisionReadiness = "UNREADABLE_DECISION";
+                snap.unreadableDecisionReason = "ENFORCEMENT_EFFECT_UNREADABLE";
+                return;
+            }
+            foreach (var opt in snap.selectSkill.options)
+            {
                 snap.availableWorldActions.Add(MakeAction(
                     "world_select_skill",
                     opt.name ?? opt.key ?? ("Skill " + opt.optionIndex),
@@ -223,9 +240,14 @@ namespace ChronoArkGameBridge
             }
         }
 
-        private static void PopulateSelectItemActions(WorldSnapshotDto snap)
+        internal static void PopulateSelectItemActions(WorldSnapshotDto snap)
         {
             if (snap.selectItem == null) return;
+            if (snap.selectItem.items.Count == 0 || snap.selectItem.itemInstances.Count != snap.selectItem.items.Count)
+            {
+                snap.decisionReadiness = "UNREADABLE_DECISION";
+                snap.unreadableDecisionReason = "SELECT_ITEM_OPTIONS_INCOMPLETE";
+            }
             for (int i = 0; i < snap.selectItem.items.Count; i++)
             {
                 var item = snap.selectItem.items[i];
@@ -242,7 +264,7 @@ namespace ChronoArkGameBridge
             }
         }
 
-        private static void PopulateEnforceActions(WorldSnapshotDto snap)
+        private static void PopulateEnforceActions(WorldSnapshotDto snap, bool disableBack)
         {
             if (snap.enforce == null) return;
             for (int i = 0; i < snap.enforce.options.Count; i++)
@@ -255,7 +277,8 @@ namespace ChronoArkGameBridge
                     new Dictionary<string, object> { { "optionIndex", opt.index } },
                     !string.IsNullOrEmpty(opt.effectKey) && !string.IsNullOrEmpty(opt.description)));
             }
-            snap.availableWorldActions.Add(MakeAction("world_cancel_ui", "Cancel", "Close enforce UI"));
+            if (!disableBack)
+                snap.availableWorldActions.Add(MakeAction("world_cancel_ui", "Cancel", "Close enforce UI"));
         }
 
         private static void PopulateCampAnvilActions(WorldSnapshotDto snap)
@@ -273,12 +296,13 @@ namespace ChronoArkGameBridge
                     "Consume both staged materials and one anvil use"));
         }
 
-        private static void PopulateSelectButtonsActions(WorldSnapshotDto snap)
+        internal static void PopulateSelectButtonsActions(WorldSnapshotDto snap)
         {
             if (snap.selectButtons == null) return;
             for (int i = 0; i < snap.selectButtons.options.Count; i++)
             {
                 var opt = snap.selectButtons.options[i];
+                if (opt == null || !opt.interactable) continue;
                 snap.availableWorldActions.Add(MakeAction(
                     "select_button_click",
                     opt.text,

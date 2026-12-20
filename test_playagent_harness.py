@@ -10,6 +10,7 @@ from agent_observation import ObservationCache
 from bridge_client import GameBridgeClient
 from governance import SAFE_STOP_ERROR_CODES, ResultClassification, classify_command_result
 from playagent_eval import PlayAgentSession, replay_benchmark, summarize_episode
+from playagent_policy import parse_decision
 from playagent_telemetry import (
     DecisionStepRecord, EpisodeConfig, EpisodeRecorder, audit_boundary, read_episode, wire,
 )
@@ -199,6 +200,49 @@ class HarnessTest(unittest.TestCase):
                                                                       max_queries=1)
         self.assertEqual(report["termination"], "BUDGET_OR_STEP_LIMIT")
         self.client.inspect_tooltip.assert_not_called()
+
+    def test_hand_and_fixed_inspect_bind_visible_frame_and_mark_suffix_tokens(self):
+        snap = battle(3)
+        snap["state"].update(hand=[dict(instanceId=7, masked=False)],
+                             allies=[dict(id="a", fixedAbility=dict(skillKey="key", name="固定技能"))])
+        self.client.decision_snapshot.return_value = snap
+        self.client.inspect_tooltip.side_effect = [
+            (200, dict(text="伤害a&，恢复b&。", lines=["&heal_2 a&", "A &amp; B data& b&x a&= c&"])),
+            (200, dict(text="已解析")),
+        ]
+        policy = Mock(side_effect=[
+            parse_decision(wire(dict(tooltip=dict(scope="hand", cardInstanceId=7, stateHash="old")))),
+            parse_decision(wire(dict(tooltip=dict(scope="fixed", actorId="a", view="native")))),
+            dict(stop="COMPLETED"),
+        ])
+        report = PlayAgentSession(config(), self.log, self.client).run(policy, kind="battle")
+        self.assertEqual(report["termination"], "COMPLETED")
+        hand, fixed = self.client.inspect_tooltip.call_args_list
+        binding = dict(sessionId="s", battleId="b", stateHash="3")
+        self.assertEqual(hand.kwargs, dict(binding, scope="hand", cardInstanceId=7, view=None))
+        self.assertEqual(fixed.kwargs, dict(binding, scope="fixed", actorId="a", skillKey="key",
+                                            name="固定技能", view="native"))
+        first, second = policy.call_args.args[1]
+        self.assertEqual((first["inspect"], second["inspect"]), (hand.kwargs, fixed.kwargs))
+        self.assertTrue(first["tooltip"]["partial"])
+        self.assertEqual(first["tooltip"]["unresolvedTokens"], ["a&", "b&", "&heal_2"])
+        self.assertNotIn("partial", second["tooltip"])
+        self.client.submit_action.assert_not_called()
+
+    def test_hidden_or_unbound_battle_tooltip_never_sent(self):
+        snap = battle(3)
+        snap["state"].update(hand=[dict(instanceId=1, masked=False), dict(instanceId=2, masked=True)],
+                             allies=[dict(id="a", fixedAbility=dict(name="缺少绑定"))])
+        self.client.decision_snapshot.return_value = snap
+        targets = (dict(scope="hand", cardInstanceId=True), dict(scope="hand", cardInstanceId=2),
+                   dict(scope="fixed", actorId="a"), dict(scope="fixed", actorId="unknown"))
+        for i, target in enumerate(targets):
+            with self.subTest(target=target):
+                policy = Mock(return_value=dict(inspect=target))
+                session = PlayAgentSession(config(), self.root / f"tooltip-{i}.jsonl", self.client)
+                report = session.run(policy, kind="battle")
+                self.assertEqual(report["termination"], "AGENT_POLICY_MISTAKE")
+                self.client.inspect_tooltip.assert_not_called()
 
     def test_world_to_battle_refresh_and_partial_usage(self):
         self.client.world_snapshot.return_value = world()

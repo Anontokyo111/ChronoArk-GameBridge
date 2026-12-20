@@ -336,7 +336,8 @@ namespace ChronoArkGameBridge
             frame = EndgameAfter(snap, FieldReady(snap));
             if (frame == null || !frame.Ready || frame.Run == null || !(frame.Map is HexMap) || snap.overworld == null ||
                 !snap.overworld.mapReady || frame.MapKey == GameDataEditor.GDEItemKeys.Stage_Stage4_Camp ||
-                row == null || !row.identified || !EndgameSanctuaryActions.IsScroll(row.key)) return null;
+                row == null || !row.identified || !EndgameSanctuaryActions.IsScroll(row.key) ||
+                PadSelectsItem()) return null; // Scroll execution always enters PadUse2, including stale layouts.
             var field = FieldSystem.instance;
             var run = PlayData.TSavedata;
             var manager = PartyInventory.InvenM;

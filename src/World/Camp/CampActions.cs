@@ -74,8 +74,7 @@ namespace ChronoArkGameBridge
         {
             EventObject exit = ReadCampInteraction(snapshot);
             if (exit == null) return null;
-            var events = SaveManager.NowData.GameOptions.FastMode && exit.FastModeObject
-                ? exit.TargetEvent_FastMode : exit.TargetEvent;
+            var events = ReadCampEvent(exit);
             if (events == null) return null;
             for (int index = 0; index < events.GetPersistentEventCount(); index++)
             {
@@ -90,9 +89,10 @@ namespace ChronoArkGameBridge
 
         private static bool QueuedRecruitJoined(Camp camp)
         {
-            if (camp.NewParty == null) return true;
             TempSaveData run = PlayData.TSavedata;
-            return camp.PartyAdded && run != null && run.Party != null &&
+            if (!CampPartyReady(run)) return false;
+            if (camp.NewParty == null) return true;
+            return camp.PartyAdded &&
                 run.Party.Count(member => member != null && member.KeyData == camp.NewParty.Key) == 1;
         }
 
@@ -271,7 +271,9 @@ namespace ChronoArkGameBridge
 
         private static UnityEngine.Events.UnityEvent ReadCampEvent(EventObject target)
         {
-            return SaveManager.NowData != null && SaveManager.NowData.GameOptions.FastMode && target.FastModeObject
+            var save = WorldStateReader.CurrentSaveData();
+            if (target == null || save == null) return null;
+            return save.GameOptions.FastMode && target.FastModeObject
                 ? target.TargetEvent_FastMode : target.TargetEvent;
         }
 
@@ -443,32 +445,64 @@ namespace ChronoArkGameBridge
                 !string.IsNullOrEmpty(expectedUnlockItem) && visibleUnlockItem() == expectedUnlockItem;
         }
 
+        // Only the native window can confirm runtime extension rules. Never rebuild the party here.
+        internal static bool HasEnforcementCandidate(IEnumerable<Character> party)
+        {
+            if (party == null) return false;
+            foreach (var member in party)
+            {
+                if (member == null || member.SkillDatas == null) continue;
+                foreach (var saved in member.SkillDatas)
+                {
+                    // Native equality also excludes a separate copy with the basic skill's seed.
+                    if (saved == null || (member.BasicSkill != null && saved == member.BasicSkill) || saved.SKillExtended != null) continue;
+                    var data = saved.SkillInfo;
+                    if (data == null || data.Category == null || string.IsNullOrEmpty(data.Category.Key) ||
+                        data.Category.Key == GDEItemKeys.SkillCategory_DefultSkill ||
+                        string.IsNullOrEmpty(data.KeyID) || data.KeyID == GDEItemKeys.Skill_S_SacrificeSkill ||
+                        data.User == "LucyCurse") continue;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        internal static bool MistUnlocked(NewSaveData save)
+        {
+            var keys = save == null ? null : save.unlockList.UnlockSpecialRuleKey;
+            return keys != null && keys.Contains("BloodyMistLV4");
+        }
+
+        internal static bool CampPartyReady(TempSaveData run)
+        {
+            return run != null && run.Party != null && run.Party.Count > 0 &&
+                run.Party.All(member => member != null && !string.IsNullOrEmpty(member.KeyData)) &&
+                (run.SpRule == null || run.SpRule.RuleChange != null);
+        }
+
         internal static bool CanUseFacility(CampUI ui, string kind)
         {
             Camp camp = ui != null ? ui.MainCampScript : null;
             TempSaveData run = PlayData.TSavedata;
-            if (camp == null || camp.Save == null || run == null || UIManager.GetIsdialogue) return false;
+            if (camp == null || camp.Save == null || !CampPartyReady(run) ||
+                UIManager.inst == null || UIManager.inst.TextDialogue == null || UIManager.inst.TextDialogue.IsUseing) return false;
             switch (kind)
             {
                 case "use_camp_item":
                 case "heal": return ButtonReady(ui.Button_UseCampItem);
                 case "recruit":
                     return ButtonReady(ui.Button_AddParty) && !camp.AddParty && !camp.PartyAdded &&
-                        run.Party != null && run.Party.Count < 4 && (run.StageNum == 1 || run.StageNum == 3) &&
+                        run.Party.Count < 4 && (run.StageNum == 1 || run.StageNum == 3) &&
                         (run.SpRule == null || !run.SpRule.RuleChange.CantNewPartymember) &&
                         PlayData.SpalcialRule != GDEItemKeys.SpecialRule_SR_Solo &&
                         PlayData.SpalcialRule != GDEItemKeys.SpecialRule_Story_AzarSolo;
                 case "enforce":
-                    return ButtonReady(ui.Button_Enforce) && !camp.Enforce && PlayData.Battleallys != null &&
-                        PlayData.Battleallys.Any(ally => ally != null && ally.Skills != null && ally.Skills.Any(skill =>
-                            skill != null && !skill.Enforce && !skill.Enforce_CantUse && !skill.Enforce_Weak &&
-                            skill.MySkill != null && skill.MySkill.Category != null &&
-                            skill.MySkill.Category.Key != GDEItemKeys.SkillCategory_DefultSkill));
+                    return ButtonReady(ui.Button_Enforce) && !camp.Enforce && HasEnforcementCandidate(run.Party);
                 case "anvil": return ButtonReady(ui.Button_Anvil) && run.AnvilCount > 0;
                 case "blood_mist":
                     return ButtonReady(ui.Button_BloodyMist) && !camp.BMist &&
                         (run.bMist == null || (run.StageNum != 5 && (run.bMist.Level != 3 ||
-                        SaveManager.NowData.unlockList.UnlockSpecialRuleKey.Contains("BloodyMistLV4"))));
+                        MistUnlocked(WorldStateReader.CurrentSaveData()))));
                 case "leave":
                     return ButtonReady(ui.Button_End) && !camp.CasualPartyAdd && (camp.CampEnd || camp.EnableCamp);
                 default: return false;
@@ -541,8 +575,8 @@ namespace ChronoArkGameBridge
 
         internal static string[] ReadPartyKeys(TempSaveData run)
         {
-            return run == null || run.Party == null ? null :
-                run.Party.Select(member => member != null ? member.KeyData : null).ToArray();
+            return run == null || run.Party == null || run.Party.Any(member => member == null) ? null :
+                run.Party.Select(member => member.KeyData).ToArray();
         }
 
         internal static bool PartyMatches(string[] expected, IEnumerable<string> actual)
@@ -926,7 +960,7 @@ namespace ChronoArkGameBridge
             WorldTriggerResult result = VerifyTransition(before, "EventObject.EventTrigger", "CAMP_NEXT_STAGE_ENTERED", "CAMP_EXIT_UNVERIFIED",
                 "IRREVERSIBLE", "DO_NOT_RETRY_SAME_INTENT", latest => ReferenceEquals(PlayData.TSavedata, run) &&
                     StageSystem.instance != null && !ReferenceEquals(StageSystem.instance.Map, sourceMap) &&
-                    CampExitFieldReady(before, latest) && CampActions.PartyMatches(party, latest.party.Select(member => member.key)),
+                    CampExitFieldReady(before, latest) && CampActions.PartyMatches(party, latest.party == null ? null : latest.party.Select(member => member == null ? null : member.key)),
                 new List<string> { "left_camp", "arrived_on_new_field", "party_preserved" });
             var verify = result.customSettleEvaluator;
             result.customSettleEvaluator = (latest, deadline) =>
@@ -1040,11 +1074,12 @@ namespace ChronoArkGameBridge
             bool requiresEndCoroutine = !camp.CampEnd;
             bool recruitPending = camp.NewParty != null && !camp.PartyAdded;
             string recruitKey = recruitPending ? camp.NewParty.Key : null;
-            int maxMembers = run.NowMaxMemberNum;
-            if (party == null || !CampActions.PartyMatches(party, before.party.Select(member => member.key)) ||
+            if (party == null || before.party == null || before.party.Any(member => member == null) ||
+                !CampActions.PartyMatches(party, before.party.Select(member => member.key)) ||
                 (recruitPending && (string.IsNullOrEmpty(recruitKey) || party.Contains(recruitKey))))
                 return WorldTriggerResult.Reject(409, "CAMP_EXIT_PARTY_UNAVAILABLE", "The party state cannot verify this camp exit.", before);
 
+            int maxMembers = run.NowMaxMemberNum;
             string stageKey = before.overworld != null ? before.overworld.stageKey : null;
             // CampUI.InputKeyAction dispatches Escape to HealButton, which runs the native exit coroutine.
             // NewPartyadd can leave the new member's PassiveUnlock open after the field is restored.
@@ -1067,7 +1102,7 @@ namespace ChronoArkGameBridge
                     if (!recruitPending) return CampActions.PartyMatches(party, after);
                     return camp.PartyAdded && run.NowMaxMemberNum == maxMembers + 1 &&
                         CampActions.RecruitAdded(party, after, recruitKey) &&
-                        CampActions.RecruitAdded(party, latest.party.Select(member => member.key), recruitKey);
+                        CampActions.RecruitAdded(party, latest.party == null ? null : latest.party.Select(member => member == null ? null : member.key), recruitKey);
                 }, facts);
             result.settleThroughRequestTimeout = true;
             return result;

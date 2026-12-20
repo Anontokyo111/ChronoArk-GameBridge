@@ -65,6 +65,25 @@ namespace ChronoArkGameBridge
             }
         }
 
+        internal static bool PopupGraphicVisible(bool active, bool canvasActive, bool culled, float alpha)
+        {
+            return active && canvasActive && !culled && alpha > 0.01f;
+        }
+
+        private static bool PopupGraphicVisible(Graphic graphic)
+        {
+            if (graphic == null) return false;
+            var renderer = graphic.canvasRenderer;
+            return PopupGraphicVisible(EndgameTrueEndingActions.VisibleUi(graphic),
+                graphic.canvas != null && graphic.canvas.isActiveAndEnabled, renderer.cull,
+                graphic.color.a * renderer.GetAlpha() * renderer.GetInheritedAlpha());
+        }
+
+        internal static string OptionLabel(string text, int index)
+        {
+            return string.IsNullOrWhiteSpace(text) ? "Option " + (index + 1) : text;
+        }
+
         internal static List<Skill> ReadWorldSkillOptions(SelectSkillList selector)
         {
             if (selector == null || selector.Align == null) return null;
@@ -77,7 +96,14 @@ namespace ChronoArkGameBridge
                 var row = align.GetChild(i).GetComponent<SkillButtonMain>();
                 if (row == null) continue;
                 var button = row.SkillbuttonBig;
-                var skill = button != null ? button.Myskill : null;
+                // Preserve the sibling slot without exposing hidden skills or shifting later indices.
+                if (!EndgameTrueEndingActions.VisibleUi(row) || !EndgameTrueEndingActions.VisibleUi(button) ||
+                    !PopupGraphicVisible(button.Name) || string.IsNullOrWhiteSpace(Clean(button.Name.text)))
+                {
+                    skills.Add(null);
+                    continue;
+                }
+                var skill = button.Myskill;
                 skills.Add(skill != null && ReferenceEquals(skill.MyButton, button) ? skill : null);
             }
             return skills;
@@ -105,6 +131,22 @@ namespace ChronoArkGameBridge
             }
         }
 
+        internal static UnlockWindow ForegroundUnlock()
+        {
+            var unlock = UIManager.NowActiveUI as UnlockWindow;
+            return unlock != null && IsVisibleEventOutcomeWindow(unlock) ? unlock : null;
+        }
+
+        internal static bool GiftContends(GiftItemWindow gift)
+        {
+            return gift != null && GiftItemActions.OwnsOrContendsForInput(gift);
+        }
+
+        internal static bool BattleUnlockOwnsInput(bool inBattle, UI verifiedPopup, bool giftContends)
+        {
+            return inBattle && verifiedPopup is UnlockWindow && !giftContends;
+        }
+
         internal static UI ResolveActivePopupRoot()
         {
             UI current = UIManager.NowActiveUI;
@@ -112,7 +154,8 @@ namespace ChronoArkGameBridge
             {
                 current = null;
             }
-            if (current is UI_EnforceComplete || current is UnlockWindow)
+            if (current is UnlockWindow) return ForegroundUnlock();
+            if (current is UI_EnforceComplete)
                 return IsVisibleEventOutcomeWindow(current) ? current : null;
             return SelectPopupRoot(
                 (UI)(current as PassiveUnlock ?? FindActive<PassiveUnlock>()),
@@ -225,6 +268,14 @@ namespace ChronoArkGameBridge
                     "ui_click_button", button.text, "Click button inside " + snap.activeUiType,
                     new Dictionary<string, object> { { "optionIndex", button.index } }));
             }
+            if (popup is UI_Camp || ReferenceEquals(popup, UIManager.NowActiveUI))
+                PublishPopupCancel(snap, popup.GetType(), popup.DisableBack);
+        }
+
+        internal static void PublishPopupCancel(WorldSnapshotDto snap, Type type, bool disableBack)
+        {
+            // These confirmations have their own instance-bound native handlers.
+            if (disableBack && type != typeof(UnlockWindow) && type != typeof(UI_EnforceComplete)) return;
             snap.availableWorldActions.Add(MakeAction("world_cancel_ui", "Dismiss Popup", "Dismiss " + snap.activeUiType));
         }
 
@@ -253,8 +304,13 @@ namespace ChronoArkGameBridge
                 for (int i = 0; i < btns.Length; i++)
                 {
                     Button b = btns[i];
-                    if (b == null || !b.gameObject.activeInHierarchy || !b.interactable) continue;
-                    result.Add(b);
+                    if (!EndgameTrueEndingActions.VisibleUi(b) || !b.IsInteractable()) continue;
+                    foreach (var graphic in b.GetComponentsInChildren<Graphic>(false))
+                    {
+                        if (!PopupGraphicVisible(graphic)) continue;
+                        result.Add(b);
+                        break;
+                    }
                 }
             }
             catch (Exception) { }
@@ -271,20 +327,18 @@ namespace ChronoArkGameBridge
                 string label = null;
                 try
                 {
-                    TMP_Text tmp = b.GetComponentInChildren<TMP_Text>(false);
-                    if (tmp != null && !string.IsNullOrEmpty(tmp.text)) label = Clean(tmp.text);
-                    if (string.IsNullOrEmpty(label))
+                    foreach (var graphic in b.GetComponentsInChildren<Graphic>(false))
                     {
-                        Text legacy = b.GetComponentInChildren<Text>(false);
-                        if (legacy != null && !string.IsNullOrEmpty(legacy.text)) label = Clean(legacy.text);
+                        if (!PopupGraphicVisible(graphic)) continue;
+                        label = Clean(ReadRenderedText(graphic));
+                        if (!string.IsNullOrWhiteSpace(label)) break;
                     }
                 }
                 catch (Exception) { }
-                if (string.IsNullOrEmpty(label)) label = b.gameObject.name;
                 list.Add(new SelectButtonOptionDto
                 {
                     index = i,
-                    text = label,
+                    text = OptionLabel(label, i),
                     interactable = true
                 });
             }

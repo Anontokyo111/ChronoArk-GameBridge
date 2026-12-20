@@ -17,6 +17,10 @@ ALLOWED_DETERMINED_OUTCOMES: Set[str] = {
 }
 
 
+def _native_count(value):
+    return type(value) is int and 0 <= value < 2**31
+
+
 def _party_mp_outcome(fields: Any) -> Optional[str]:
     """Validate same-dispatch native evidence against the C# completion rule."""
     if not isinstance(fields, dict):
@@ -27,9 +31,7 @@ def _party_mp_outcome(fields: Any) -> Optional[str]:
     for sample in (before, after):
         if not isinstance(sample, dict):
             return None
-        if any(type(sample.get(key)) is not int for key in ("soulstones", "upgradeCount", "effectiveAp")):
-            return None
-        if sample["soulstones"] < 0 or sample["upgradeCount"] < 0:
+        if not all(_native_count(sample.get(key)) for key in ("soulstones", "upgradeCount", "effectiveAp")):
             return None
     if type(cost) is not int or not 0 <= cost <= before["soulstones"] or before["upgradeCount"] >= 5:
         return None
@@ -108,9 +110,7 @@ class CommandOutcomeEvidence:
             expected_cost = self.evidence_fields.get("expectedCost")
             if type(item_delivered) is not bool:
                 return False
-            if type(gold_delta) is not int or gold_delta < 0:
-                return False
-            if type(expected_cost) is not int or expected_cost < 0:
+            if not _native_count(gold_delta) or not _native_count(expected_cost):
                 return False
             if outcome == "CONFIRMED_NOT_APPLIED":
                 # Zero side effects only: gold deducted without delivery is a PARTIAL EFFECT, NEVER NOT_APPLIED!
@@ -132,10 +132,8 @@ class CommandOutcomeEvidence:
 
         if ctype == "equip_inventory_item":
             # Must explicitly record equip/inventory slot inspection or strict defectContained=True!
-            has_slot_check = (
-                "equipSlotObserved" in self.evidence_fields
-                and "inventorySlotObserved" in self.evidence_fields
-            )
+            has_slot_check = all(isinstance(self.evidence_fields.get(k), str) and self.evidence_fields[k].strip()
+                                 for k in ("equipSlotObserved", "inventorySlotObserved"))
             if outcome == "CONFIRMED_DEFECT_CONTAINED":
                 return defect_contained is True
             if outcome in ("CONFIRMED_APPLIED", "CONFIRMED_NOT_APPLIED"):
@@ -163,7 +161,7 @@ class CommandOutcomeEvidence:
             if type(container_readable) is not bool:
                 return False
             for val in (expected_gold, actual_gold, expected_soul, actual_soul):
-                if type(val) is not int or val < 0:
+                if not _native_count(val):
                     return False
             if not self._is_valid_item_stack_map(expected_items):
                 return False
@@ -331,7 +329,7 @@ class CommandOutcomeEvidence:
                 if type(bval) is not bool:
                     return False
             for ival in (count_before, count_after):
-                if type(ival) is not int or ival < 0:
+                if not _native_count(ival):
                     return False
 
             expected_selected_after = not selected_before
@@ -368,7 +366,7 @@ class CommandOutcomeEvidence:
         for k, v in obj.items():
             if type(k) is not str or not k.strip():
                 return False
-            if type(v) is not int or v < 0:
+            if not _native_count(v):
                 return False
         return True
 
@@ -405,13 +403,13 @@ class ReconciliationReport:
             return False
         if type(self.observed_state_version) is not str or not self.observed_state_version.strip():
             return False
-        if ":" not in self.observed_state_version:
+        parts = self.observed_state_version.split(":")
+        if len(parts) != 3:
             return False
-        sv_parts = self.observed_state_version.split(":")
-        if len(sv_parts) >= 3:
-            sv_hash = sv_parts[-1].strip()
-            if not sv_hash or sv_hash.lower() == "hash_err":
-                return False
+        _, seq, state_hash = parts
+        if (not seq.isascii() or not seq.isdecimal() or len(seq) > 19 or int(seq) >= 2**63
+                or not state_hash.strip() or state_hash.strip().lower() == "hash_err"):
+            return False
         if type(self.recorded_result_checked) is not bool or self.recorded_result_checked is not True:
             return False
         if type(self.prior_effect_determined) is not bool or self.prior_effect_determined is not True:

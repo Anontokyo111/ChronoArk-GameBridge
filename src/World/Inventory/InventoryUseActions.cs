@@ -30,9 +30,50 @@ namespace ChronoArkGameBridge
                     (!(owner is UI) || !((UI)owner).Destoryed)));
         }
 
-        internal static bool CanInvokeFieldItem(bool book, bool padSelector, Func<bool> activeOwner)
+        internal enum FieldInput { Inventory, StaleSelector, Blocked }
+        internal enum FieldRoute { Blocked, Pad, Book, Recovery }
+
+        internal static FieldInput ReadFieldInput()
         {
-            return !padSelector || (book && !activeOwner());
+            if (!PadSelectsItem()) return FieldInput.Inventory;
+            return ActiveItemSelector() ? FieldInput.Blocked : FieldInput.StaleSelector;
+        }
+
+        internal static FieldRoute FieldItemRoute(FieldInput input, bool book, bool recovery, bool bound)
+        {
+            if (input == FieldInput.Blocked) return FieldRoute.Blocked;
+            if (book) return bound ? FieldRoute.Book : FieldRoute.Blocked;
+            if (input == FieldInput.Inventory) return FieldRoute.Pad;
+            return recovery && bound ? FieldRoute.Recovery : FieldRoute.Blocked;
+        }
+
+        internal static FieldRoute FieldItemRoute(FieldInput input, ItemObject control, ItemBase item,
+            int index, bool requiresTarget)
+        {
+            if (control == null) return FieldRoute.Blocked;
+            bool book = !requiresTarget && IsConsumableSkillBook(MapConsumeScript(item));
+            bool recovery = requiresTarget && input == FieldInput.StaleSelector &&
+                ((item is Item_Consume && item.Active && item.itemkey == GDEItemKeys.Item_Consume_Bread) ||
+                 (item is Item_Potions && item.itemkey == GDEItemKeys.Item_Potions_Potion_heal));
+            var ui = UIManager.NowActiveUI;
+            bool bound = ReferenceEquals(control.MyManager, PartyInventory.InvenM) &&
+                control.MySlot != null && control.MySlot.Number == index &&
+                (ui == null || !ui.isActiveAndEnabled || ui.Destoryed);
+            return FieldItemRoute(input, book, recovery, bound);
+        }
+
+        // PadUse2 IL_0394..03c4. A deferred use binds the item for native target selection.
+        internal static void InvokeFieldRecovery(bool healPotion, Func<bool> use, Action settle, Action bind)
+        {
+            // Unlike bread, the field potion binds first and ignores the return value (IL_0498..04b3).
+            if (healPotion)
+            {
+                bind();
+                use();
+                return;
+            }
+            if (use()) settle();
+            else bind();
         }
 
         internal static void InvokeFieldBook(Func<bool> use, Action settle, ref string detail)
@@ -130,28 +171,34 @@ namespace ChronoArkGameBridge
             int usesBefore = target != null ? CountMapItemUses(save, item) : 0;
             string detail = "itemIndex=" + itemIndex + (requiresTarget ? "; charIndex=" + charIndex : "");
 
-            bool book = !requiresTarget && opensSkillChooser && IsConsumableSkillBook(MapConsumeScript(item));
-            bool padOwner = PadSelectsItem();
-            detail += "; ITEM_CONTROL_BOUND; PAD_INPUT_OWNER=" + (padOwner ? "selector" : "inventory");
-            if (!CanInvokeFieldItem(book, padOwner, ActiveItemSelector))
+            FieldInput input = ReadFieldInput();
+            FieldRoute route = FieldItemRoute(input, itemControl, item, itemIndex, requiresTarget);
+            detail += "; ITEM_CONTROL_BOUND; PAD_INPUT_OWNER=" + (input == FieldInput.Inventory ? "inventory" : "selector")
+                + "; FIELD_INPUT=" + input + "; FIELD_ROUTE=" + route;
+            if (route == FieldRoute.Blocked)
             {
+                if (input == FieldInput.Inventory)
+                    return WorldTriggerResult.Reject(409, "ITEM_CONTROL_UNAVAILABLE", "Book input is not bound.", before);
                 var blocked = WorldTriggerResult.Reject(409, "PAD_INPUT_OWNER", "An item selector owns input.", before);
                 blocked.detail = detail;
                 return blocked;
             }
             try
             {
-                if (book)
+                if (route == FieldRoute.Book)
                 {
-                    if (!ReferenceEquals(itemControl.MyManager, manager) || itemControl.MySlot == null ||
-                        itemControl.MySlot.Number != itemIndex || (UIManager.NowActiveUI != null &&
-                            UIManager.NowActiveUI.isActiveAndEnabled && !UIManager.NowActiveUI.Destoryed))
-                    {
-                        var blocked = WorldTriggerResult.Reject(409, "ITEM_CONTROL_UNAVAILABLE", "Book input is not bound.", before);
-                        blocked.detail = detail + "; BOOK_INPUT_BLOCKED";
-                        return blocked;
-                    }
                     InvokeFieldBook(item.Use, () => manager.UseItem(manager, itemIndex), ref detail);
+                }
+                else if (route == FieldRoute.Recovery)
+                {
+                    // Preserve the potion discovery side effect at IL_0000..0055.
+                    if (item is Item_Potions)
+                    {
+                        var found = SaveManager.NowData.unlockList.FoundConsumable;
+                        if (!found.Contains(item.itemkey)) found.Add(item.itemkey);
+                    }
+                    InvokeFieldRecovery(item is Item_Potions && !item.Active, item.Use, () => manager.UseItem(manager, itemIndex),
+                        () => field.UseingItemObject = item);
                 }
                 else
                 {
@@ -507,7 +554,8 @@ namespace ChronoArkGameBridge
         internal static bool CanStartMapInventoryUse(FieldSystem field)
         {
             return field != null && !field.BattleStartFlag && !field.DelayWait && BattleSystem.instance == null &&
-                UIManager.inst != null && !UIManager.GetIsdialogue && UIManager.WaitUi.Count == 0 &&
+                UIManager.inst != null && UIManager.inst.TextDialogue != null && !UIManager.inst.TextDialogue.IsUseing &&
+                UIManager.WaitUi != null && UIManager.WaitUi.Count == 0 &&
                 !field.TargetSelecting && !field.FieldTarget && field.ClickDelegate == null;
         }
 
@@ -572,18 +620,20 @@ namespace ChronoArkGameBridge
                     if (SaveBinding.Capture() == null || WorldStateReader.FindActive<GiftItemWindow>() != null) return false;
                     break;
                 case "SkillLock":
-                    if (run == null || !(run.SpRule is SR_AllRandom)) return false;
+                    if (run == null || !LockRuleReady(run.SpRule as SR_AllRandom)) return false;
                     break;
                 case "Celestial":
                     if (run == null || run.Party == null || run.Party.Count < 2 ||
-                        !run.Party.Any(HasNonDefaultMapSkill)) return false;
+                        !run.Party.All(MapSkillsReady) || !run.Party.Any(HasNonDefaultMapSkill)) return false;
                     break;
                 case "SkillBookCharacter_Rare":
-                    if (run == null || run.Party == null || !run.Party.Any(character => character != null &&
-                        (run.SpRule != null && run.SpRule.RuleChange.CharacterRareSkillInfinityGet ||
-                            character.SkillDatas != null && !character.SkillDatas.Any(skill => skill.SkillInfo.Rare) &&
-                            character.BasicSkill != null && !character.BasicSkill.SkillInfo.Rare) &&
-                        PlayData.GetMySkills(character.KeyData, Rare: true).Count > 0)) return false;
+                    if (run == null || run.Party == null || !run.Party.All(MapSkillsReady) ||
+                        (run.SpRule != null && run.SpRule.RuleChange == null)) return false;
+                    bool unlimited = run.SpRule != null && run.SpRule.RuleChange.CharacterRareSkillInfinityGet;
+                    if (!run.Party.Any(character =>
+                        (unlimited || (!character.SkillDatas.Any(skill => skill.SkillInfo.Rare) &&
+                            !character.BasicSkill.SkillInfo.Rare)) &&
+                        HasRareBookChoice(character))) return false;
                     break;
             }
 
@@ -601,25 +651,53 @@ namespace ChronoArkGameBridge
             switch (MapConsumeScript(consume))
             {
                 case "SkillBookSuport":
+                    if (!MapSkillsReady(target)) return false;
                     var data = target.GetData;
-                    return data != null && data.Role != null && data.Role.Key == GameDataEditor.GDEItemKeys.CharRole_Role_Support &&
-                        PlayData.GetCharacterSkillNoOverLap(target, Rare: false).Count > 0;
+                    if (data == null || data.Role == null || data.Role.Key != GDEItemKeys.CharRole_Role_Support) return false;
+                    var choices = PlayData.GetCharacterSkillNoOverLap(target, Rare: false);
+                    return choices != null && choices.Count > 0;
                 case "SkillLock":
-                    var rule = PlayData.TSavedata.SpRule as SR_AllRandom;
-                    return rule != null && rule.SaveSkill != null && target.SkillDatas != null &&
+                    var run = PlayData.TSavedata;
+                    var rule = run == null ? null : run.SpRule as SR_AllRandom;
+                    return LockRuleReady(rule) && MapSkillsReady(target) &&
                         target.SkillDatas.Any(skill => !ReferenceEquals(skill, target.BasicSkill) &&
                             skill.SkillInfo.Category.Key != GameDataEditor.GDEItemKeys.SkillCategory_DefultSkill && !rule.IsExistSkill(skill));
                 case "Ilya_PassiveConsume":
-                    return target.KeyData != GameDataEditor.GDEItemKeys.Character_Ilya &&
-                        !PlayData.TSavedata.IlyaPassive.Contains(target.KeyData) && HasNonDefaultMapSkill(target);
+                    var save = PlayData.TSavedata;
+                    return save != null && save.IlyaPassive != null && target.KeyData != GDEItemKeys.Character_Ilya &&
+                        !save.IlyaPassive.Contains(target.KeyData) && HasNonDefaultMapSkill(target);
                 default:
                     return true;
             }
         }
 
-        private static bool HasNonDefaultMapSkill(Character target)
+        private static bool HasRareBookChoice(Character character)
         {
-            return target != null && target.SkillDatas != null && target.SkillDatas.Any(skill =>
+            var choices = PlayData.GetMySkills(character.KeyData, Rare: true);
+            return choices != null && choices.Count > 0;
+        }
+
+        private static bool MapSkillReady(CharInfoSkillData skill)
+        {
+            var data = skill == null ? null : skill.SkillInfo;
+            return data != null && data.Category != null && !string.IsNullOrEmpty(data.Category.Key) &&
+                !string.IsNullOrEmpty(data.KeyID);
+        }
+
+        internal static bool LockRuleReady(SR_AllRandom rule)
+        {
+            return rule != null && rule.SaveSkill != null && rule.SaveSkill.All(MapSkillReady);
+        }
+
+        internal static bool MapSkillsReady(Character target)
+        {
+            return target != null && !string.IsNullOrEmpty(target.KeyData) && MapSkillReady(target.BasicSkill) &&
+                target.SkillDatas != null && target.SkillDatas.All(MapSkillReady);
+        }
+
+        internal static bool HasNonDefaultMapSkill(Character target)
+        {
+            return MapSkillsReady(target) && target.SkillDatas.Any(skill =>
                 !ReferenceEquals(skill, target.BasicSkill) &&
                 skill.SkillInfo.Category.Key != GameDataEditor.GDEItemKeys.SkillCategory_DefultSkill &&
                 skill.SkillInfo.KeyID != GameDataEditor.GDEItemKeys.Skill_S_SacrificeSkill);
@@ -627,8 +705,10 @@ namespace ChronoArkGameBridge
 
         internal static AllyWindow FindMapItemTarget(FieldSystem field, Character target)
         {
-            return field.PartyWindow != null
-                ? field.PartyWindow.Find(window => window != null && window.gameObject.activeInHierarchy && ReferenceEquals(window.Info, target))
+            if (field == null || target == null || field.FieldAllyAlign == null) return null;
+            var windows = field.PartyWindow;
+            return windows != null
+                ? windows.Find(window => window != null && window.gameObject.activeInHierarchy && ReferenceEquals(window.Info, target))
                 : null;
         }
 
@@ -738,33 +818,59 @@ namespace ChronoArkGameBridge
                 : CustomSettleDecision.Continue();
         }
 
+        // ShiftClick checks the active definition, the four necklace keys and the
+        // instance lock. InputInfo already bound Data, so do not construct a fresh
+        // item (GetItem also runs initialization and icon loading) while observing.
+        internal static bool CanDiscardInventoryItem(ItemBase item)
+        {
+            if (item == null || string.IsNullOrEmpty(item.itemkey) || item.StackCount <= 0 ||
+                item.itemkey == GDEItemKeys.Item_Active_LucysNecklace ||
+                item.itemkey == GDEItemKeys.Item_Active_LucysNecklace2 ||
+                item.itemkey == GDEItemKeys.Item_Active_LucysNecklace3 ||
+                item.itemkey == GDEItemKeys.Item_Active_LucysNecklace4) return false;
+            try
+            {
+                var active = item as Item_Active;
+                if (active != null || item.ItemTypeKey == GDESchemaKeys.Item_Active)
+                {
+                    if (active == null || active.Data == null || active.Data.Special || active.Data.Key != item.itemkey)
+                        return false;
+                }
+                return !item.UnChangeable;
+            }
+            catch (Exception) { return false; } // An unreadable lock cannot authorize permanent deletion.
+        }
+
         private WorldTriggerResult ExecDiscardInventoryItem(WorldSnapshotDto before, CommandPayload p)
         {
             if (!p.itemIndex.HasValue) return WorldTriggerResult.Reject(400, "MISSING_ITEM_INDEX", "payload.itemIndex is required.", before);
-            if (PartyInventory.InvenM == null || PartyInventory.InvenM.InventoryItems == null
-                || p.itemIndex.Value < 0 || p.itemIndex.Value >= PartyInventory.InvenM.InventoryItems.Count)
-            {
-                return WorldTriggerResult.Reject(400, "INVALID_ITEM_INDEX", "Inventory item index out of range.", before);
-            }
             var bag = PartyInventory.InvenM;
             var run = PlayData.TSavedata;
+            var slots = bag != null ? bag.InventoryItems : null;
             int index = p.itemIndex.Value;
-            var item = bag.InventoryItems[index];
+            if (slots == null || index < 0 || index >= slots.Count)
+                return WorldTriggerResult.Reject(400, "INVALID_ITEM_INDEX", "Inventory item index out of range.", before);
+            var item = slots[index];
             if (item == null || string.IsNullOrEmpty(item.itemkey) || item.StackCount <= 0)
                 return WorldTriggerResult.Reject(409, "EMPTY_INVENTORY_SLOT", "No readable item at the requested inventory slot.", before);
+            if (!CanDiscardInventoryItem(item) || slots.Count(slot => ReferenceEquals(slot, item)) != 1)
+                return WorldTriggerResult.Reject(409, "INVENTORY_ITEM_PROTECTED", "This item cannot be discarded.", before);
             string key = item.itemkey;
-            int quantity = item.StackCount;
+            int initialStack = item.StackCount;
             int total = BagQuantity(key, bag);
             string label = PublicItemLabel(before.inventory, index, key);
-            bag.DelItem(index);
-            return VerifyTransition(before, "Discard " + label + " from slot " + index, "INVENTORY_ITEM_DISCARDED",
+            bag.DelItem(item, 1);
+            return VerifyTransition(before, "Discard one " + label + " from slot " + index, "INVENTORY_ITEM_DISCARDED",
                 "INVENTORY_DISCARD_UNVERIFIED", "IRREVERSIBLE", "DO_NOT_RETRY_SAME_INTENT", latest =>
                     latest.sessionId == before.sessionId && ReferenceEquals(PlayData.TSavedata, run) &&
-                    bag != null && ReferenceEquals(PartyInventory.InvenM, bag) && bag.InventoryItems != null &&
-                    index < bag.InventoryItems.Count && DiscardObserved(bag.InventoryItems[index] == null,
-                        bag.InventoryItems.Exists(remaining => ReferenceEquals(remaining, item)),
-                        total, BagQuantity(key, bag), quantity),
-                new List<string> { "INVENTORY_ITEM_DISCARDED", "inventory_slot_emptied:" + index, "discarded:" + label + "x" + quantity });
+                    bag != null && ReferenceEquals(PartyInventory.InvenM, bag) &&
+                    ReferenceEquals(slots, bag.InventoryItems) && index < slots.Count &&
+                    (initialStack == 1
+                        ? DiscardObserved(slots[index] == null, slots.Exists(slot => ReferenceEquals(slot, item)), total, BagQuantity(key, bag), 1)
+                        : ReferenceEquals(slots[index], item) && item.itemkey == key &&
+                            item.StackCount == initialStack - 1 && BagQuantity(key, bag) == total - 1),
+                new List<string> { "INVENTORY_ITEM_DISCARDED", "discarded:" + label + "x1",
+                    (initialStack == 1 ? "inventory_slot_emptied:" : "inventory_stack_decremented:") + index });
         }
 
         internal static bool DiscardObserved(bool emptySlot, bool itemStillPresent, int initial, int current, int quantity)

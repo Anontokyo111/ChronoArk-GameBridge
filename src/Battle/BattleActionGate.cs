@@ -1,3 +1,5 @@
+using System;
+using System.Reflection;
 using UnityEngine;
 
 namespace ChronoArkGameBridge
@@ -15,14 +17,60 @@ namespace ChronoArkGameBridge
         internal const string ItemModalReason = "BATTLE_ITEM_CHOICE_OPEN";
         internal const string TutorialModalReason = "BATTLE_TUTORIAL_OPEN";
 
+        // BattleActWindow.On also drives the animator and calls WasteButton.Quit()
+        // on a closed turn. Only read the fields used by its return paths.
+        private static readonly FieldInfo windowOn = typeof(BattleActWindow).GetField("_On",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+
+        internal static bool? ReadActionWindow(BattleSystem battle)
+        {
+            if (battle == null || battle.ActWindow == null) return null;
+            var window = battle.ActWindow;
+            if (!ReferenceEquals(BattleSystem.instance, battle) || battle.EnemyCheck ||
+                battle.BattleEndBool || window.TurnEndFlag) return false;
+            return windowOn == null ? null : windowOn.GetValue(window) as bool?;
+        }
+
+        internal static bool? ReadDelayWait(BattleSystem battle)
+        {
+            // DelayWait also reads a private flag. Check every dependency before its short circuits.
+            var ui = UIManager.inst;
+            if (battle == null || battle.ActWindow == null || ui == null || ui.TextDialogue == null ||
+                battle.EffectDelays == null || battle.DialogueDelays == null ||
+                battle.EffectDelaysAfter == null || battle.BattleWaitList == null) return null;
+            return battle.DelayWait;
+        }
+
+        internal static bool PaidWaitAllowed(int count, int ap, bool hasLucyC)
+        {
+            return count <= 0 && ap >= 1 && !hasLucyC;
+        }
+
+        internal static bool CanPayForWait(BattleTeam team)
+        {
+            var run = PlayData.TSavedata;
+            return team != null && run != null && run.Party != null &&
+                PaidWaitAllowed(team.WaitCount, team.AP,
+                    run.Party.Exists(c => c == null || c.KeyData == GameDataEditor.GDEItemKeys.Character_LucyC));
+        }
+
         internal static bool IsBattleModalReason(ActionReadinessDto readiness)
         {
             return readiness != null && (readiness.reason == SkillModalReason ||
                 readiness.reason == DialogueModalReason || readiness.reason == TutorialModalReason || readiness.reason == ItemModalReason);
         }
+        private readonly Func<int> frameSource;
+        private int lastObservedFrame;
         private string lastObservedHash;
         private float stableSinceRealtime;
         private int stableFrameCount;
+
+        internal BattleActionGate() : this(() => Time.frameCount) { }
+
+        internal BattleActionGate(Func<int> frameSource)
+        {
+            this.frameSource = frameSource;
+        }
 
         internal void ResetStability()
         {
@@ -31,15 +79,12 @@ namespace ChronoArkGameBridge
             stableFrameCount = 0;
         }
 
-        internal ActionReadinessDto Evaluate(BattleSystem battle, GameStateSnapshot snapshot, int requiredStableMs, int requiredStableFrames)
+        internal ActionReadinessDto SampleStability(string hash, float now)
         {
-            var readiness = new ActionReadinessDto();
-
-            float now = Time.realtimeSinceStartup;
-            string hash = snapshot != null ? snapshot.stateHash : null;
+            int frame = frameSource();
             if (!string.IsNullOrEmpty(hash) && hash == lastObservedHash)
             {
-                stableFrameCount++;
+                if (frame != lastObservedFrame) stableFrameCount++;
             }
             else
             {
@@ -48,9 +93,17 @@ namespace ChronoArkGameBridge
                 stableFrameCount = 1;
             }
 
-            readiness.stableMs = (int)((now - stableSinceRealtime) * 1000f);
-            readiness.stableFrames = stableFrameCount;
+            lastObservedFrame = frame;
+            return new ActionReadinessDto
+            {
+                stableMs = (int)((now - stableSinceRealtime) * 1000f),
+                stableFrames = stableFrameCount
+            };
+        }
 
+        internal ActionReadinessDto Evaluate(BattleSystem battle, GameStateSnapshot snapshot, int requiredStableMs, int requiredStableFrames)
+        {
+            var readiness = SampleStability(snapshot != null ? snapshot.stateHash : null, Time.realtimeSinceStartup);
             if (battle == null || !battle.gameObject.activeInHierarchy)
             {
                 readiness.inBattle = false;
@@ -62,11 +115,10 @@ namespace ChronoArkGameBridge
             readiness.inBattle = !battle.BattleEndBool;
             readiness.targetSelecting = battle.TargetSelecting;
             readiness.paused = battle.isPause || battle.PauseManual;
-            readiness.actionWindow = battle.ActWindow == null ? (bool?)null : battle.ActWindow.On;
+            readiness.actionWindow = ReadActionWindow(battle);
 
             // World commands acknowledge this exact popup, including while BattleEndBool is false.
-            var unlock = UIManager.NowActiveUI as UnlockWindow;
-            if (readiness.inBattle && unlock != null && WorldStateReader.IsVisibleEventOutcomeWindow(unlock))
+            if (readiness.inBattle && WorldStateReader.ForegroundUnlock() != null)
             {
                 readiness.modalState = "CLOSED"; // No battle selection. The world popup owns input.
                 readiness.blockingUiOpen = true;
@@ -82,7 +134,13 @@ namespace ChronoArkGameBridge
             // FIX-03: Three-valued modal state (OPEN / CLOSED / UNKNOWN).
             // Never infer CLOSED solely from ButtonList == null or Count == 0; independently verify
             // whether any live non-destroyed SelectSkillList UI instance exists.
-            string modalState = EvaluateSelectSkillModalState();
+            string modalState = EvaluateSelectSkillModalState(battle);
+            bool hidden = modalState == "HIDDEN";
+            if (hidden)
+            {
+                ResetStability();
+                modalState = "UNKNOWN";
+            }
             bool selectSkillOpen = modalState == "OPEN";
             var interaction = BattleModalInteraction.Find();
             if (interaction != null) modalState = "OPEN";
@@ -109,10 +167,7 @@ namespace ChronoArkGameBridge
             if (battle.BattleWaitList != null) delayCount += battle.BattleWaitList.Count;
             readiness.pendingDelayCount = delayCount;
 
-            if (battle.ActWindow != null && UIManager.inst != null && battle.BattleWaitList != null)
-            {
-                readiness.delayWait = battle.DelayWait;
-            }
+            readiness.delayWait = ReadDelayWait(battle);
 
             if (readiness.battleEnded)
             {
@@ -155,7 +210,7 @@ namespace ChronoArkGameBridge
             string modalBlockReason;
             if (!IsModalStateSafeForNormalAction(modalState, out modalBlockReason))
             {
-                readiness.reason = modalBlockReason;
+                readiness.reason = hidden ? "MODAL_SKILL_SELECT_HIDDEN" : modalBlockReason;
                 return readiness;
             }
 
@@ -189,6 +244,12 @@ namespace ChronoArkGameBridge
                 return readiness;
             }
 
+            // Publish the native AP route before action enumeration.
+            if (snapshot.turnActions != null && snapshot.turnActions.waitCount <= 0 &&
+                battle.ActWindow.Wait != null && battle.ActWindow.Wait.gameObject.activeInHierarchy &&
+                CanPayForWait(battle.AllyTeam))
+                snapshot.turnActions.canWait = true;
+
             readiness.ready = true;
             readiness.reason = "READY";
             return readiness;
@@ -210,52 +271,46 @@ namespace ChronoArkGameBridge
             return false;
         }
 
-        private static string EvaluateSelectSkillModalState()
+        internal static string SkillModalState(bool live, bool visible)
+        {
+            return visible ? "OPEN" : live ? "HIDDEN" : "CLOSED";
+        }
+
+        // A deactivated selector drops out of FindObjectsOfType and may temporarily
+        // leave AllUI. Keep its identity until native destruction or battle replacement.
+        private BattleSystem modalBattle;
+        private readonly System.Collections.Generic.List<SelectSkillList> selectors =
+            new System.Collections.Generic.List<SelectSkillList>();
+
+        private void RememberSelector(SelectSkillList window)
+        {
+            if (window != null && !window.Destoryed && !selectors.Contains(window)) selectors.Add(window);
+        }
+
+        private string EvaluateSelectSkillModalState(BattleSystem battle)
         {
             try
             {
-                bool hasLiveUi = false;
-
-                if (UIManager.NowActiveUI is SelectSkillList)
+                if (!ReferenceEquals(modalBattle, battle))
                 {
-                    SelectSkillList activeSsl = (SelectSkillList)UIManager.NowActiveUI;
-                    if (activeSsl != null && !activeSsl.Destoryed)
-                    {
-                        hasLiveUi = true;
-                    }
+                    selectors.Clear();
+                    modalBattle = battle;
                 }
+                selectors.RemoveAll(window => window == null || window.Destoryed);
+                RememberSelector(UIManager.NowActiveUI as SelectSkillList);
+                if (UIManager.AllUI != null)
+                    foreach (var ui in UIManager.AllUI) RememberSelector(ui as SelectSkillList);
 
-                if (!hasLiveUi && UIManager.AllUI != null)
-                {
-                    for (int i = 0; i < UIManager.AllUI.Count; i++)
-                    {
-                        SelectSkillList ssl = UIManager.AllUI[i] as SelectSkillList;
-                        if (ssl != null && !ssl.Destoryed)
-                        {
-                            hasLiveUi = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (!hasLiveUi)
-                {
-                    SelectSkillList[] found = UnityEngine.Object.FindObjectsOfType<SelectSkillList>();
-                    if (found != null)
-                    {
-                        for (int i = 0; i < found.Length; i++)
-                        {
-                            if (found[i] != null && !found[i].Destoryed)
-                            {
-                                hasLiveUi = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                // CancelButton destroys the native window without clearing the static ButtonList.
-                return hasLiveUi ? "OPEN" : "CLOSED";
+                // ButtonList can outlive CancelButton. Only live windows own the modal.
+                var visible = WorldStateReader.FindActiveSelectSkillList();
+                RememberSelector(visible);
+                if (visible == null)
+                    foreach (var window in UnityEngine.Object.FindObjectsOfType<SelectSkillList>())
+                        RememberSelector(window);
+                return SkillModalState(selectors.Count != 0, visible != null && visible.isActiveAndEnabled &&
+                    (visible.ViewPort == null || visible.ViewPort.activeInHierarchy) &&
+                    (visible.MainCanvasGroup == null || visible.MainCanvasGroup.alpha > 0 &&
+                        visible.MainCanvasGroup.blocksRaycasts));
             }
             catch (System.Exception)
             {

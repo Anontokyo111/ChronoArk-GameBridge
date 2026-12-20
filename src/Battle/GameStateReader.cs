@@ -103,7 +103,17 @@ namespace ChronoArkGameBridge
             state.battleEnded = ended;
             state.inBattle = !ended;
             state.battleWave = secondBoss ? (int?)2 : awaitingSecondBoss ? (int?)1 : null;
-            state.battleItems = ReadBattleItems(battle.AllyTeam);
+            BattleTeam allyTeam = battle.AllyTeam;
+            var run = PlayData.TSavedata;
+            var difficulty = ReadDifficulty(SaveManager.savemanager);
+            int? maximum = ended ? null : ReadyMana(battle, run, difficulty);
+            if (!ended && !maximum.HasValue)
+            {
+                state.status = "initializing";
+                state.stateHash = ComputeStateHash(state);
+                return;
+            }
+            if (run != null && difficulty.HasValue) state.battleItems = ReadBattleItems(allyTeam, difficulty.Value);
 
             if (ended)
             {
@@ -131,21 +141,13 @@ namespace ChronoArkGameBridge
                 return;
             }
 
-            state.status = "initializing";
-            BattleTeam allyTeam = battle.AllyTeam;
-            if (allyTeam == null || allyTeam.Chars == null || allyTeam.Skills == null || battle.EnemyTeam == null)
-            {
-                state.stateHash = ComputeStateHash(state);
-                return;
-            }
-
             state.turn = battle.TurnNum;
             if (battle.PartyBarrierText != null && battle.PartyBarrierText.isActiveAndEnabled)
                 state.partyShield = ReadPartyShield(battle.PartyBarrierText.text);
             state.relics = ReadBattleRelics();
             state.phase = new BattlePhaseDto
             {
-                actionWindow = battle.ActWindow == null ? (bool?)null : battle.ActWindow.On,
+                actionWindow = BattleActionGate.ReadActionWindow(battle),
                 battleFinishing = battle.ClearEnabled,
                 targetSelecting = battle.TargetSelecting,
                 cantTurnEnd = battle.CantTurnEnd,
@@ -153,15 +155,12 @@ namespace ChronoArkGameBridge
                 hasSelectedSkill = battle.SelectedSkill != null
             };
 
-            if (battle.ActWindow != null && UIManager.inst != null && battle.BattleWaitList != null)
-            {
-                state.phase.delayWait = battle.DelayWait;
-            }
+            state.phase.delayWait = BattleActionGate.ReadDelayWait(battle);
 
             state.mana = new ManaDto
             {
                 current = allyTeam.AP,
-                maximum = allyTeam.MAXAP
+                maximum = maximum.Value
             };
 
             bool canWait = state.phase.actionWindow == true
@@ -199,7 +198,7 @@ namespace ChronoArkGameBridge
                 }
             }
 
-            List<BattleEnemy> enemies = battle.EnemyList;
+            List<BattleEnemy> enemies = LivingEnemies(battle.EnemyTeam);
             if (enemies != null)
             {
                 foreach (BattleEnemy enemy in enemies)
@@ -216,14 +215,20 @@ namespace ChronoArkGameBridge
 
             ReadEnemyQueuedActions(battle.EnemyCastSkills, actorMap);
 
+            // IsNowCounting walks both lists on the singleton, even for ordinary cards.
+            bool queuesReady = ReferenceEquals(battle, BattleSystem.instance) &&
+                CompleteQueue(battle.CastSkills) && CompleteQueue(battle.SaveSkill);
+            registry.RetireAbsentMasks(allyTeam.Skills);
             state.swapCandidates = new List<HandSwapCandidateDto>(allyTeam.Skills.Count);
             for (int i = 0; i < allyTeam.Skills.Count; i++)
             {
                 Skill skill = allyTeam.Skills[i];
-                HandCardDto card = ReadHandCard(skill, i);
+                bool complete;
+                HandCardDto card = ReadHandCard(skill, i, queuesReady, out complete);
+                card.instanceId = registry.HandId(skill, card.masked);
                 HandPresentation.ReadIcons(battle, card, skill, registry);
                 state.hand.Add(card);
-                if (card.instanceId > 0)
+                if (complete && card.instanceId > 0)
                     state.swapCandidates.Add(ActionEnumerator.EvaluateHandSwap(allyTeam, skill, card));
             }
 
@@ -288,13 +293,25 @@ namespace ChronoArkGameBridge
             return int.TryParse(text, out count) && count >= 0 ? (int?)count : null;
         }
 
+        internal static int? ReadDifficulty(SaveManager manager)
+        {
+            var data = ReferenceEquals(manager, null) ? null : manager._NowData;
+            return data == null ? (int?)null : data.GameOptions.Difficulty;
+        }
+
         internal BattleItemInventoryDto ReadBattleItems(BattleTeam team)
+        {
+            var difficulty = ReadDifficulty(SaveManager.savemanager);
+            return difficulty.HasValue && PlayData.TSavedata != null ? ReadBattleItems(team, difficulty.Value) : null;
+        }
+
+        private BattleItemInventoryDto ReadBattleItems(BattleTeam team, int difficulty)
         {
             var items = new BattleItemInventoryDto
             {
                 usedPotions = team != null ? (int?)team.UsedPotionNum : null,
                 maxPotions = team != null ? (int?)team.MaxPotionNum : null,
-                potionLimitApplies = SaveManager.Difficalty == 2
+                potionLimitApplies = difficulty == 2
             };
             items.active = ReadBattleItemSlots(PartyInventory.Ins != null ? PartyInventory.Ins.ActiveInven : null, true, items);
             items.inventory = ReadBattleItemSlots(PartyInventory.InvenM, false, items);
@@ -431,6 +448,79 @@ namespace ChronoArkGameBridge
             registry.Reset();
         }
 
+        internal static Stat CachedStat(BattleChar actor)
+        {
+            return ReferenceEquals(actor, null) || actor.Info == null ? null : actor.Info.G_get_stat;
+        }
+
+        internal static int? ReadyMana(BattleSystem battle, TempSaveData run, int? difficulty)
+        {
+            // Track and item descriptions also depend on the active save.
+            if (!difficulty.HasValue || battle.AllyTeam == null || battle.AllyTeam.Skills == null ||
+                battle.EnemyTeam == null || battle.EnemyTeam.Chars == null) return null;
+            return MaximumMana(run, battle.AllyTeam);
+        }
+
+        internal static int? MaximumMana(TempSaveData run, BattleTeam team)
+        {
+            int? mana = WorldStateReader.ReadFieldMana(run);
+            if (!mana.HasValue || team == null || team.Chars == null) return null;
+            Stat lucy = CachedStat(team.LucyAlly);
+            if (lucy == null) return null;
+            mana += lucy.MPR;
+            foreach (BattleChar member in team.Chars)
+            {
+                if (ReferenceEquals(member, null) || member.Info == null || member.Dummy || member.IsDead) continue;
+                Stat stats = CachedStat(member);
+                if (stats == null) return null;
+                if (!stats.Vanish) mana += stats.MPR;
+            }
+            return mana;
+        }
+
+        internal static List<BattleEnemy> LivingEnemies(BattleTeam team)
+        {
+            var result = new List<BattleEnemy>();
+            if (team == null || team.Chars == null) return result;
+            foreach (BattleChar member in team.Chars)
+            {
+                var enemy = member as BattleEnemy;
+                Stat stats = CachedStat(enemy);
+                if (stats != null && !enemy.Dummy && !enemy.IsDead && !stats.Vanish) result.Add(enemy);
+            }
+            return result;
+        }
+
+        internal static bool CompleteBuff(Buff buff)
+        {
+            return buff != null && buff.BuffData != null && buff.StackInfo != null;
+        }
+
+        internal static int Shield(List<Buff> buffs)
+        {
+            int total = 0;
+            if (buffs == null) return total;
+            foreach (Buff buff in buffs)
+                if (CompleteBuff(buff) && !buff.DestroyBuff && buff.BarrierHP > 0) total += buff.BarrierHP;
+            return total;
+        }
+
+        internal static bool HasTaunt(BattleEnemy enemy)
+        {
+            return !ReferenceEquals(enemy, null) && enemy.Buffs != null && enemy.Buffs.Exists(b => CompleteBuff(b) && b.BuffData.TauntStat);
+        }
+
+        internal static bool IgnoresTaunt(Skill skill)
+        {
+            Stat stats = CachedStat(skill.Master);
+            if (skill._IgnoreTaunt || (stats != null && stats.IgnoreTaunt) ||
+                skill.AllExtendeds.Exists(e => e != null && e.IgnoreTaunt)) return true;
+            string key = skill.MySkill.Target.Key;
+            return (key == GDEItemKeys.s_targettype_enemy || key == GDEItemKeys.s_targettype_enemy_PlusRandom)
+                && stats != null && skill.Master.Buffs != null && skill.Master.Buffs.Exists(b =>
+                    CompleteBuff(b) && !b.DestroyBuff && b.BuffData.Key == GDEItemKeys.Buff_B_DarkCross);
+        }
+
         private ActorDto BuildActor(BattleChar actor, bool isEnemy)
         {
             if (actor == null || actor.Info == null || actor.Dummy)
@@ -445,7 +535,7 @@ namespace ChronoArkGameBridge
                 dead = actor.IsDead
             };
 
-            Stat stats = actor.GetStat;
+            Stat stats = CachedStat(actor);
             if (stats != null && !stats.HideHP)
             {
                 dto.hp = actor.HP;
@@ -454,7 +544,7 @@ namespace ChronoArkGameBridge
                 dto.cantHeal = stats.CantHeal;
                 if (actor.Buffs != null)
                 {
-                    dto.shield = actor.BarrierHP;
+                    dto.shield = Shield(actor.Buffs);
                 }
             }
             if (stats != null)
@@ -476,7 +566,7 @@ namespace ChronoArkGameBridge
                 BattleEnemy enemy = actor as BattleEnemy;
                 if (enemy != null)
                 {
-                    dto.taunt = enemy.istaunt;
+                    dto.taunt = HasTaunt(enemy);
                     dto.boss = enemy.Boss;
                 }
             }
@@ -495,7 +585,7 @@ namespace ChronoArkGameBridge
 
         internal static bool StatusVisible(Buff buff)
         {
-            return buff != null && !buff.IsHide && buff.BuffData != null && !buff.BuffData.Hide;
+            return CompleteBuff(buff) && !buff.IsHide && !buff.BuffData.Hide;
         }
 
         internal static StatusEffectDto ReadVisibleStatus(Buff buff)
@@ -503,7 +593,7 @@ namespace ChronoArkGameBridge
             if (!StatusVisible(buff)) return null;
             var data = buff.BuffData;
             var tag = data.BuffTag;
-            return new StatusEffectDto { name = data.Name, stacks = buff.StackNum, debuff = data.Debuff,
+            return new StatusEffectDto { name = data.Name, stacks = buff.StackInfo.Count, debuff = data.Debuff,
                 category = VisibleDebuffCategory(data.Debuff, tag != null ? tag.Key : null) };
         }
 
@@ -539,35 +629,46 @@ namespace ChronoArkGameBridge
             }
         }
 
-        private FixedAbilityDto ReadFixedAbility(BattleAlly ally)
+        private static readonly Func<BasicSkill, bool> FixedButtonActive = button => button.isActiveAndEnabled;
+
+        internal static Skill VisibleFixedSkill(BasicSkill button, Func<BasicSkill, bool> active = null)
+        {
+            if (button == null || !(active ?? FixedButtonActive)(button)) return null;
+            var skill = button.buttonData;
+            return skill != null && skill.MySkill != null ? skill : null;
+        }
+
+        internal FixedAbilityDto ReadFixedAbility(BattleAlly ally)
         {
             if (ally == null) return null;
             BasicSkill btn = ally.MyBasicSkill;
-            Skill sk = (btn != null && btn.buttonData != null) ? btn.buttonData : ally.BasicSkill;
-            if (sk == null || sk.MySkill == null) return null;
+            Skill sk = VisibleFixedSkill(btn);
+            if (sk == null) return null;
 
-            var usage = btn != null && ReferenceEquals(btn.buttonData, sk) && sk.AllExtendeds != null
+            bool extensionsReady = CompleteExtensions(sk);
+            var usage = extensionsReady
                 ? UsageKeyword(sk.isExcept, sk.Disposable) : null;
-            bool used = btn != null && btn.ThisSkillUse;
+            bool used = btn.ThisSkillUse;
             var battle = BattleSystem.instance;
             int turn = battle != null ? battle.TurnNum : 0;
             bool spent = used && turn > 0 && usage != null && ally.BasicSkill != null &&
-                ally.BasicSkill.AllExtendeds != null && (ally.BasicSkill.isExcept || ally.BasicSkill.Disposable);
+                CompleteExtensions(ally.BasicSkill) && (ally.BasicSkill.isExcept || ally.BasicSkill.Disposable);
             return new FixedAbilityDto
             {
                 keywords = usage == null ? null : new List<string> { usage },
                 skillKey = sk.MySkill.Key,
                 name = StripRichText(sk.MySkill.Name).Trim(),
-                cost = btn != null && ReferenceEquals(btn.buttonData, sk) ? ReadDisplayedCost(btn.MP) : null,
-                cooldown = btn != null ? btn.CoolDownNum : 0,
-                usable = btn != null && btn.interactable && !btn.InActive,
+                cost = ReadDisplayedCost(btn.MP),
+                cooldown = btn.CoolDownNum,
+                usable = extensionsReady && sk.MySkill.Target != null && !ReferenceEquals(sk.Master, null) &&
+                    sk.Master.Info != null && btn.interactable && !btn.InActive,
                 usedThisTurn = fixedUses.ThisTurn(btn, turn, used),
                 spentForBattle = spent ? (bool?)true : null,
-                inactive = btn != null && btn.InActive
+                inactive = btn.InActive
             };
         }
 
-        private static void ReadEnemyQueuedActions(
+        internal static void ReadEnemyQueuedActions(
             List<CastingSkill> enemyCastSkills,
             Dictionary<BattleChar, ActorDto> actorMap)
         {
@@ -575,7 +676,7 @@ namespace ChronoArkGameBridge
 
             foreach (CastingSkill cast in enemyCastSkills)
             {
-                if (cast == null || cast.Usestate == null) continue;
+                if (!CompleteCast(cast) || cast.Usestate == null) continue;
 
                 ActorDto enemyDto;
                 if (!actorMap.TryGetValue(cast.Usestate, out enemyDto) || enemyDto.queuedActions == null)
@@ -599,15 +700,36 @@ namespace ChronoArkGameBridge
             };
         }
 
-        private HandCardDto ReadHandCard(Skill skill, int handIndex)
+        internal static bool CompleteExtensions(Skill skill)
         {
+            return skill != null && skill.AllExtendeds != null && !skill.AllExtendeds.Contains(null);
+        }
+
+        internal static bool CompleteCast(CastingSkill cast)
+        {
+            return cast != null && CompleteExtensions(cast.skill);
+        }
+
+        internal static bool CompleteQueue(List<CastingSkill> queue)
+        {
+            return queue != null && queue.TrueForAll(CompleteCast);
+        }
+
+        internal static bool CompleteHandSkill(Skill skill)
+        {
+            return CompleteExtensions(skill) && skill.MySkill != null && skill.MySkill.Target != null &&
+                skill.MySkill.Effect_Target != null && !ReferenceEquals(skill.Master, null) && skill.Master.Info != null;
+        }
+
+        internal static HandCardDto ReadHandCard(Skill skill, int handIndex, bool queuesReady, out bool complete)
+        {
+            complete = queuesReady && CompleteHandSkill(skill);
             var card = new HandCardDto
             {
-                instanceId = registry.GetOrAssignSkillId(skill),
                 handIndex = handIndex
             };
 
-            if (skill == null || skill.MySkill == null)
+            if (!complete)
             {
                 card.masked = true;
                 return card;
@@ -645,11 +767,11 @@ namespace ChronoArkGameBridge
             card.displayedCost = ReadDisplayedCost(button.MP);
             card.overloadCost = card.displayedCost;
 
-            try { card.previewDamage = skill.TargetDamageView; } catch (Exception) { }
-            try { card.previewHeal = skill.TargetHeal; } catch (Exception) { }
+            // SkillButton has no bound damage/heal labels. SkillTargetTooltip
+            // renders target-specific totals, which cannot identify a hand row.
 
             if (skill.NotCount) card.keywords.Add("swift");
-            if (skill.IgnoreTaunt) card.keywords.Add("ignore_taunt");
+            if (IgnoresTaunt(skill)) card.keywords.Add("ignore_taunt");
             if (skill.TargetForceHeal) card.keywords.Add("overheal");
             if (skill.BasicOption) card.keywords.Add("basic");
             var usage = UsageKeyword(skill.isExcept, skill.Disposable);

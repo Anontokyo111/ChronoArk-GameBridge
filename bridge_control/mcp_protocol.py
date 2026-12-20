@@ -2,7 +2,7 @@
 from collections import Counter
 import json
 
-from governance import AUTO_ACTION_TYPES
+from bridge_control.policy import MCP_AUTO_ACTION_TYPES, NON_MCP_ACTION_TYPES
 from playagent_runner import action_payloads
 
 
@@ -19,11 +19,11 @@ def records(table):
 def candidates(view, guard):
     actions = view.get("actions") or {}
     labels = {(a["commandType"], encode(a["payload"])): a.get("label")
-              for a in actions.get("world") or [] if a.get("enabled") and "payload" in a}
+              for a in actions.get("world") or [] if isinstance(a, dict) and a.get("enabled") and "payload" in a}
     counts = Counter((command, label) for (command, _), label in labels.items())
     table = {}
     choices = []
-    for command in sorted(AUTO_ACTION_TYPES - {"equip_reconcile_verify"}):
+    for command in sorted(MCP_AUTO_ACTION_TYPES):
         for payload in action_payloads(view, command):
             if guard.guard(command, payload, view):
                 continue
@@ -73,18 +73,47 @@ def step_context(view, table, command_type, payload):
     return dict(sceneLabel=scene, actionLabel=label, summary=f"{scene} · {label}", commandType=command_type)
 
 
-def _clean(value):
+# These rendered descriptions have no bridge_inspect binding. Keep the
+# allowlist at the row level so nested inventories don't inherit it.
+_PUBLIC_DESCRIPTIONS = {
+    ("modal", "passiveUnlock"),
+    ("modal", "starterSkills", "options"),
+    ("modal", "fieldEventSelect", "options"),
+    ("modal", "activeEvent"),
+    ("modal", "activeEvent", "options"),
+    ("modal", "activeEvent", "optionDetails"),
+    ("modal", "enforce", "options"),
+    ("modal", "SelectItemUI", "options"),
+}
+
+
+def _public_description(path, key, row):
+    if (path[:1] != ("modal",) or row.get("masked") or row.get("hidden") or row.get("locked")
+            or row.get("identified") is False or row.get("identificationStatus") not in (None, "IDENTIFIED")):
+        return False
+    if key == "passiveDescription":
+        return path in (("modal", "preRun", "characters"), ("modal", "campRecruit", "characters"))
+    # An identified reward, shop or event item is not an inventory slot.
+    return key == "description" and (path in _PUBLIC_DESCRIPTIONS or row.get("identified") is True)
+
+
+def _clean(value, path=()):
     if isinstance(value, dict):
+        if path == ("modal",) and value.get("modalType") == "SelectItemUI":
+            path += ("SelectItemUI",)
         if "columns" in value and "rows" in value:
-            table = _table(list(records(value)))
+            table = _table(list(records(value)), path)
             # Read-only consumers can still expand action tables by their original bindings.
-            for field in ("commandType", "payloadColumns", "displayFrom"):
+            for field in ("commandType", "payloadColumns", "displayFrom", "targetModePayloadFields",
+                          "targetModePayloadFieldOverridesByCommand"):
                 if field in value:
                     table[field] = value[field]
             return table
         out = {}
         for key, item in value.items():
-            if key.lower().endswith(("description", "lore")) or key in (
+            if key.lower().endswith("description") and not _public_description(path, key, value):
+                continue
+            if key.lower().endswith("lore") or key in (
                     "skillKeys", "fixedAbilityKey", "storyGoalDesc", "icons", "displayFrom"):
                 continue
             if key == "key" and value.get("name"):
@@ -100,27 +129,28 @@ def _clean(value):
             if key == "payload":
                 out[key] = item
                 continue
-            item = _clean(item)
+            item = _clean(item, path + (key,))
             if item not in (None, "", [], {}):
                 out[key] = item
         return out
     if isinstance(value, list):
-        return [_clean(v) for v in value]
+        return [_clean(v, path) for v in value]
     return value
 
 
-def _table(rows):
-    rows = [_clean(row) for row in rows]
+def _table(rows, path):
+    rows = [_clean(row, path) for row in rows]
     columns = list(dict.fromkeys(k for row in rows for k in row))
     return dict(columns=columns, rows=[[row.get(k) for k in columns] for row in rows]) if columns else {}
 
 
 def wire_view(view, choices):
+    """Project the wire response and restrict the retained play-session view."""
     actions = view.get("actions") or {}
     data = _clean({k: v for k, v in view.items() if k != "actions"})
     for key in ("inventory", "party"):
         if view.get(key) and all(isinstance(row, dict) for row in view[key]):
-            data[key] = _table(view[key])
+            data[key] = _table(view[key], (key,))
     battle = data.get("battle")
     if battle and battle.get("hand"):
         modes = {r["cardInstanceId"]: r.get("targetMode") for r in records(actions.get("cards"))}
@@ -136,14 +166,37 @@ def wire_view(view, choices):
                                              (("previewDamage", "伤"), ("previewHeal", "疗"))
                                              if k in row) or "inspect"
             hand.append(row)
-        battle["hand"] = _table(hand)
+        battle["hand"] = _table(hand, ("battle", "hand"))
     if choices is None:
-        data["actions"] = _clean(actions)
+        data["actions"] = _clean(actions, ("actions",))
     else:
+        # bridge_choices and explicit payloads re-expand the retained view even
+        # when no grant was active at observation time. Preserve the raw rows.
+        if actions.get("world"):
+            view["actions"] = dict(actions, world=[
+                a for a in actions["world"] if isinstance(a, dict) and a.get("commandType") not in NON_MCP_ACTION_TYPES])
         data["actions"] = {"enabled": sorted({c["commandType"] for c in choices})}
         if "ready" in actions:
             data["actions"]["ready"] = actions["ready"]
     return data
+
+
+def _bound_identity(command, match):
+    if "targetActorId" in match and not (isinstance(match["targetActorId"], str) and match["targetActorId"].strip()):
+        return False
+    if "targetCardInstanceId" in match and not (
+            type(match["targetCardInstanceId"]) is int and match["targetCardInstanceId"] > 0):
+        return False
+    if command in ("play_card", "exchange_card"):
+        return type(match.get("cardInstanceId")) is int and match["cardInstanceId"] > 0
+    if command == "use_fixed_ability":
+        return isinstance(match.get("actorId"), str) and bool(match["actorId"].strip())
+    if command == "use_battle_item":
+        # A first-step slot is bound to the supplied revision. Follow-ups
+        # additionally require the visible instance in resolve().
+        return type(match.get("instanceId")) is int or (
+            match.get("itemSource") in ("inventory", "active") and type(match.get("itemIndex")) is int)
+    return True
 
 
 def valid_selector(step, first):
@@ -152,7 +205,8 @@ def valid_selector(step, first):
     if set(step) != {"command_type", "match"} or not isinstance(step["command_type"], str):
         return False
     match = step["match"]
-    if not isinstance(match, dict) or step["command_type"] not in AUTO_ACTION_TYPES:
+    if (not isinstance(match, dict) or step["command_type"] not in MCP_AUTO_ACTION_TYPES
+            or not _bound_identity(step["command_type"], match)):
         return False
     # A position alone never identifies a stable object across observations.
     return set(match) <= {"commandType"} or any(
@@ -175,9 +229,13 @@ def visible_item(view, source, index):
 
 def resolve(table, step, view, *, follow_up):
     if "choice_id" in step:
+        if follow_up:
+            return None, "MISSING_IDENTITY"
         key = step["choice_id"]
         return (key, None) if key in table else (None, "UNKNOWN_CHOICE")
     match = step["match"]
+    if not _bound_identity(step["command_type"], match):
+        return None, "MISSING_IDENTITY"
     hits = []
     for key, (command, payload, label) in table.items():
         if command != step["command_type"]:
@@ -199,6 +257,10 @@ def resolve(table, step, view, *, follow_up):
             # Match-only metadata. Never add it to the Core command payload.
             fields["instanceId"] = identity
         if all(k in fields and encode(fields[k]) == encode(v) for k, v in match.items()):
+            # A unique remaining target is still a choice, even for a bound source.
+            if command in ("play_card", "use_fixed_ability") and any(
+                    k in payload and k not in match for k in ("targetActorId", "targetCardInstanceId")):
+                return None, "MISSING_IDENTITY"
             hits.append(key)
     if len(hits) != 1:
         return None, "AMBIGUOUS_MATCH" if hits else "NO_MATCH"
@@ -216,7 +278,7 @@ def interruption(view, table, dialogue):
         return "DIALOGUE_ENDED"
     if (line.get("isChoice") or line.get("choices") or line.get("choicesUnreadable")
             or readiness.get("decisionReadiness") == "UNREADABLE_DECISION"
-            or any(a.get("commandType") == "dialogue_choose" for a in (view.get("actions") or {}).get("world") or [])):
+            or any(isinstance(a, dict) and a.get("commandType") == "dialogue_choose" for a in (view.get("actions") or {}).get("world") or [])):
         return "CHOICE"
     if (set(modal) - {"dialogue"} or readiness.get("blockingUiOpen") or readiness.get("modalType")
             or readiness.get("selectSkillModalOpen") or readiness.get("modalState") == "OPEN"
@@ -227,7 +289,7 @@ def interruption(view, table, dialogue):
     if dialogue:
         allowed = (["dialogue_advance"], ["dialogue_advance", "dialogue_skip"])
         enabled = sorted(a.get("commandType") or "" for a in view["actions"].get("world") or []
-                         if a.get("enabled") is True)
+                         if isinstance(a, dict) and a.get("enabled") is True)
         if (line.get("skipActive") or enabled not in allowed
                 or sorted(c for c, _, _ in table.values()) not in allowed):
             return "NOT_PURE_DIALOGUE"

@@ -14,6 +14,7 @@ from collections import OrderedDict
 import http.client
 import json
 import re
+import sqlite3
 import sys
 import time
 from threading import Lock
@@ -22,19 +23,20 @@ import uuid
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from bridge_control import transport
+from bridge_control.results import requires_outside_snapshot, is_later_outside_snapshot
 from draw_results import draw_purchase_is_current, payload_binding
 from agent_observation import ObservationCache, observation_scope
 from agent_view import compact_view
 from governance import (
     ApprovalBrief,
     BATTLE_ACTION_TYPES,
+    CancelledBeforeSend,
     CommandOutcomeEvidence,
     GovernanceGate,
     ReconciliationReport,
     ResultClassification,
     classify_command_result,
     classify_recorded_command_result,
-    is_later_outside_defeat_snapshot,
     make_state_version,
 )
 
@@ -80,6 +82,7 @@ class GameBridgeClient:
     ) -> None:
         self.base_url = transport.loopback_url(base_url.rstrip("/")) or base_url.rstrip("/")
         self.play_slot = None
+        self.read_only = False
         self._requires_grant = False
         self.read_timeout_s = read_timeout_s
         self._observation_cache = ObservationCache()
@@ -117,7 +120,12 @@ class GameBridgeClient:
             slot = data.get("writeSlot") if self._requires_grant else self.play_slot
             if (isinstance(session, str) and session and isinstance(slot, str)
                     and re.fullmatch("Save[1-9][0-9]*", slot)):
-                self.governance.bind_journal(session, slot)
+                try:
+                    self.governance.bind_journal(session, slot)
+                except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                    if not self.read_only:
+                        raise
+                    data = dict(data, journalUnavailable=True)
         if isinstance(data, dict) and type(data.get("equipWriteBlocked")) is bool:
             self.governance.observe_server_write_protection(data)
         return data
@@ -153,6 +161,8 @@ class GameBridgeClient:
             self._remember_snapshot(data, battle=False)
         if code == 200 and isinstance(data, dict) and isinstance(data.get("writeProtection"), dict):
             self.governance.observe_server_write_protection(data["writeProtection"])
+            if not self.read_only:
+                self.governance.observe_draw_world(data)
         return code, data
 
     def _remember_snapshot(self, state, *, battle):
@@ -237,6 +247,8 @@ class GameBridgeClient:
         expected_grant_id: Optional[str] = None,
         expected_resolution_epoch: Optional[int] = None,
         step_context: Optional[dict] = None,
+        expected_write_slot: Optional[str] = None,
+        interrupted: Optional[Callable[[], bool]] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         cid = command_id or f"cmd-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
         # Single Authorization Object: construct and freeze the exact final HTTP request FIRST,
@@ -261,11 +273,15 @@ class GameBridgeClient:
             with self._snapshot_sessions_lock:
                 expected_session_id = self._snapshot_sessions.get((expected_battle_id, expected_sequence, expected_state_hash))
 
+        if self.read_only:
+            return self._rejected_before_send(cid, command_type, "READ_ONLY")
+        if interrupted is not None and interrupted():
+            return self._rejected_before_send(cid, command_type, "CANCELLED_BEFORE_SEND")
         grant = transport.grant_for(self.base_url)
         host, port, req_path = transport.action_address(self.base_url)
         connection = http.client.HTTPConnection(host, port, timeout=self.read_timeout_s) if grant else None
         with closing(connection) if connection else nullcontext():
-            if grant or self._requires_grant:
+            if grant or self._requires_grant or expected_grant_id is not None or expected_write_slot is not None:
                 health = None
                 if connection:
                     try:
@@ -273,18 +289,25 @@ class GameBridgeClient:
                         health = transport.verify_connection(connection, grant)
                     except (OSError, http.client.HTTPException, ValueError):
                         return self._not_sent(cid, command_type)
-                if health and health.get("humanControl") is True:
-                    return 403, {"commandId": cid, "commandType": command_type, "ok": False,
-                                 "status": "REJECTED", "errorCode": "HUMAN_CONTROL"}
+                if health and health.get("humanControl", False) is not False:
+                    return self._rejected_before_send(cid, command_type, "HUMAN_CONTROL")
                 if (not health or self.play_slot and self.play_slot != grant["writeSlot"]
+                        or expected_write_slot is not None and (health.get("writeSlot") != expected_write_slot
+                            or health.get("activeSaveSlot", expected_write_slot) != expected_write_slot)
                         or expected_grant_id is not None and health.get("grantId") != expected_grant_id
                         or expected_session_id is not None and expected_session_id != grant["sessionId"]):
-                    return 403, {"commandId": cid, "commandType": command_type, "ok": False,
-                                 "status": "REJECTED", "errorCode": "PLAYER_GRANT_REQUIRED"}
+                    return self._rejected_before_send(cid, command_type, "PLAYER_GRANT_REQUIRED")
                 self._observe_health(200, health)
                 expected_session_id = grant["sessionId"]
             return self._submit_prepared(req_body, req_bytes, expected_session_id, observed_state_version,
-                                         approval_id, approval_brief, http_timeout_s, grant, connection, req_path, expected_resolution_epoch, step_context)
+                                         approval_id, approval_brief, http_timeout_s, grant, connection, req_path,
+                                         expected_resolution_epoch, step_context, interrupted)
+
+    @staticmethod
+    def _rejected_before_send(cid, command_type, code):
+        return 403, dict(commandId=cid, commandType=command_type, ok=False, status="REJECTED",
+                         executionStage="NOT_STARTED", errorCode=code, retryable=False,
+                         retryRequiresNewCommandId=False)
 
     @staticmethod
     def _not_sent(cid, command_type):
@@ -292,7 +315,8 @@ class GameBridgeClient:
                      "executionStage": "NOT_STARTED", "errorCode": "TRANSPORT_NOT_SENT", "retryable": False}
 
     def _submit_prepared(self, req_body, req_bytes, expected_session_id, observed_state_version,
-                         approval_id, approval_brief, http_timeout_s, grant, connection, req_path, expected_resolution_epoch, step_context):
+                         approval_id, approval_brief, http_timeout_s, grant, connection, req_path,
+                         expected_resolution_epoch, step_context, interrupted):
         cid, command_type = req_body["commandId"], req_body["commandType"]
         timeout_ms = req_body.get("timeoutMs")
         expected_battle_id = req_body["expectedBattleId"]
@@ -302,7 +326,7 @@ class GameBridgeClient:
         if grant:
             scope = (grant["sessionId"], grant["writeSlot"])
         if scope and expected_session_id != scope[0]:
-            return 403, {"commandId": cid, "ok": False, "errorCode": "SESSION_MISMATCH"}
+            return self._rejected_before_send(cid, command_type, "SESSION_MISMATCH")
 
         # Unified programmatic governance gate + single-writer active_command lease BEFORE HTTP write.
         decision = self.governance.evaluate_action(
@@ -325,6 +349,7 @@ class GameBridgeClient:
                 "commandId": cid,
                 "commandType": command_type,
                 "status": "REJECTED",
+                "executionStage": "NOT_STARTED",
                 "ok": False,
                 "errorCode": decision.error_code or "GOVERNANCE_BLOCKED",
                 "governanceState": decision.state.value,
@@ -347,7 +372,7 @@ class GameBridgeClient:
             if self._before_send_hook is not None:
                 self._before_send_hook()
 
-            reserved = False
+            write_started = False
             try:
                 if conn is None:
                     host, port, req_path = transport.action_address(self.base_url)
@@ -359,15 +384,24 @@ class GameBridgeClient:
                 # Health and TCP setup cannot dispatch a command. Commit the
                 # reservation only now, before any action bytes can be written.
                 if not self.governance.reserve_action(scope, cid, lease_token, draw_binding, expected_resolution_epoch, step_context):
-                    return 403, {"ok": False, "commandId": cid, "commandType": command_type,
-                                 "status": "REJECTED", "errorCode": "RECONCILIATION_REQUIRED"
-                                 if self.governance.pending_unknown_command_ids else "COMMAND_ID_ALREADY_USED"}
-                reserved = True
+                    code = ("RECONCILIATION_REQUIRED" if self.governance.pending_unknown_command_ids
+                            else "COMMAND_ID_ALREADY_USED")
+                    return self._rejected_before_send(cid, command_type, code)
 
                 def _write_request_bytes() -> None:
+                    nonlocal write_started
+                    write_started = True
                     transport.write_action(conn, req_path, req_bytes, grant)
 
-                permitted = self.governance.transmit_if_permitted(cid, _write_request_bytes, lease_token=lease_token)
+                try:
+                    permitted = self.governance.transmit_if_permitted(
+                        cid, _write_request_bytes, lease_token=lease_token, interrupted=interrupted)
+                except CancelledBeforeSend:
+                    if write_started:
+                        raise
+                    if journal:
+                        journal.finish(cid)
+                    return self._rejected_before_send(cid, command_type, "CANCELLED_BEFORE_SEND")
                 if not permitted:
                     if journal:
                         journal.finish(cid)
@@ -378,6 +412,7 @@ class GameBridgeClient:
                         "status": "REJECTED",
                         "ok": False,
                         "errorCode": "SEND_PERMIT_REVOKED",
+                        "executionStage": "NOT_STARTED",
                         "governanceState": self.governance.state.value,
                         "message": "Send eligibility revoked because governance entered a protected state before transmission.",
                         "retryable": False,
@@ -386,7 +421,7 @@ class GameBridgeClient:
 
                 http_code, resp_body = transport.read_action(conn)
             except Exception as exc:
-                if not reserved:
+                if not write_started:
                     if isinstance(exc, (OSError, http.client.HTTPException)):
                         return self._not_sent(cid, command_type)
                     raise
@@ -411,7 +446,7 @@ class GameBridgeClient:
             if (http_code == 403 and isinstance(resp_body, dict) and "commandId" not in resp_body
                     and resp_body.get("errorCode") == "PLAYER_GRANT_REQUIRED"):
                 if journal:
-                    journal.finish(cid)
+                    self.governance.finish_after_send(cid, lease_token, draw_binding)
                 return http_code, resp_body
 
             # Deterministic post-response / pre-classification test seam (lease MUST still be held!).
@@ -444,12 +479,15 @@ class GameBridgeClient:
         timeout_ms: Optional[int] = None,
         http_timeout_s: Optional[float] = None,
         expected_session_id: Optional[str] = None,
+        expected_grant_id: Optional[str] = None,
+        expected_write_slot: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         """Submit a non-combat world/UI command through the unified POST /action endpoint."""
         return self.submit_action(
             command_type=command_type,
             expected_battle_id=None,
             expected_session_id=expected_session_id,
+            expected_grant_id=expected_grant_id, expected_write_slot=expected_write_slot,
             expected_sequence=expected_sequence,
             expected_state_hash=expected_state_hash,
             payload=payload,
@@ -536,7 +574,7 @@ class GameBridgeClient:
 
         Only clears RECONCILIATION_REQUIRED when Bridge /result/{commandId} returns HTTP 200
         with a verified known terminal status matching command_id AND /decision-snapshot returns
-        HTTP 200 with a matching battleId. 404 or caller string 'false' ALWAYS fails closed.
+        HTTP 200 with a matching battleId or a verified exit and a later outside frame.
         """
         # Reject non-bool caller flags immediately (never coerce 'false' -> True).
         if prior_effect_determined is not None and type(prior_effect_determined) is not bool:
@@ -567,15 +605,13 @@ class GameBridgeClient:
         bid = st.get("battleId")
         seq = st.get("sequence")
         sh = st.get("stateHash")
-        outside_defeat = is_later_outside_defeat_snapshot(rec, classified, st)
-        if not outside_defeat and (type(bid) is not str or not bid.strip() or type(seq) is not int
-                                   or type(sh) is not str or not sh.strip()):
-            return False, None
-
-        if not outside_defeat and pending.expected_battle_id and bid != pending.expected_battle_id:
-            return False, None
-        if outside_defeat:
+        outside = is_later_outside_snapshot(rec, classified, st)
+        if outside:
             bid = None
+        elif (requires_outside_snapshot(rec) or type(bid) is not str or not bid.strip() or type(seq) is not int
+              or type(sh) is not str or not sh.strip()
+              or pending.expected_battle_id and bid != pending.expected_battle_id):
+            return False, None
 
         # If caller explicitly passed False, respect caller's unresolved assessment.
         if prior_effect_determined is False:
@@ -595,7 +631,7 @@ class GameBridgeClient:
             battle_id=bid,
             recorded_result=rec,
             recorded_http_status=res_code,
-            observed_snapshot=st if outside_defeat else None,
+            observed_snapshot=st if outside else None,
         )
         ok = self.governance._reconcile_from_history(report)
         return ok, report
@@ -652,6 +688,15 @@ class GameBridgeClient:
             and (classified.kind != ResultClassification.DRAW_SELECTION_PENDING
                  or draw_purchase_is_current(rec, snap))
         )
+
+        if (has_known_recorded_result and pending.grant_slot and pending.draw_binding
+                and classified.kind == ResultClassification.TERMINAL_OK):
+            try:
+                code, purchase = self.get_result(pending.draw_purchase_id)
+                has_known_recorded_result = code == 200 and self.governance.recover_selection_binding(
+                    pending, purchase, rec, snap)
+            except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+                has_known_recorded_result = False
 
         if has_known_recorded_result:
             report = ReconciliationReport(
@@ -862,12 +907,16 @@ def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
-_TOOLTIP_TOKEN = re.compile(r"(?<![A-Za-z0-9_])&[A-Za-z][A-Za-z0-9_]*(?![A-Za-z0-9_;=])")
+_TOOLTIP_TOKEN = re.compile(r"(?<![A-Za-z0-9_])(?:&[A-Za-z][A-Za-z0-9_]*|[ab]&)(?![A-Za-z0-9_;=])")
 
 
 def inspect_visible(client, view, command, *, native=False, **target):
+    return inspect_bound_tooltip(client, bind_visible_tooltip(view, command, native=native, **target))
+
+
+def inspect_bound_tooltip(client, target):
     """Annotate unresolved templates even on older servers. Never render implicitly."""
-    status, body = _inspect_bound(client, view, command, native=native, **target)
+    status, body = client.inspect_tooltip(**target)
     if status == 200:
         parts = [body.get("text"), *(body.get("lines") or [])]
         tokens = list(dict.fromkeys(token for part in parts if isinstance(part, str)
@@ -877,9 +926,9 @@ def inspect_visible(client, view, command, *, native=False, **target):
     return status, body
 
 
-def _inspect_bound(client, view, command, *, native=False, actor_id=None, slot_index=None,
-                    instance_id=None, option_id=None, buff_index=None):
-    """Bind a CLI or MCP tooltip query to the exact visible candidate."""
+def bind_visible_tooltip(view, command, *, native=False, actor_id=None, slot_index=None,
+                         instance_id=None, option_id=None, buff_index=None):
+    """Bind a CLI, Runner or MCP tooltip query to the exact visible candidate."""
     receipt = view.get("receipt") or {}
     if not receipt.get("sessionId") or not receipt.get("expectedStateHash"):
         raise ValueError("Missing observation identity")
@@ -887,10 +936,11 @@ def _inspect_bound(client, view, command, *, native=False, actor_id=None, slot_i
         table = (view.get("battle") or {}).get("allies") or {}
         actors = (dict(zip(table.get("columns") or [], row)) for row in table.get("rows") or [])
         matches = [a.get("fixedAbility") or {} for a in actors if a.get("id") == actor_id]
-        if (view.get("kind") != "battle" or not receipt.get("expectedBattleId") or len(matches) != 1
+        if (not isinstance(actor_id, str) or not actor_id.strip()
+                or view.get("kind") != "battle" or not receipt.get("expectedBattleId") or len(matches) != 1
                 or not matches[0].get("skillKey") or not matches[0].get("name")):
             raise ValueError("需要包含该队员当前固定能力的完整战斗观察")
-        return client.inspect_tooltip(
+        return dict(
             scope="fixed", sessionId=receipt.get("sessionId"), stateHash=receipt.get("expectedStateHash"),
             battleId=receipt["expectedBattleId"], actorId=actor_id, skillKey=matches[0]["skillKey"],
             name=matches[0]["name"], view="native" if native else None,
@@ -898,11 +948,11 @@ def _inspect_bound(client, view, command, *, native=False, actor_id=None, slot_i
     if command == "inspect-hand":
         table = (view.get("battle") or {}).get("hand") or {}
         cards = (dict(zip(table.get("columns") or [], row)) for row in table.get("rows") or [])
-        if view.get("kind") != "battle" or not receipt.get("expectedBattleId") or not any(
-            row.get("instanceId") == instance_id and row.get("masked") is False for row in cards
-        ):
+        matches = [row for row in cards if type(row.get("instanceId")) is int and row["instanceId"] == instance_id]
+        if (type(instance_id) is not int or instance_id <= 0 or view.get("kind") != "battle"
+                or not receipt.get("expectedBattleId") or len(matches) != 1 or matches[0].get("masked") is not False):
             raise ValueError("需要包含该可见手牌实例的完整战斗观察")
-        return client.inspect_tooltip(
+        return dict(
             scope="hand", sessionId=receipt.get("sessionId"), stateHash=receipt.get("expectedStateHash"),
             battleId=receipt["expectedBattleId"], cardInstanceId=instance_id,
             view="native" if native else None,
@@ -919,7 +969,7 @@ def _inspect_bound(client, view, command, *, native=False, actor_id=None, slot_i
         buffs = actor.get("buffs") or []
         if view.get("kind") != "battle" or type(buff_index) is not int or not 0 <= buff_index < len(buffs):
             raise ValueError("需要包含该角色和状态位置的完整战斗观察")
-        return client.inspect_tooltip(
+        return dict(
             scope="buff", sessionId=receipt.get("sessionId"), stateHash=receipt.get("expectedStateHash"),
             battleId=receipt.get("expectedBattleId"), actorId=actor_id, buffIndex=buff_index,
             name=buffs[buff_index]["name"], view="native" if native else None,
@@ -938,7 +988,7 @@ def _inspect_bound(client, view, command, *, native=False, actor_id=None, slot_i
         }
         if native:
             target["view"] = "native"
-        return client.inspect_tooltip(**target)
+        return target
     if command == "inspect-option":
         battle_choice = view.get("kind") == "battle"
         modal = view.get("modal") or {}
@@ -965,7 +1015,7 @@ def _inspect_bound(client, view, command, *, native=False, actor_id=None, slot_i
             target["battleId"] = receipt["expectedBattleId"]
         if native:
             target["view"] = "native"
-        return client.inspect_tooltip(**target)
+        return target
     raise ValueError("Unknown inspection scope")
 
 

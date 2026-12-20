@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -49,6 +50,29 @@ namespace ChronoArkGameBridge
             return "Choice " + index;
         }
 
+        // Bind the reason to this exact sample without retaining a UI handle or
+        // publishing MaxText (which includes text the player hasn't seen yet).
+        private static readonly ConditionalWeakTable<DialogueStateDto, string> dialogueAdvanceReasons =
+            new ConditionalWeakTable<DialogueStateDto, string>();
+
+        // NextClick(false) clears the skip toggle even when it ignores the click.
+        // Only the FastText branch depends on NoSkip and the unfinished line.
+        internal static bool CanAdvanceDialogue(bool keyDelay, bool nowPrinting, bool noSkip, string maxText,
+            out string blockedReason)
+        {
+            blockedReason = keyDelay ? "DIALOGUE_KEY_DELAY" :
+                nowPrinting && (noSkip || string.IsNullOrEmpty(maxText) ||
+                    maxText.IndexOf("[end]", StringComparison.CurrentCulture) >= 0) ? "DIALOGUE_NOT_SKIPPABLE" : null;
+            return blockedReason == null;
+        }
+
+        internal static void BindDialogueAdvance(DialogueStateDto dto, DialogueUI ui)
+        {
+            string reason;
+            bool enabled = CanAdvanceDialogue(ui.KeyDelayB, dto.nowPrinting, ui.NoSkip, ui.MaxText, out reason);
+            dialogueAdvanceReasons.Add(dto, enabled ? string.Empty : reason);
+        }
+
         private DialogueStateDto ReadDialogue(DialogueUI ui)
         {
             if (!ReferenceEquals(previousDialogueUi, ui) || !ReferenceEquals(previousConversation, ui._currentDialogue) ||
@@ -69,6 +93,7 @@ namespace ChronoArkGameBridge
                 lineRevision = dialogueLineRevision,
                 isChoice = ui.UseChoice || (ui.ChoiceObject != null && ui.ChoiceObject.activeInHierarchy)
             };
+            if (!dto.isChoice) BindDialogueAdvance(dto, ui);
             try
             {
                 if (dto.isChoice)
@@ -139,7 +164,7 @@ namespace ChronoArkGameBridge
 
         // ==================== Available World Actions Enumerators ====================
 
-        private static void PopulateDialogueActions(WorldSnapshotDto snap)
+        internal static void PopulateDialogueActions(WorldSnapshotDto snap)
         {
             if (snap.dialogue == null) return;
             if (snap.dialogue.isChoice)
@@ -169,7 +194,11 @@ namespace ChronoArkGameBridge
                 return;
             }
 
-            snap.availableWorldActions.Add(MakeAction("dialogue_advance", "Next", "Advance dialogue text"));
+            string reason;
+            if (!dialogueAdvanceReasons.TryGetValue(snap.dialogue, out reason)) reason = "DIALOGUE_NOT_ACTIVE";
+            bool enabled = reason == string.Empty;
+            snap.availableWorldActions.Add(MakeAction("dialogue_advance", "Next", "Advance dialogue text",
+                null, enabled, enabled ? null : reason));
             if (snap.dialogue.skipActive)
                 snap.availableWorldActions.Add(MakeAction("dialogue_stop_skip", "Stop Skipping", "Turn off dialogue fast-forward"));
             else if (snap.dialogue.canSkip)

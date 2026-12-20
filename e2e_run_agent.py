@@ -6,12 +6,17 @@ and POST /action, recording every action and state transition to a JSONL evidenc
 """
 
 import argparse
+from http.client import HTTPException
 import json
 import sys
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from bridge_client import GameBridgeClient
+from bridge_client import GameBridgeClient, compact_decision_view
+from bridge_control.outcomes import PHOENIX_DONT_ACT
+from bridge_control.requests import make_state_version
+from draw_results import PAYLOAD_KEYS as DRAW_KEYS
+from playagent_runner import action_payloads
 
 
 AMBIGUOUS_ERROR_CODES = {
@@ -57,7 +62,8 @@ class UnresolvedActionStop(RuntimeError):
 
 def _stop_if_outcome_unresolved(result: Dict[str, Any]) -> None:
     error = result.get("errorCode")
-    if error == "GOVERNANCE_RECONCILIATION_REQUIRED":
+    if error in (PHOENIX_DONT_ACT, "HUMAN_CONTROL", "GOVERNANCE_SAFE_STOP",
+                 "GOVERNANCE_RECONCILIATION_REQUIRED"):
         raise UnresolvedActionStop(error, result)
     if result.get("status") == "OUTCOME_UNKNOWN" or error in ("OUTCOME_UNKNOWN", "TRANSPORT_OUTCOME_UNKNOWN"):
         raise UnresolvedActionStop("OUTCOME_UNKNOWN", result)
@@ -241,15 +247,37 @@ class SimpleExternalAgent:
                 "interDecisionMs": inter_ms,
             }
         )
-        _stop_if_outcome_unresolved(body)
-        # Recover from an ordinary stale-state rejection after reading the latest version.
-        if err_code in ("STALE_STATE", "STALE_MODAL_STATE") and self.client.governance.state.value == "SAFE_STOP":
-            fresh, _ = self._timed_world_snapshot()
-            self.client.governance.clear_safe_stop(
-                "refreshed_world_snapshot_after_transition",
-                f":{fresh.get('sequence')}:{fresh.get('stateHash')}",
-            )
+        self._check_outcome(body, battle=False)
         return code, body
+
+    def _check_outcome(self, result: Dict[str, Any], *, battle: bool) -> None:
+        _stop_if_outcome_unresolved(result)
+        gate = self.client.governance
+        if gate.state.value == "RECONCILIATION_REQUIRED":
+            raise UnresolvedActionStop("GOVERNANCE_RECONCILIATION_REQUIRED", result)
+        if gate.state.value != "SAFE_STOP":
+            return
+        reason = gate.last_stop_reason
+        if (reason not in ("REJECTED:STALE_STATE", "REJECTED:STALE_MODAL_STATE")
+                or result.get("status") != "REJECTED" or result.get("ok") is not False
+                or reason != "REJECTED:" + str(result.get("errorCode"))):
+            raise UnresolvedActionStop("GOVERNANCE_SAFE_STOP", result)
+        # A failed refresh or a changed gate must retain the original command ID.
+        try:
+            if battle:
+                snapshot, _ = self._timed_decision_snapshot()
+                fresh = snapshot.get("state") or {}
+            else:
+                fresh, _ = self._timed_world_snapshot()
+        except (HTTPException, OSError, RuntimeError, ValueError) as exc:
+            raise UnresolvedActionStop("GOVERNANCE_SAFE_STOP", result) from exc
+        bid = fresh.get("battleId") if battle else None
+        seq, state_hash = fresh.get("sequence"), fresh.get("stateHash")
+        if (type(seq) is not int or not isinstance(state_hash, str) or not state_hash.strip()
+                or state_hash.strip().lower() == "hash_err" or (battle and not bid)
+                or gate.state.value != "SAFE_STOP" or gate.last_stop_reason != reason
+                or not gate.clear_safe_stop("reobserved_after_stale_state", make_state_version(bid, seq, state_hash))):
+            raise UnresolvedActionStop("GOVERNANCE_SAFE_STOP", result)
 
     def _step_battle(self) -> None:
         # Timed polling for actionable battle snapshot so every read & ambiguous wait is measured accurately.
@@ -285,234 +313,91 @@ class SimpleExternalAgent:
         readiness = snap.get("actionReadiness") or {}
         if readiness.get("reason") == "BATTLE_FINISHING":
             return
-        avail = snap.get("availableActions") or {}
-        modal = snap.get("modalSelection")
-
-        bid = st.get("battleId")
-        seq = st.get("sequence")
-        sh = st.get("stateHash")
-        b_entry = self._ensure_battle_entry(bid) if bid else None
-
-        # Handle blocking CharStatUI if open during battle
         if readiness.get("reason") == "CHAR_STAT_UI_OPEN":
             _, body = self.client.submit_world_action("close_char_stat", {})
-            _stop_if_outcome_unresolved(body)
+            self._check_outcome(body, battle=False)
             return
 
-        # Handle SelectSkillList modal in battle
+        view = compact_decision_view(snap)
+        bid = st.get("battleId")
         if readiness.get("modalState") == "OPEN" or readiness.get("selectSkillModalOpen"):
-            if modal and modal.get("optionsComplete") and modal.get("options"):
-                opt = next((o for o in modal["options"] if o.get("interactable") is True), None)
-                if opt is None:
-                    self._record_ambiguous_retry("NO_INTERACTABLE_MODAL_OPTION", battle_id=bid)
-                    return
-                inter_ms = self._record_decision_tick()
-                if b_entry is not None:
-                    b_entry["totalDecisions"] += 1
-                    b_entry["modalSelections"] += 1
-                t_act = time.perf_counter()
-                code, body = self.client.submit_action(
-                    "select_modal_skill",
-                    bid,
-                    seq,
-                    sh,
-                    payload={
-                        "modalSessionId": modal["modalSessionId"],
-                        "modalRevision": modal["modalRevision"],
-                        "modalOptionId": opt["optionId"],
-                    },
-                )
-                exec_ms = round((time.perf_counter() - t_act) * 1000.0, 2)
-                self.action_exec_ms.append(exec_ms)
-                self.battle_action_exec_ms.append(exec_ms)
-                err_code = body.get("errorCode")
-                if err_code in AMBIGUOUS_ERROR_CODES or body.get("status") == "OUTCOME_UNKNOWN":
-                    self._record_ambiguous_retry(err_code or "OUTCOME_UNKNOWN", battle_id=bid)
-                self._log(
-                    {
-                        "sceneMode": "battle_modal",
-                        "battleId": bid,
-                        "commandType": "select_modal_skill",
-                        "payload": {"modalOptionId": opt["optionId"], "name": opt.get("name")},
-                        "commandId": body.get("commandId"),
-                        "http": code,
-                        "status": body.get("status"),
-                        "ok": body.get("ok"),
-                        "errorCode": err_code,
-                        "message": body.get("message"),
-                        "stateReadMs": last_read_ms,
-                        "actionExecMs": exec_ms,
-                        "interDecisionMs": inter_ms,
-                    }
-                )
-                _stop_if_outcome_unresolved(body)
-                self._clear_stale_if_needed()
-            else:
-                self._record_ambiguous_retry("MODAL_OPTIONS_INCOMPLETE", battle_id=bid)
-            return
-
-        if not readiness.get("ready"):
+            modal = view.get("modal") or {}
+            choices = {o["optionId"] for o in modal.get("options") or []
+                       if o.get("interactable") is True and o.get("optionId")}
+            payload = next((p for p in action_payloads(view, "select_modal_skill")
+                            if p.get("modalOptionId") in choices), None)
+            if payload is None:
+                self._record_ambiguous_retry("NO_INTERACTABLE_MODAL_OPTION" if modal.get("optionsComplete")
+                                             else "MODAL_OPTIONS_INCOMPLETE", battle_id=bid)
+                return
+            command = "select_modal_skill"
+        elif readiness.get("ready") is True:
+            command, payload = self._battle_choice(snap, view)
+            if command is None:
+                time.sleep(0.3)
+                return
+        else:
             time.sleep(0.3)
             return
 
-        # 1. Play any feasible supported card (prefer lowest cost, attack enemy or heal lowest ally)
-        enemies = [e for e in (st.get("enemies") or []) if not e.get("dead")]
-        allies = [a for a in (st.get("allies") or []) if not a.get("dead")]
-        enemy_ids = {e["id"] for e in enemies}
-        ally_hp = {a["id"]: (a.get("hp", 100) / max(1, a.get("maxHP", 100))) for a in allies}
+        inter_ms = self._record_decision_tick()
+        if bid:
+            entry = self._ensure_battle_entry(bid)
+            entry["totalDecisions"] += 1
+            counter = {"select_modal_skill": "modalSelections", "play_card": "cardsPlayed",
+                       "use_fixed_ability": "fixedAbilitiesUsed", "end_turn": "endTurns"}[command]
+            entry[counter] += 1
+        t_act = time.perf_counter()
+        code, body = self.client.submit_action(command, bid, st.get("sequence"), st.get("stateHash"), payload=payload)
+        exec_ms = round((time.perf_counter() - t_act) * 1000.0, 2)
+        self.action_exec_ms.append(exec_ms)
+        self.battle_action_exec_ms.append(exec_ms)
+        err_code = body.get("errorCode")
+        if err_code in AMBIGUOUS_ERROR_CODES or body.get("status") == "OUTCOME_UNKNOWN":
+            self._record_ambiguous_retry(err_code or "OUTCOME_UNKNOWN", battle_id=bid)
+        self._log({
+            "sceneMode": "battle_modal" if command == "select_modal_skill" else "battle",
+            "battleId": bid, "turn": st.get("turn"), "ap": (st.get("mana") or {}).get("current"),
+            "commandType": command, "payload": payload, "commandId": body.get("commandId"),
+            "http": code, "status": body.get("status"), "ok": body.get("ok"),
+            "errorCode": err_code, "message": body.get("message"),
+            "stateReadMs": last_read_ms, "actionExecMs": exec_ms, "interDecisionMs": inter_ms,
+        })
+        self._check_outcome(body, battle=True)
 
-        feasible_cards = [
-            c for c in (avail.get("cards") or []) if c.get("feasible") and c.get("supported") and not c.get("masked")
-        ]
-        feasible_cards.sort(key=lambda c: (c.get("displayedCost") if c.get("displayedCost") is not None else 99))
+    @staticmethod
+    def _battle_choice(snap, view):
+        """Rank only Runner payloads, keeping the original cost and immunity preferences."""
+        state, actions = snap["state"], snap.get("availableActions") or {}
+        enemy_hp = {e["id"]: e.get("hp", 9999) for e in state.get("enemies") or [] if not e.get("dead")}
+        ally_hp = {a["id"]: a.get("hp", 100) / max(1, a.get("maxHP", 100))
+                   for a in state.get("allies") or [] if not a.get("dead")}
 
-        for card in feasible_cards:
-            payload: Dict[str, Any] = {"cardInstanceId": card["cardInstanceId"]}
-            immune = set(card.get("directDamageImmuneTargetIds") or [])
-            valid_targets = [tid for tid in card.get("validTargetIds") or [] if tid not in immune]
-            if immune and not valid_targets:
-                continue
-            if card.get("requiresTarget"):
-                if not valid_targets:
+        cards = sorted(actions.get("cards") or [],
+                       key=lambda c: c["displayedCost"] if c.get("displayedCost") is not None else 99)
+        for command, source, rows in (("play_card", "cardInstanceId", cards),
+                                      ("use_fixed_ability", "actorId", actions.get("fixedAbilities") or [])):
+            by_source = {}
+            for payload in action_payloads(view, command):
+                by_source.setdefault(payload[source], []).append(payload)
+            for row in rows:
+                if row.get("masked"):
                     continue
-                enemy_targets = [tid for tid in valid_targets if tid in enemy_ids]
-                if enemy_targets:
-                    e_map = {e["id"]: e.get("hp", 9999) for e in enemies}
-                    enemy_targets.sort(key=lambda tid: e_map.get(tid, 9999))
-                    payload["targetActorId"] = enemy_targets[0]
-                else:
-                    valid_targets.sort(key=lambda tid: ally_hp.get(tid, 1.0))
-                    payload["targetActorId"] = valid_targets[0]
-            inter_ms = self._record_decision_tick()
-            if b_entry is not None:
-                b_entry["totalDecisions"] += 1
-                b_entry["cardsPlayed"] += 1
-            t_act = time.perf_counter()
-            code, body = self.client.submit_action("play_card", bid, seq, sh, payload=payload)
-            exec_ms = round((time.perf_counter() - t_act) * 1000.0, 2)
-            self.action_exec_ms.append(exec_ms)
-            self.battle_action_exec_ms.append(exec_ms)
-            err_code = body.get("errorCode")
-            if err_code in AMBIGUOUS_ERROR_CODES or body.get("status") == "OUTCOME_UNKNOWN":
-                self._record_ambiguous_retry(err_code or "OUTCOME_UNKNOWN", battle_id=bid)
-            self._log(
-                {
-                    "sceneMode": "battle",
-                    "battleId": bid,
-                    "turn": st.get("turn"),
-                    "ap": (st.get("mana") or {}).get("current"),
-                    "commandType": "play_card",
-                    "payload": {**payload, "cardName": card.get("name")},
-                    "commandId": body.get("commandId"),
-                    "http": code,
-                    "status": body.get("status"),
-                    "ok": body.get("ok"),
-                    "errorCode": err_code,
-                    "message": body.get("message"),
-                    "stateReadMs": last_read_ms,
-                    "actionExecMs": exec_ms,
-                    "interDecisionMs": inter_ms,
-                }
-            )
-            _stop_if_outcome_unresolved(body)
-            self._clear_stale_if_needed()
-            return
-
-        # 2. Try feasible fixed ability
-        for fa in (avail.get("fixedAbilities") or []):
-            if not (fa.get("feasible") and fa.get("supported")):
-                continue
-            payload = {"actorId": fa["actorId"]}
-            immune = set(fa.get("directDamageImmuneTargetIds") or [])
-            valid_targets = [tid for tid in fa.get("validTargetIds") or [] if tid not in immune]
-            if immune and not valid_targets:
-                continue
-            if fa.get("requiresTarget"):
-                if not valid_targets:
+                immune = set(row.get("directDamageImmuneTargetIds") or [])
+                if immune and not set(row.get("validTargetIds") or []) - immune:
                     continue
-                enemy_targets = [tid for tid in valid_targets if tid in enemy_ids]
-                payload["targetActorId"] = enemy_targets[0] if enemy_targets else valid_targets[0]
-            inter_ms = self._record_decision_tick()
-            if b_entry is not None:
-                b_entry["totalDecisions"] += 1
-                b_entry["fixedAbilitiesUsed"] += 1
-            t_act = time.perf_counter()
-            code, body = self.client.submit_action("use_fixed_ability", bid, seq, sh, payload=payload)
-            exec_ms = round((time.perf_counter() - t_act) * 1000.0, 2)
-            self.action_exec_ms.append(exec_ms)
-            self.battle_action_exec_ms.append(exec_ms)
-            err_code = body.get("errorCode")
-            if err_code in AMBIGUOUS_ERROR_CODES or body.get("status") == "OUTCOME_UNKNOWN":
-                self._record_ambiguous_retry(err_code or "OUTCOME_UNKNOWN", battle_id=bid)
-            self._log(
-                {
-                    "sceneMode": "battle",
-                    "battleId": bid,
-                    "turn": st.get("turn"),
-                    "commandType": "use_fixed_ability",
-                    "payload": payload,
-                    "commandId": body.get("commandId"),
-                    "http": code,
-                    "status": body.get("status"),
-                    "ok": body.get("ok"),
-                    "errorCode": err_code,
-                    "message": body.get("message"),
-                    "stateReadMs": last_read_ms,
-                    "actionExecMs": exec_ms,
-                    "interDecisionMs": inter_ms,
-                }
-            )
-            _stop_if_outcome_unresolved(body)
-            self._clear_stale_if_needed()
-            return
-
-        # 3. End turn
-        if avail.get("canEndTurn"):
-            inter_ms = self._record_decision_tick()
-            if b_entry is not None:
-                b_entry["totalDecisions"] += 1
-                b_entry["endTurns"] += 1
-            t_act = time.perf_counter()
-            code, body = self.client.submit_action("end_turn", bid, seq, sh, payload={})
-            exec_ms = round((time.perf_counter() - t_act) * 1000.0, 2)
-            self.action_exec_ms.append(exec_ms)
-            self.battle_action_exec_ms.append(exec_ms)
-            err_code = body.get("errorCode")
-            if err_code in AMBIGUOUS_ERROR_CODES or body.get("status") == "OUTCOME_UNKNOWN":
-                self._record_ambiguous_retry(err_code or "OUTCOME_UNKNOWN", battle_id=bid)
-            self._log(
-                {
-                    "sceneMode": "battle",
-                    "battleId": bid,
-                    "turn": st.get("turn"),
-                    "commandType": "end_turn",
-                    "commandId": body.get("commandId"),
-                    "http": code,
-                    "status": body.get("status"),
-                    "ok": body.get("ok"),
-                    "errorCode": err_code,
-                    "message": body.get("message"),
-                    "stateReadMs": last_read_ms,
-                    "actionExecMs": exec_ms,
-                    "interDecisionMs": inter_ms,
-                }
-            )
-            _stop_if_outcome_unresolved(body)
-            self._clear_stale_if_needed()
-            return
-
-        time.sleep(0.3)
-
-    def _clear_stale_if_needed(self) -> None:
-        if self.client.governance.state.value == "SAFE_STOP":
-            try:
-                s = self.client.decision_snapshot().get("state") or {}
-                self.client.governance.clear_safe_stop(
-                    "auto_refresh_after_stale_state",
-                    f"{s.get('battleId') or ''}:{s.get('sequence')}:{s.get('stateHash')}",
-                )
-            except Exception:
-                pass
+                options = [p for p in by_source.get(row.get(source), []) if p.get("targetActorId") not in immune]
+                if not options:
+                    continue
+                enemies = [p for p in options if p.get("targetActorId") in enemy_hp]
+                if command == "use_fixed_ability":
+                    return command, (enemies or options)[0]
+                if enemies:
+                    return command, min(enemies, key=lambda p: enemy_hp[p["targetActorId"]])
+                return command, min(options, key=lambda p: ally_hp.get(p.get("targetActorId"), 1.0))
+        for payload in action_payloads(view, "end_turn"):
+            return "end_turn", payload
+        return None, None
 
     def _step_camp_center(self, world: Dict[str, Any], overworld: Dict[str, Any],
                           actions: List[Dict[str, Any]], walks: Dict[str, Dict[str, Any]]) -> bool:
@@ -642,6 +527,76 @@ class SimpleExternalAgent:
             payload = dict(payload, durationMs=min(payload.get("durationMs", 350), CAMP_CENTER_PROBE_MS))
         self._submit_world(world, "overworld_move_direction", payload)
 
+    def _step_startup(self, world: Dict[str, Any]) -> None:
+        if world.get("decisionReadiness", "READY") != "READY":
+            return
+        actions = [a for a in world.get("availableWorldActions") or []
+                   if isinstance(a, dict) and a.get("enabled") is True and not a.get("blockedReason")
+                   and isinstance(a.get("payload"), dict)]
+
+        def offer(command, **fields):
+            return next((a for a in actions if a.get("commandType") == command
+                         and all(type(a["payload"].get(k)) is type(v) and a["payload"][k] == v
+                                 for k, v in fields.items())), None)
+
+        mode = world["sceneMode"]
+        if mode == "intro":
+            action = offer("intro_continue")
+        elif mode == "title":
+            load = self.target_save_slot is not None and not self.slot_selected
+            action = offer("title_open_saves" if load else "title_start_game")
+        elif mode == "save_select":
+            if self.slot_selected:
+                return
+            slot = self.target_save_slot if self.target_save_slot is not None else 2
+            action = offer("save_slot_select", slotIndex=slot)
+        elif mode == "keep_playing":
+            action = offer("keep_playing_continue")
+        elif mode == "ark":
+            # The three passages share a command. Only the public action label
+            # distinguishes a door from an unrelated field object in this frame.
+            ark = world.get("ark") or {}
+            area = ark.get("area")
+            labels = {"bedroom": "Exit Lucy's Bedroom", "exterior": "Enter Departure Hall",
+                      "departure_hall": "Depart for Stage 1-1"}
+            action = next((a for a in actions if a.get("commandType") == "field_interact_object"
+                           and a.get("label") in labels.values()
+                           and (area is None or a["label"] == labels.get(area))), None)
+            if not action and area in (None, "departure_hall"):
+                action = offer("ark_start_run")
+            if not action and area in ("exterior", "departure_hall"):
+                action = offer("overworld_move_direction", direction=ark.get("eastDoorDirection") or "D")
+        elif mode == "mode_select":
+            action = offer("mode_select", mode="normal")
+        elif mode == "skin_skill_select":
+            options = (world.get("starterSkills") or {}).get("options") or []
+            if any(o.get("selected") is True for o in options):
+                action = offer("skin_skill_confirm")
+            else:
+                action = offer("skin_skill_select")
+                if not options and not action:
+                    action = offer("skin_skill_confirm")
+        elif mode == "pre_run_char_select":
+            party = world.get("preRun") or {}
+            action = offer("pre_run_start")
+            if not action and (party.get("selectedCount") or 0) < (party.get("requiredCount") or 2):
+                for member in party.get("characters") or []:
+                    if member.get("locked") or member.get("selected"):
+                        continue
+                    action = offer("pre_run_toggle_char", charIndex=member["index"])
+                    if action:
+                        break
+                if not action:
+                    action = offer("pre_run_random_select")
+        else:
+            return
+        if action:
+            command = action["commandType"]
+            code, body = self._submit_world(world, command, action["payload"])
+            if (command == "save_slot_select" and code == 200 and body.get("ok") is True
+                    and body.get("status") == "SUCCEEDED"):
+                self.slot_selected = True
+
     def _step_world(self, world: Dict[str, Any]) -> bool:
         """Execute one non-combat step. Returns True if run reached terminal completion."""
         mode = world.get("sceneMode") or "unknown"
@@ -702,6 +657,10 @@ class SimpleExternalAgent:
             self._submit_world(world, "result_continue", {})
             return True
 
+        if mode == "select_skill" and (world.get("writeProtection") or {}).get("drawWriteBlocked") is True:
+            # The Draw purchase has its own binding even when generic options are unreadable.
+            return self._step_select_skill(world)
+
         if world.get("decisionReadiness") == "UNREADABLE_DECISION":
             self._log(
                 {
@@ -717,49 +676,9 @@ class SimpleExternalAgent:
         if mode == "dialogue":
             return self._step_dialogue(world)
 
-        if mode == "intro":
-            self._submit_world(world, "intro_continue", {})
-            return False
-
-        if mode == "title":
-            if self.target_save_slot is not None and not self.slot_selected:
-                self._submit_world(world, "title_open_saves", {})
-            else:
-                self._submit_world(world, "title_start_game", {})
-            return False
-
-        if mode == "save_select":
-            slot = self.target_save_slot if self.target_save_slot is not None else 2
-            self.slot_selected = True
-            self._submit_world(world, "save_slot_select", {"slotIndex": slot})
-            return False
-
-        if mode == "keep_playing":
-            self._submit_world(world, "keep_playing_continue", {})
-            return False
-
-        if mode == "ark":
-            self._submit_world(world, "ark_start_run", {})
-            return False
-
-        if mode == "mode_select":
-            self._submit_world(world, "mode_select", {"mode": "normal"})
-            return False
-
-        if mode == "skin_skill_select":
-            self._submit_world(world, "skin_skill_confirm", {})
-            return False
-
-        if mode == "pre_run_char_select":
-            pr = world.get("preRun") or {}
-            if pr.get("canStart") and (pr.get("selectedCount") or 0) >= (pr.get("requiredCount") or 2):
-                self._submit_world(world, "pre_run_start", {})
-            else:
-                chars = [c for c in (pr.get("characters") or []) if not c.get("locked") and not c.get("selected")]
-                if chars:
-                    self._submit_world(world, "pre_run_toggle_char", {"charIndex": chars[0]["index"]})
-                else:
-                    self._submit_world(world, "pre_run_random_select", {})
+        if mode in ("intro", "title", "save_select", "keep_playing", "ark", "mode_select",
+                    "skin_skill_select", "pre_run_char_select"):
+            self._step_startup(world)
             return False
 
         if mode == "reward":
@@ -898,21 +817,21 @@ class SimpleExternalAgent:
         return False
 
     def _step_select_skill(self, world: Dict[str, Any]) -> bool:
-        ss = world.get("selectSkill") or {}
-        opts = [o for o in (ss.get("options") or []) if o.get("interactable", True)]
-        if opts:
-            self._submit_world(
-                world,
-                "world_select_skill",
-                {
-                    "modalSessionId": ss.get("modalSessionId"),
-                    "modalRevision": ss.get("modalRevision"),
-                    "modalOptionId": opts[0].get("optionId"),
-                    "optionIndex": opts[0].get("optionIndex", 0),
-                },
-            )
-        elif ss.get("canCancel"):
-            self._submit_world(world, "world_cancel_ui", {})
+        view = compact_decision_view(world)
+        safety = view.get("safety") or {}
+        if safety.get("drawRecoveryRequired"):
+            return False
+        draw = safety.get("drawWriteBlocked") is True
+        for payload in action_payloads(view, "world_select_skill"):
+            if draw or set(payload).intersection(DRAW_KEYS):
+                if set(payload) != set(DRAW_KEYS) or not all(isinstance(v, str) and v.strip() for v in payload.values()):
+                    continue
+            self._submit_world(world, "world_select_skill", payload)
+            return False
+        if not draw and (world.get("selectSkill") or {}).get("canCancel"):
+            cancel = next(action_payloads(view, "world_cancel_ui"), None)
+            if cancel is not None:
+                self._submit_world(world, "world_cancel_ui", cancel)
         return False
 
     def _step_camp(self, world: Dict[str, Any]) -> bool:
@@ -1268,6 +1187,7 @@ class SimpleExternalAgent:
         t0 = time.time()
         terminated_normally = False
         stop_reason = "MAX_STEPS_REACHED"
+        stop_command_id = None
 
         for i in range(1, self.max_steps + 1):
             self.step_num = i
@@ -1331,9 +1251,10 @@ class SimpleExternalAgent:
                 break
             except UnresolvedActionStop as exc:
                 stop_reason = exc.reason
+                stop_command_id = exc.result.get("commandId")
                 self._log({
                     "sceneMode": mode, "commandType": "UNRESOLVED_ACTION_STOP", "message": str(exc),
-                    "commandId": exc.result.get("commandId"), "actionCommandType": exc.result.get("commandType"),
+                    "commandId": stop_command_id, "actionCommandType": exc.result.get("commandType"),
                     "status": exc.result.get("status"), "errorCode": exc.result.get("errorCode"),
                 })
                 break
@@ -1365,6 +1286,7 @@ class SimpleExternalAgent:
         return {
             "terminatedNormally": terminated_normally,
             "stopReason": stop_reason,
+            "stopCommandId": stop_command_id,
             "steps": self.step_num,
             "elapsedSeconds": round(time.time() - t0, 1),
             "battlesStarted": self.battles_started,

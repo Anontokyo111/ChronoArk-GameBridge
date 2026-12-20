@@ -8,8 +8,20 @@ namespace ChronoArkGameBridge
 {
     internal sealed partial class WorldActionExecutor
     {
-        private WorldTriggerResult ExecEquipInventoryItem(WorldSnapshotDto before, CommandPayload p)
+        internal static bool CanEquipFromInventory(WorldSnapshotDto snap, FieldInput input)
         {
+            // A window can own input before its pad layout is installed. Conversely,
+            // direct CharEquipInven swaps never enter PadUse2's stale layout branch.
+            return input != FieldInput.Blocked && snap.sceneMode != "reward" && snap.sceneMode != "event"
+                && snap.activeUiType != typeof(RewardInven).Name && snap.activeUiType != typeof(RandomEventUI).Name;
+        }
+
+        internal WorldTriggerResult ExecEquipInventoryItem(WorldSnapshotDto before, CommandPayload p, FieldInput input)
+        {
+            // Even resolving the native inventory can call AllyWindow.EquipUpdate().
+            if (!CanEquipFromInventory(before, input))
+                return WorldTriggerResult.Reject(409, "PAD_INPUT_OWNER", "An item selector owns input.", before);
+
             // If a prior equip transaction could not prove full restoration or suffered post-compensation drift,
             // block subsequent equip writes until reconciliation/operator inspection clears it.
             CheckPostCompensationEquipDrift();

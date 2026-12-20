@@ -2,6 +2,7 @@
 import argparse
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -11,6 +12,95 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bridge_client import GameBridgeClient
 from bridge_control.journal import ActionJournal, RESOLUTIONS
+from bridge_control.outcomes import PHOENIX_DONT_ACT, PHOENIX_STOP, ResultClassification
+from bridge_control.results import classify_recorded_command_result
+
+
+def _pid_gone(pid):
+    # PID reuse or access denied must leave the hold intact. os.kill(pid, 0)
+    # is not a non-destructive existence check on Windows.
+    if os.name == "nt":
+        import _winapi
+        if pid > 0xffffffff:
+            return False
+        try:
+            handle = _winapi.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        except OSError as exc:
+            return exc.winerror == 87  # ERROR_INVALID_PARAMETER: no such PID
+        _winapi.CloseHandle(handle)
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        pass
+    return False
+
+
+def _remove_marker(path, expected, *, orphan=False):
+    # A player may have taken over since the PID check. Pin the file against
+    # writes and replacement on Windows and delete by the verified handle.
+    if path.is_symlink():
+        raise ValueError("Unexpected hold link")
+    if os.name == "nt":
+        import _winapi
+        import ctypes
+        import msvcrt
+        # GENERIC_READ | DELETE, FILE_SHARE_READ, OPEN_EXISTING, OPEN_REPARSE_POINT.
+        handle = _winapi.CreateFile(str(path), 0x80010000, 1, 0, 3, 0x00200000, 0)
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except Exception:
+            _winapi.CloseHandle(handle)
+            raise
+        stream = os.fdopen(fd, "rb")
+    else:
+        import fcntl
+        stream = path.open("rb")
+    with stream:
+        if os.name != "nt":
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        if stream.read(len(expected) + 1) != expected:
+            raise ValueError("Control marker changed")
+        if orphan:
+            # Retain the exact dead operator token outside the game's .hold
+            # namespace. If the audit copy fails, do not remove the marker.
+            audit = path.with_name(f"{path.name}.orphan-{time.time_ns()}")
+            with audit.open("xb") as out:
+                out.write(expected)
+                out.flush()
+                os.fsync(out.fileno())
+        if os.name == "nt":
+            disposition = ctypes.c_int(1)  # FileDispositionInfo.DeleteFile
+            if not ctypes.windll.kernel32.SetFileInformationByHandle(
+                    ctypes.c_void_p(handle), 4, ctypes.byref(disposition), ctypes.sizeof(disposition)):
+                raise ctypes.WinError()
+        else:
+            if not os.path.samestat(os.fstat(stream.fileno()), path.lstat()):
+                raise ValueError("Control marker replaced")
+            path.unlink()
+
+
+def _check_operator(path, marker):
+    match = re.fullmatch(rb"operator:([1-9][0-9]{0,9}):[0-9a-f]{32}", marker)
+    if not match or not _pid_gone(int(match[1])):
+        raise ValueError("Another operator holds control or ownership cannot be verified")
+    _remove_marker(path, marker, orphan=True)
+    # A recovery is never a human confirmation. Require a new explicit decision.
+    raise ValueError("Orphan operator hold archived. Recheck the original receipt and confirm again.")
+
+
+def _check_previous_hold(path):
+    # Even an operator killed *after* COMMIT can leave a stale hold, with
+    # neither a pending row nor an available receipt on the next invocation.
+    try:
+        with path.open("rb") as stream:
+            token = stream.read(64)
+    except FileNotFoundError:
+        return
+    if token.startswith(b"operator:"):
+        _check_operator(path, token)
 
 
 @contextmanager
@@ -20,20 +110,21 @@ def _operator_hold(path):
         stream = path.open("xb")
     except FileExistsError:
         with path.open("rb") as existing:
-            if existing.read(9) == b"operator:":
-                raise ValueError("Another operator holds control")
-            yield False
-        return
+            token = existing.read(64)
+            if not token.startswith(b"operator:"):
+                yield False
+                return
+        _check_operator(path, token)
 
-    marker = b"operator:" + uuid4().hex.encode("ascii")
+    marker = f"operator:{os.getpid()}:{uuid4().hex}".encode("ascii")
     try:
         with stream:
             stream.write(marker)
             stream.flush()
             yield True
     finally:
-        if path.exists() and path.read_bytes() == marker:
-            path.unlink()
+        if path.exists():
+            _remove_marker(path, marker)
 
 
 def resolve_unknown(client, session, slot, cid, resolution):
@@ -62,22 +153,30 @@ def resolve_unknown(client, session, slot, cid, resolution):
 
     binding, _ = health()
     journal = ActionJournal(session, slot)
+    hold = journal.path.parent / f"human-{session}.hold"
+    _check_previous_hold(hold)
     pending = journal.pending().get(cid)
     if not pending or journal.ambiguous(cid) or not re.fullmatch("[0-9a-f]{64}", pending.request_fingerprint or ""):
         raise ValueError("Missing or ambiguous original reservation")
     code, result = client.get_result(cid)
     if (code not in (200, 504) or not isinstance(result, dict)
             or result.get("commandId") != cid or result.get("ok") is not False
-            or result.get("commandType") != pending.command_type or result.get("status") != "OUTCOME_UNKNOWN"
+            or result.get("commandType") != pending.command_type
             or result.get("requestFingerprint") != pending.request_fingerprint
             or result.get("sessionId", session) != session or result.get("writeSlot", slot) != slot):
+        raise ValueError("Original unknown receipt mismatch")
+    if pending.reason == PHOENIX_STOP or result.get("errorCode") == PHOENIX_DONT_ACT:
+        classified = classify_recorded_command_result(result, code, pending)
+        if (code != 200 or classified.kind != ResultClassification.SAFE_STOP
+                or classified.reason != PHOENIX_STOP):
+            raise ValueError("Original Phoenix refusal mismatch")
+    elif result.get("status") != "OUTCOME_UNKNOWN":
         raise ValueError("Original unknown receipt mismatch")
     if result.get("worldSnapshot") is not None:
         validate(result["worldSnapshot"], True)
     if result.get("snapshot") is not None:
         battle = result["snapshot"]
         validate(battle.get("state") if isinstance(battle, dict) else None, False)
-    hold = journal.path.parent / f"human-{session}.hold"
     with _operator_hold(hold) as temporary:
         deadline = time.monotonic() + 2
         while True:
@@ -115,6 +214,9 @@ def main():
     if not sys.stdin.isatty() or not 1 <= args.port <= 65535:
         parser.error("Interactive operator terminal and valid local port required")
     print(args.session, args.slot, args.command_id, args.resolution)
+    pending = ActionJournal(args.session, args.slot).pending().get(args.command_id)
+    if pending and pending.reason == PHOENIX_STOP:
+        print("PHOENIX_DONT_ACT: check AP, cooldowns and the hand before confirming. Do not retry.")
     if input("Confirm the displayed decision by typing the original command ID: ") != args.command_id:
         parser.error("Cancelled")
     client = GameBridgeClient(f"http://127.0.0.1:{args.port}")

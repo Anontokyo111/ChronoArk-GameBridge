@@ -45,18 +45,23 @@ namespace ChronoArkGameBridge
             dto.interactionPrompt = ReadFieldInteractionPrompt(field);
         }
 
-        private static OverworldMapDto ReadOverworld(StageSystem stage)
+        internal static OverworldMapDto ReadOverworldSummary(StageSystem stage)
         {
-            var dto = new OverworldMapDto
+            return new OverworldMapDto
             {
                 stageKey = stage.StageData != null ? stage.StageData.Key : null,
                 // GDEStageData.Camp selects a boss that leads to camp.
                 isCamp = stage.StageData != null && CampActions.IsCampStage(stage.StageData.Key),
                 canNextStage = stage.CanNextStage,
-                clearMap = stage.ClearMap,
+                // The native ClearMap getter also opens the door.
+                clearMap = stage.CanNextStage,
                 canOpenCharStat = PlayData.TSavedata == null || PlayData.TSavedata.CanOpenCharStat
             };
+        }
 
+        private static OverworldMapDto ReadOverworld(StageSystem stage)
+        {
+            var dto = ReadOverworldSummary(stage);
             HexMap hex = stage.Map;
             if (hex == null || hex.MapObject == null) return dto;
 
@@ -103,27 +108,9 @@ namespace ChronoArkGameBridge
                     }
                     playerReady = player != null && player.activeInHierarchy && pc.isActiveAndEnabled;
                 }
-                if (pc != null && pc.Coll != null)
+                if (pc != null && pc.isActiveAndEnabled && pc.Coll != null && pc.Coll.enabled)
                 {
-                    EventObject nearEv = pc.Coll.gameObject.GetComponent<EventObject>();
-                    var chest = chestFrame != null ? EndgameSanctuaryActions.ChestComponent(nearEv) : null;
-                    var chestAppearance = chest != null ? EndgameSanctuaryActions.ReadChest(chestFrame, nearEv, chest,
-                        EndgameSanctuaryActions.HasChestAppearance, keys) : null;
-                    bool openTile = nearEv != null && (nearEv.Tile == null || nearEv.Tile.Info != null && nearEv.Tile.Info.Open);
-                    if (openTile && nearEv.gameObject.activeInHierarchy && (chest == null || chestAppearance != null))
-                    {
-                        dto.nearbyInteractable = new NearbyInteractableDto
-                        {
-                            name = (nearEv.ObjectData != null && !string.IsNullOrEmpty(nearEv.ObjectData.Name))
-                                ? Clean(nearEv.ObjectData.Name)
-                                : nearEv.gameObject.name,
-                            gameObjectName = nearEv.gameObject.name,
-                            guardedByMonster = nearEv.Monster && nearEv.MonsterEvent != null,
-                            lockedByKey = chestAppearance != null ? chestAppearance.requiresKey :
-                                nearEv.Lock && nearEv.unlockEvent != null,
-                            usable = !nearEv.BUseless
-                        };
-                    }
+                    dto.nearbyInteractable = ReadNearbyInteractable(pc.Coll.GetComponent<EventObject>(), chestFrame, keys);
                 }
             }
             catch (Exception) { }
@@ -224,8 +211,8 @@ namespace ChronoArkGameBridge
 
                     if (displayTile != null && displayTile.On && !displayTile.FalseView)
                     {
-                        Sprite sprite = ReadVisibleSprite(displayTile.MyImage);
-                        vTile.mapIcon = ReadMapIcon(displayTile.Master, sprite);
+                        var visibleMarker = ReadMapMarker(tile, displayTile, x, y);
+                        vTile.mapIcon = visibleMarker != null ? visibleMarker.mapIcon : null;
                         if (vTile.mapIcon != null)
                             vTile.mapIconTint = "#" + ColorUtility.ToHtmlStringRGBA(displayTile.MyImage.color);
                         if (!groundOnly && dto.fullMapOpen && vTile.mapIcon != null)
@@ -259,7 +246,7 @@ namespace ChronoArkGameBridge
                         }
                     }
                     if (IsTileEventVisible(evObj) && (!dto.isCamp || EndgameTrueEndingActions.VisibleEvent(evObj)) &&
-                        (!isBossTile || (!kingEntrance && stage.ClearMap)))
+                        (!isBossTile || (!kingEntrance && stage.CanNextStage)))
                     {
                         vTile.hasInteractable = true;
                         vTile.interactableUsed = evObj.BUseless || (hw != null && hw.Used);
@@ -361,6 +348,37 @@ namespace ChronoArkGameBridge
             return source != null && source.GetComponent<TouchEvent>() == null ? source : null;
         }
 
+        private static NearbyInteractableDto ReadNearbyInteractable(EventObject source, EndgameFrame frame, int? keys)
+        {
+            if (!VisibleNearbyEvent(source)) return null;
+            var chest = frame != null ? EndgameSanctuaryActions.ChestComponent(source) : null;
+            var appearance = chest != null ? EndgameSanctuaryActions.ReadChest(frame, source, chest,
+                EndgameSanctuaryActions.HasChestAppearance, keys) : null;
+            if (chest != null && appearance == null) return null;
+            return new NearbyInteractableDto
+            {
+                name = NearbyLabel(source.ObjectData != null ? source.ObjectData.Name : null),
+                gameObjectName = null,
+                guardedByMonster = source.Monster && source.MonsterEvent != null,
+                lockedByKey = appearance != null ? appearance.requiresKey : source.Lock && source.unlockEvent != null,
+                usable = !source.BUseless
+            };
+        }
+
+        internal static string NearbyLabel(string publicName)
+        {
+            var label = Clean(publicName);
+            return string.IsNullOrWhiteSpace(label) ? "Interactable" : label;
+        }
+
+        private static bool VisibleNearbyEvent(EventObject source)
+        {
+            if (!IsTileEventVisible(source) || source.Tile == null || source.Tile.Info == null ||
+                !source.Tile.Info.Open || !ReferenceEquals(ReadTileEvent(source.Tile), source)) return false;
+            var type = source.Tile.Info.Type;
+            return type != null && !type.FakeWall && EndgameTrueEndingActions.VisibleEvent(source);
+        }
+
         internal static bool IsTileEventVisible(EventObject source)
         {
             if (source == null || !source.isActiveAndEnabled) return false;
@@ -382,11 +400,10 @@ namespace ChronoArkGameBridge
         internal static VisibleMapMarkerDto ReadMapMarker(MapTile tile, MiniHex marker, int x, int y)
         {
             // Fogout(false) activates the native map marker without opening the underlying tile.
-            if (marker == null || !ReferenceEquals(marker.MyTile, tile) || !marker.gameObject.activeSelf)
+            if (tile == null || marker == null || !ReferenceEquals(marker.MyTile, tile) ||
+                !EndgameTrueEndingActions.VisibleUi(marker) || !EndgameTrueEndingActions.VisibleUi(marker.MyImage))
                 return null;
-            Image image = marker.MyImage;
-            string icon = image != null && image.enabled && image.gameObject.activeSelf && image.color.a > 0f
-                ? ReadMapIcon(marker.Master, image.overrideSprite) : null;
+            string icon = ReadMapIcon(marker.Master, ReadVisibleSprite(marker.MyImage));
             return ProjectMapMarker(x, y, marker.On, marker.FalseView, icon);
         }
 

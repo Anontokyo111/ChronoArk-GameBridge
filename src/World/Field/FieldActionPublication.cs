@@ -14,7 +14,7 @@ namespace ChronoArkGameBridge
             {
                 var fo = snap.fieldObjects[i];
                 if (fo.used) continue;
-                string label = "Interact " + (fo.name ?? fo.gameObjectName);
+                string label = "Interact " + FieldLabel(fo.name, fo.index);
                 string description = "Walk to and interact with this object";
                 switch (fo.arkPassage)
                 {
@@ -44,6 +44,26 @@ namespace ChronoArkGameBridge
                 new Dictionary<string, object> { { "optionIndex", index } }, blocked == null, blocked);
         }
 
+        internal static string FieldLabel(string displayName, int index)
+        {
+            return string.IsNullOrWhiteSpace(displayName) ? "Object " + (index + 1) : displayName;
+        }
+
+        internal static bool SceneEventVisible(bool tileVisible, bool fogOpen, bool sceneVisible)
+        {
+            return tileVisible && fogOpen && sceneVisible;
+        }
+
+        private static bool VisibleSceneEvent(EventObject ev, ArkPassage passage)
+        {
+            if (ev == null) return false;
+            // Only known passage triggers may borrow their doorway art from the surrounding map.
+            return SceneEventVisible(IsTileEventVisible(ev),
+                ev.Tile == null || (ev.Tile.Info != null && ev.Tile.Info.Open),
+                passage == ArkPassage.None ? EndgameTrueEndingActions.VisibleEvent(ev)
+                    : WorldActionExecutor.ArkPassageVisible(ev));
+        }
+
         private static List<FieldObjectDto> ReadFieldObjects(ArkCode ark)
         {
             var list = new List<FieldObjectDto>();
@@ -56,10 +76,8 @@ namespace ChronoArkGameBridge
                     EventObject ev = objs[i];
                     if (ev == null || !ev.gameObject.activeInHierarchy || ev.BUseless) continue;
                     var passage = WorldActionExecutor.IdentifyArkPassage(ark, ev);
-                    if (passage != ArkPassage.None && !WorldActionExecutor.ArkPassageVisible(ev)) continue;
-                    string label = (ev.ObjectData != null && !string.IsNullOrEmpty(ev.ObjectData.Name))
-                        ? Clean(ev.ObjectData.Name)
-                        : ev.gameObject.name;
+                    if (!VisibleSceneEvent(ev, passage)) continue;
+                    string label = FieldLabel(ev.ObjectData != null ? Clean(ev.ObjectData.Name) : null, list.Count);
                     Vector3 pos = ev.transform.position;
                     list.Add(new FieldObjectDto
                     {
@@ -67,7 +85,7 @@ namespace ChronoArkGameBridge
                         arkPassage = passage,
                         nativeTarget = ev,
                         name = label,
-                        gameObjectName = ev.gameObject.name,
+                        gameObjectName = null,
                         x = pos.x,
                         y = pos.y,
                         used = ev.BUseless
@@ -241,8 +259,12 @@ namespace ChronoArkGameBridge
                 ArkPassage passage;
                 var route = WorldActionExecutor.ReadNearbyInteractionRoute(snap, nearbyField != null ? nearbyField.Playercontrol : null,
                     out target, out ark, out passage);
-                var action = MakeNearbyInteractionAction(snap.overworld.nearbyInteractable.name, route);
-                if (action != null) snap.availableWorldActions.Add(action);
+                if (VisibleSceneEvent(target, passage))
+                {
+                    string label = FieldLabel(target.ObjectData != null ? Clean(target.ObjectData.Name) : null, 0);
+                    var action = MakeNearbyInteractionAction(label, route);
+                    if (action != null) snap.availableWorldActions.Add(action);
+                }
             }
             // Explicit directional walking actions (true WASD-equivalent physics movement, never teleports)
             PublishDirectionalWalk(snap, masterWalkable);
@@ -254,20 +276,26 @@ namespace ChronoArkGameBridge
             TempSaveData save = PlayData.TSavedata;
             FieldSystem field = FieldSystem.instance;
             bool canUseInventory = WorldActionExecutor.CanStartMapInventoryUse(field);
+            var input = WorldActionExecutor.ReadFieldInput();
             for (int i = 0; i < snap.inventory.Count; i++)
             {
                 var item = snap.inventory[i];
+                if (item == null) continue;
                 ItemBase nativeItem = save != null && save.Inventory != null && item.index >= 0 && item.index < save.Inventory.Count
                     ? save.Inventory[item.index] : null;
-                bool requiresTarget;
-                bool allowsIncapacitated;
+                bool requiresTarget = false;
+                bool allowsIncapacitated = false;
                 if (item.identified && EndgameSanctuaryActions.IsScroll(item.key))
                 {
                     WorldActionExecutor.PublishEndgameScroll(snap, item);
                     continue;
                 }
-                item.usable = WorldActionExecutor.CanUseMapInventoryItem(nativeItem, out requiresTarget, out allowsIncapacitated) &&
-                    canUseInventory && WorldActionExecutor.MapInventoryControl(save.Inventory, item.index, nativeItem) != null;
+                item.usable = canUseInventory && nativeItem != null &&
+                    WorldActionExecutor.CanUseMapInventoryItem(nativeItem, out requiresTarget, out allowsIncapacitated) &&
+                    (!requiresTarget || (save.Party != null && snap.party != null && field.FieldAllyAlign != null)) &&
+                    WorldActionExecutor.FieldItemRoute(input,
+                        WorldActionExecutor.MapInventoryControl(save.Inventory, item.index, nativeItem),
+                        nativeItem, item.index, requiresTarget) != WorldActionExecutor.FieldRoute.Blocked;
                 if (item.usable)
                 {
                     string label = "Use " + (item.name ?? ("Item " + item.index));
@@ -276,11 +304,11 @@ namespace ChronoArkGameBridge
                         snap.availableWorldActions.Add(MakeAction("use_inventory_item", label, "Use item from inventory",
                             new Dictionary<string, object> { { "itemIndex", item.index } }));
                     }
-                    else if (save.Party != null)
+                    else
                     {
                         foreach (PartyMemberDto member in snap.party)
                         {
-                            if (member.index < 0 || member.index >= save.Party.Count) continue;
+                            if (member == null || member.index < 0 || member.index >= save.Party.Count) continue;
                             Character target = save.Party[member.index];
                             if (!WorldActionExecutor.CanUseMapInventoryItemOn(nativeItem, target, allowsIncapacitated)
                                 || WorldActionExecutor.FindMapItemTarget(field, target) == null)
@@ -291,22 +319,45 @@ namespace ChronoArkGameBridge
                         }
                     }
                 }
-                if (item.equipable && item.equipLocked == false)
+                PublishEquipmentActions(snap, item, nativeItem, input);
+            }
+        }
+
+        internal static void PublishPanelEquipmentActions(WorldSnapshotDto snap)
+        {
+            // Match ReadPartyAndInventory's slot source, including gaps in the visible list.
+            var bag = PartyInventory.InvenM;
+            var save = PlayData.TSavedata;
+            var slots = bag != null && bag.InventoryItems != null ? bag.InventoryItems : save != null ? save.Inventory : null;
+            if (slots == null) return;
+            var input = WorldActionExecutor.ReadFieldInput();
+            foreach (var item in snap.inventory)
+            {
+                if (item == null || item.index < 0 || item.index >= slots.Count) continue;
+                PublishEquipmentActions(snap, item, slots[item.index], input);
+            }
+        }
+
+        internal static void PublishEquipmentActions(WorldSnapshotDto snap, WorldItemDto item,
+            ItemBase nativeItem, WorldActionExecutor.FieldInput input)
+        {
+            if (snap.party == null || !item.equipable || item.equipLocked != false || !WorldActionExecutor.CanEquipFromInventory(snap, input))
+                return;
+            bool blocked = snap.writeProtection != null && snap.writeProtection.equipWriteBlocked;
+            foreach (var member in snap.party)
+            {
+                if (member == null || member.equips == null || member.equips.Contains(null) ||
+                    !WorldActionExecutor.CanPreviewNativeEquipment(member.index, nativeItem)) continue;
+                for (int slot = 0; slot < member.equipSlotCount; slot++)
                 {
-                    foreach (var member in snap.party)
-                    {
-                        if (!WorldActionExecutor.CanPreviewNativeEquipment(member.index, nativeItem)) continue;
-                        for (int slot = 0; slot < member.equipSlotCount; slot++)
-                        {
-                            var previous = member.equips.Find(e => e.index == slot);
-                            if (previous != null && previous.equipLocked != false) continue;
-                            string detail = previous == null ? "Empty equipment slot" : "Replace " + previous.name;
-                            snap.availableWorldActions.Add(MakeAction("equip_inventory_item",
-                                "Equip " + item.name + " on " + member.name, detail,
-                                new Dictionary<string, object> { { "itemIndex", item.index },
-                                    { "charIndex", member.index }, { "equipSlot", slot } }));
-                        }
-                    }
+                    var previous = member.equips.Find(e => e.index == slot);
+                    if (previous != null && previous.equipLocked != false) continue;
+                    string detail = previous == null ? "Empty equipment slot" : "Replace " + previous.name;
+                    snap.availableWorldActions.Add(MakeAction("equip_inventory_item",
+                        "Equip " + item.name + " on " + member.name, detail,
+                        new Dictionary<string, object> { { "itemIndex", item.index },
+                            { "charIndex", member.index }, { "equipSlot", slot } },
+                        !blocked, blocked ? "EQUIP_RECONCILIATION_REQUIRED" : null));
                 }
             }
         }

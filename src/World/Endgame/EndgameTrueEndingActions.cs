@@ -407,6 +407,16 @@ namespace ChronoArkGameBridge
             return null;
         }
 
+        // GoMasterFinal3DMap_2 replaces NowMap without changing NowStageMapKey.
+        // BattleStartCo hides FieldMap, so only the battle callback may bind an inactive child.
+        internal static Behaviour ProgramMasterStoryOwner(StageMapChange map, string key, bool inBattle)
+        {
+            if (map == null || (!inBattle && !map.isActiveAndEnabled)) return null;
+            if (key == "MasterMap2") return map.GetComponentInChildren<MasterFinalMap_Dialogue_LastBattleAfter>(inBattle);
+            if (key == "MasterMap3") return map.GetComponentInChildren<MasterMapFinal_StoryOnly2>(inBattle);
+            return null;
+        }
+
         internal static MasterScene ReadMasterScene(StageMapChange map, string key)
         {
             Behaviour owner = null;
@@ -414,7 +424,7 @@ namespace ChronoArkGameBridge
             {
                 if (ProgramMasterField(key))
                 {
-                    owner = map.GetComponentInChildren<MasterFinalMap_Dialogue_LastBattleAfter>();
+                    owner = ProgramMasterStoryOwner(map, key, false);
                     if (owner == null) owner = ProgramMasterOwner(map, key);
                 }
                 else if (key == UnknownSpaceKey)
@@ -439,7 +449,8 @@ namespace ChronoArkGameBridge
                 return MasterScene.Cutscene;
             if (ProgramMasterField(key))
             {
-                if (activeOwner == typeof(MasterFinalMap_Dialogue_LastBattleAfter)) return MasterScene.Cutscene;
+                var story = key == "MasterMap2" ? typeof(MasterFinalMap_Dialogue_LastBattleAfter) : typeof(MasterMapFinal_StoryOnly2);
+                if (activeOwner == story) return MasterScene.Cutscene;
                 var expected = key == "MasterMap2" ? typeof(MasterSDMap2) : typeof(MasterSDMap3);
                 return activeOwner == expected ? MasterScene.Walkable : MasterScene.Loading;
             }
@@ -463,15 +474,40 @@ namespace ChronoArkGameBridge
             return null;
         }
 
+        internal static bool ProgramMasterStoryBound(string key, Behaviour owner, string scene, Dialogue current)
+        {
+            if (!ProgramMasterField(key) || ReferenceEquals(owner, null) ||
+                ClassifyMasterScene(key, owner.GetType()) != MasterScene.Cutscene)
+                return false;
+            var final = owner as MasterMapFinal_StoryOnly2;
+            var first = owner as MasterFinalMap_Dialogue_LastBattleAfter;
+            if (!ReferenceEquals(first, null) && first.StoryNum != 0) return false;
+            var main = !ReferenceEquals(final, null) ? final.MainDialogue : first.Story1;
+            return !ReferenceEquals(main, null) && (scene != "dialogue" || ReferenceEquals(main, current));
+        }
+
+        internal static string BoundProgramMasterQueue(string queue, object owner, Delegate callback)
+        {
+            if (owner == null || callback == null || !ReferenceEquals(callback.Target, owner) ||
+                callback.GetInvocationList().Length != 1) return null;
+            if (queue == MasterQueue && (owner is MasterSDMap2 || owner is MasterSDMap3) &&
+                callback.Method.Name == "BattleAfterDel") return queue;
+            if (queue == FinalStoryQueue && owner is MasterMapFinal_StoryOnly2 &&
+                callback.Method.Name == "BattleAfterDialogue") return queue;
+            return null;
+        }
+
         internal static Settle EvaluateProgramMaster(EndgameFrameBinding binding, EndgameFrame after,
             string scene, string boundQueue, bool storyMap, bool deadline)
         {
-            if (ProgramMasterField(binding.MapKey) && binding.Matches(after, false) && after.MapKey == binding.MapKey)
+            if (ProgramMasterField(binding.MapKey) && binding.Map != null && binding.Matches(after, false) &&
+                after.MapKey == binding.MapKey && after.Map != null)
             {
-                if (binding.Matches(after, true) && scene == "battle" && boundQueue == MasterQueue)
+                bool sameMap = ReferenceEquals(after.Map, binding.Map);
+                if (scene == "battle" && ((sameMap && boundQueue == MasterQueue) ||
+                    (!sameMap && binding.MapKey == "MasterMap3" && storyMap && boundQueue == FinalStoryQueue)))
                     return EndgameFrameBinding.Verified("PROGRAM_MASTER_BATTLE_STARTED", "Entered the Program Master battle.");
-                if (after.Map != null && !ReferenceEquals(after.Map, binding.Map) && storyMap &&
-                    (scene == "master_cutscene" || scene == "dialogue"))
+                if (!sameMap && storyMap && (scene == "master_cutscene" || scene == "dialogue"))
                     return EndgameFrameBinding.Verified("PROGRAM_MASTER_STORY_STARTED", "Entered the Program Master story.",
                         scene == "dialogue" ? "dialogue" : null);
             }

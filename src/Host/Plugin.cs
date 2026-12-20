@@ -22,12 +22,13 @@ namespace ChronoArkGameBridge
 
         private GameStateReader reader;
         private ActionEnumerator enumerator;
-        private StateFileWriter writer;
+        private volatile StateFileWriter writer;
         private CommandHistoryStore commandHistory;
         private WorldActionExecutor worldExecutor;
         private CommandExecutor commandExecutor;
         private LocalHttpServer httpServer;
         private PlayerGrant grant;
+        private FileSystemWatcher controlWatcher;
 
         private string gameBuild;
         private string lastBattleId;
@@ -86,6 +87,15 @@ namespace ChronoArkGameBridge
                 catch (FileNotFoundException) { return false; }
                 catch (DirectoryNotFoundException) { return false; }
             };
+            // HTTP admission, health and every write sample the marker directly. Latch short pulses
+            // between samples, including while Unity has stopped advancing frames.
+            try
+            {
+                Directory.CreateDirectory(outputDir);
+                controlWatcher = WatchControlMarker(hold, commandExecutor.InvalidateControl);
+            }
+            catch (Exception ex) { Log("Control marker watcher unavailable: " + ex.Message); }
+
             httpServer = new LocalHttpServer(
                 dispatcher,
                 commandExecutor,
@@ -115,6 +125,27 @@ namespace ChronoArkGameBridge
                 + " state=" + writer.StateFilePath
                 + " logs=" + writer.LogFilePath
                 + " http=" + (httpServer.IsRunning ? ("http://127.0.0.1:" + httpServer.BoundPort + "/") : "disabled"));
+        }
+
+        internal static FileSystemWatcher WatchControlMarker(string path, Action invalidate)
+        {
+            var watcher = new FileSystemWatcher(Path.GetDirectoryName(path), Path.GetFileName(path));
+            try
+            {
+                watcher.NotifyFilter = NotifyFilters.FileName;
+                watcher.Created += (sender, args) => invalidate();
+                // A hold already present at admission can disappear during the marker read.
+                watcher.Deleted += (sender, args) => invalidate();
+                watcher.Renamed += (sender, args) => invalidate();
+                watcher.Error += (sender, args) => invalidate();
+                watcher.EnableRaisingEvents = true;
+                return watcher;
+            }
+            catch
+            {
+                watcher.Dispose();
+                throw;
+            }
         }
 
         private GameStateSnapshot CreateBaseSnapshot()
@@ -162,6 +193,9 @@ namespace ChronoArkGameBridge
             bool scriptedWorldInput = snapshot.inBattle && BattleTerminalSettlement.TracksScriptedHandoff(snapshot.victoryQueue) &&
                 (WorldStateReader.FindActiveDialogue() != null ||
                     BattleTerminalSettlement.ScriptedRewardVisible(battle, WorldStateReader.FindActive<RewardInven>()));
+            var unlock = snapshot.inBattle ? WorldStateReader.ForegroundUnlock() : null;
+            bool unlockInput = unlock != null && WorldStateReader.BattleUnlockOwnsInput(snapshot.inBattle, unlock,
+                WorldStateReader.GiftContends(WorldStateReader.FindActive<GiftItemWindow>()));
 
             return new HealthDto
             {
@@ -173,7 +207,8 @@ namespace ChronoArkGameBridge
                 sessionId = sessionId,
                 httpPort = httpServer != null ? httpServer.BoundPort : 0,
                 status = snapshot.status,
-                inBattle = snapshot.inBattle && !scriptedWorldInput,
+                // Route the next input only. The battle identity and its receipt remain intact.
+                inBattle = snapshot.inBattle && !scriptedWorldInput && !unlockInput,
                 battleId = snapshot.battleId,
                 sequence = snapshot.sequence,
                 battleTerminalObserver = BattleTerminalSettlement.Health(),
@@ -195,6 +230,7 @@ namespace ChronoArkGameBridge
         private void Update()
         {
             if (grant != null && httpServer != null && httpServer.IsRunning) grant.Tick();
+            if (worldExecutor != null) worldExecutor.CheckWalkPermission();
 #if DEV_QA_AUTO_GRANT
             if (grant != null && httpServer != null && httpServer.IsRunning && commandExecutor != null &&
                 !commandExecutor.HumanControl && !commandExecutor.IsActionInFlight && grant.Slot == null)
@@ -319,6 +355,7 @@ namespace ChronoArkGameBridge
             if (shuttingDown) return;
             shuttingDown = true;
             OnDisable();
+            if (controlWatcher != null) controlWatcher.Dispose();
             BattleSwapObservation.Uninstall();
             try { EquipIteratorObservation.Uninstall(); }
             catch (Exception ex) { Log("Equipment observer cleanup failed: " + ex.GetBaseException().Message); }
@@ -353,11 +390,17 @@ namespace ChronoArkGameBridge
 
         private void Log(string message)
         {
-            Debug.Log("[ChronoArkGameBridge] " + message);
-            if (writer != null)
-            {
-                writer.EnqueueLog(message);
-            }
+            var current = writer;
+            LogSafely(message, line => Debug.Log("[ChronoArkGameBridge] " + line),
+                current != null ? (Action<string>)current.EnqueueLog : null);
+        }
+
+        internal static void LogSafely(string message, Action<string> debug, Action<string> enqueue)
+        {
+            try { debug(message); }
+            catch (Exception) { }
+            try { if (enqueue != null) enqueue(message); }
+            catch (Exception) { }
         }
     }
 }

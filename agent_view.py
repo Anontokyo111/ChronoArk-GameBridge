@@ -173,6 +173,15 @@ def _fill_world(view: Dict[str, Any], raw: Dict[str, Any]) -> None:
 
     map_state = raw.pop("overworld", None)
     moves, world_actions = _compact_moves(raw.pop("availableWorldActions", None))
+    if raw.get("sceneMode") == "select_skill" and (
+            view["readiness"].get("decisionReadiness") == "UNREADABLE_DECISION"
+            or not _complete_modal(modal.get("selectSkill"))):
+        # Draw binds a separate purchase and candidate set, independent of the generic selector.
+        draw_fields = {"drawOperationId", "drawCandidateSetId", "drawCandidateId", "drawVersion"}
+        world_actions = [a for a in world_actions or [] if isinstance(a, dict)
+                         and a.get("commandType") == "world_select_skill"
+                         and set(a.get("payload") or {}) == draw_fields
+                         and (view["safety"] or {}).get("drawWriteBlocked") is True]
     view["actions"] = {"world": world_actions, "moves": moves}
     if map_state is not None:
         for key, fields in (
@@ -205,6 +214,11 @@ def _fill_world(view: Dict[str, Any], raw: Dict[str, Any]) -> None:
     view["map"] = map_state
     excluded = {*_RECEIPT_FIELDS, *_WORLD_MODAL_FIELDS, "timestamp", "writeProtection"}
     view["world"] = {key: value for key, value in raw.items() if key not in excluded and value is not None}
+
+
+def _complete_modal(modal):
+    return (isinstance(modal, dict) and modal.get("optionsComplete") is True
+            and modal.get("unreadableOptionCount", 0) == 0)
 
 
 def _mark_unknown_item_descriptions(items: Any) -> None:
@@ -350,6 +364,7 @@ def _battle_actions(actions: Any, battle: dict, modal: Any, receipt: dict) -> An
         _mark_unknown_item_descriptions(inventory.get(source))
     items = {item["instanceId"]: item for source in ("active", "inventory") for item in inventory.get(source) or []
              if isinstance(item, dict) and item.get("instanceId") is not None}
+    target_overrides = {}
     for group, (command_type, fields) in _BATTLE_ACTION_FAMILIES.items():
         candidates = actions.get(group)
         if isinstance(candidates, list):
@@ -383,13 +398,20 @@ def _battle_actions(actions: Any, battle: dict, modal: Any, receipt: dict) -> An
                     c and c.get("targetMode") == "single_hand_card" for c in candidates):
                 field = "targetCardInstanceId" if group == "cards" else "cardInstanceId"
                 table["targetModePayloadFields"] = {"single_hand_card": field}
+                target_overrides[command_type] = table["targetModePayloadFields"]
+    # Preserve legacy defaults. Command-specific fields take precedence.
     actions["targetModePayloadFields"] = {"single_char": "targetActorId", "single_hand_card": "cardInstanceId"}
+    if target_overrides:
+        actions["targetModePayloadFieldOverridesByCommand"] = target_overrides
 
     for key, command_type in (("canWait", "wait_turn"), ("canEndTurn", "end_turn")):
         if actions.get(key) is True:
             actions[command_type] = {"commandType": command_type, "payload": {}}
 
-    if isinstance(modal, dict) and modal.get("modalSessionId") and type(modal.get("modalRevision")) is int:
+    if not _complete_modal(modal):
+        actions.pop("modalActions", None)
+        actions.pop("modalCancel", None)
+    elif modal.get("modalSessionId") and type(modal.get("modalRevision")) is int:
         binding = {key: modal[key] for key in ("modalSessionId", "modalRevision")}
         for option in actions.get("modalActions") or []:
             if isinstance(option, dict) and option.get("optionId") and option.get("interactable") is True:

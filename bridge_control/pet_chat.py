@@ -2,6 +2,7 @@
 from contextlib import closing
 import os
 from pathlib import Path
+import re
 import sqlite3
 import time
 import uuid
@@ -26,7 +27,9 @@ def pending(session, slot):
 
 
 def clean(text):
-    if not isinstance(text, str) or not 0 < len(text.strip()) <= 320 or "\0" in text:
+    # Preserve normal whitespace, but reject control codes and unpaired JSON surrogates.
+    if (not isinstance(text, str) or not 0 < len(text.strip()) <= 320
+            or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]", text)):
         raise ValueError("Expected 1 to 320 characters")
     return text.strip()
 
@@ -50,6 +53,9 @@ class PetChat:
                     replyTo TEXT UNIQUE, text TEXT NOT NULL, motion TEXT NOT NULL,
                     expression TEXT NOT NULL, createdAt REAL NOT NULL);
                 CREATE INDEX IF NOT EXISTS inbox ON replies(sessionId,slot,id);
+                CREATE TABLE IF NOT EXISTS displayed_replies(
+                    sessionId TEXT NOT NULL, slot TEXT NOT NULL, lastId INTEGER NOT NULL,
+                    PRIMARY KEY(sessionId, slot));
             """)
 
     def connect(self):
@@ -83,6 +89,20 @@ class PetChat:
         with self.connect() as db:
             return db.execute("SELECT coalesce(max(id),0) FROM replies WHERE sessionId=? AND slot=?",
                               self.scope).fetchone()[0]
+
+    def displayed(self):
+        with self.connect() as db:
+            row = db.execute("SELECT lastId FROM displayed_replies WHERE sessionId=? AND slot=?",
+                             self.scope).fetchone()
+            return row[0] if row else 0
+
+    def mark_displayed(self, reply_id):
+        # A delayed ACK must never rewind the cursor or consume another scope.
+        with self.connect() as db:
+            db.execute("""INSERT INTO displayed_replies(sessionId,slot,lastId)
+                SELECT sessionId,slot,id FROM replies WHERE sessionId=? AND slot=? AND id=?
+                ON CONFLICT(sessionId,slot) DO UPDATE SET lastId=max(lastId,excluded.lastId)""",
+                       (*self.scope, reply_id))
 
     def replies(self, after):
         with self.connect() as db:

@@ -31,6 +31,23 @@ class GovernanceStateError(RuntimeError):
     """Raised when an approval workflow operation is attempted in a locked protection state."""
 
 
+# These retain their direct-client risk tier, but must never become MCP choices,
+# even if a future snapshot advertises them as enabled.
+INTERNAL_ACTION_TYPES = frozenset({
+    "overworld_move",             # Legacy name for overworld_move_direction
+    "camp_heal",                  # Legacy alias of camp_use_item
+    "pre_run_toggle_difficulty",  # Legacy alias of pre_run_set_difficulty
+    "pre_run_toggle_mode",        # Internal navigation back to mode_select
+    "close_char_stat",            # Battle modal handoff
+    "equip_reconcile_verify",     # Operator reconciliation only
+})
+
+# CheckGrant requires the player to load the save manually. Isolated direct
+# tests still need the published slot payload and PlayAgent's slot guard.
+DIRECT_TEST_ONLY_ACTION_TYPES = frozenset({"save_slot_select"})
+
+NON_MCP_ACTION_TYPES = INTERNAL_ACTION_TYPES | DIRECT_TEST_ONLY_ACTION_TYPES
+
 AUTO_ACTION_TYPES: Set[str] = {
     "play_card",
     "end_turn",
@@ -39,8 +56,6 @@ AUTO_ACTION_TYPES: Set[str] = {
     "use_fixed_ability",
     "exchange_card",
     "use_battle_item",
-    "close_char_stat",
-    "overworld_move",
     "overworld_move_direction",
     "overworld_move_tile",
     "overworld_teleport_tile",
@@ -55,7 +70,6 @@ AUTO_ACTION_TYPES: Set[str] = {
     "identify_item_select",
     "midas_scroll_select",
     "equip_inventory_item",
-    "equip_reconcile_verify",
     "discard_inventory_item",
     "open_char_stat",
     "char_stat_select_char",
@@ -85,7 +99,6 @@ AUTO_ACTION_TYPES: Set[str] = {
     "camp_next_stage",
     "camp_use_item",
     "camp_item_select",
-    "camp_heal",
     "camp_recruit",
     "camp_recruit_select",
     "camp_enforce",
@@ -113,7 +126,6 @@ AUTO_ACTION_TYPES: Set[str] = {
     "title_start_game",
     "keep_playing_continue",
     "keep_playing_cancel",
-    "save_slot_select",
     "ui_click_button",
     "ark_start_run",
     "field_interact_object",
@@ -121,13 +133,13 @@ AUTO_ACTION_TYPES: Set[str] = {
     "pre_run_toggle_char",
     "pre_run_random_select",
     "pre_run_set_difficulty",
-    "pre_run_toggle_difficulty",
-    "pre_run_toggle_mode",
     "pre_run_start",
     "skin_skill_confirm",
     "skin_skill_select",
     "result_continue",
-}
+} | set(NON_MCP_ACTION_TYPES)
+
+MCP_AUTO_ACTION_TYPES = frozenset(AUTO_ACTION_TYPES - NON_MCP_ACTION_TYPES)
 
 CONFIRM_ACTION_TYPES: Set[str] = {
     "blood_mist_upgrade",

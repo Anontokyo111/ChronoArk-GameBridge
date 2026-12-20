@@ -5,14 +5,17 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import math
+import re
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep
 from uuid import uuid4
 
-from agent_observation import ObservationCache, observation_scope
-from bridge_client import GameBridgeClient, compact_decision_view
+from agent_observation import ObservationCache, delta_scope
+from bridge_client import GameBridgeClient, bind_visible_tooltip, compact_decision_view, inspect_bound_tooltip
 from governance import SAFE_STOP_ERROR_CODES
+from playagent_policy import TOOLTIP_SCOPES
+from playagent_recovery import COMMAND as RECOVERY_COMMAND, RecoveryPlan, Replan
 from playagent_telemetry import (
     DecisionStepRecord, EpisodeRecorder, Termination, action_class, audit_boundary,
     read_episode, summarize_episode as summarize_telemetry, wire, write_report,
@@ -71,7 +74,7 @@ def replay_benchmark(source, tokenizer=None):
     resets = full = count = 0
     for raw in frames(source):
         view = compact_decision_view(raw)
-        current = observation_scope(view)
+        current = delta_scope(view)
         envelope = cache.observe(view, current, revision)
         resets += scope is not None and scope != current
         if "view" in envelope:
@@ -157,6 +160,14 @@ class PlayAgentSession:
         self.settle_poll_sec = settle_poll_sec
         self.on_frame = on_frame
         self.action_guard = action_guard
+        self.recovery = None
+
+    @staticmethod
+    def _interrupt_recovery(step, history, reason):
+        step.outcome_status = "BLOCKED"
+        step.outcome_code = str(reason)
+        history.append({"command": RECOVERY_COMMAND, "status": "BLOCKED", "code": str(reason),
+                        "remainingCancelled": True})
 
     def _snapshot(self, s, kind):
         endpoint = "/decision-snapshot" if kind == "battle" else "/world-snapshot"
@@ -227,6 +238,8 @@ class PlayAgentSession:
                 and not any(action.get("enabled") is True for action in actions.get("world") or []))
 
     def _step(self, s, policy_fn, history, max_queries):
+        # A queued action belongs to this frame only, even if observation fails.
+        plan, self.recovery = self.recovery, None
         deadline = monotonic() + self.settle_timeout_sec
         read_health = getattr(self.client, "health", None)
         while True:
@@ -274,6 +287,11 @@ class PlayAgentSession:
             s.scene_mode = raw.get("sceneMode", scene)
             if s.stall_category or not self._transient(raw, view, scene, health):
                 break
+            if plan:
+                # Polling past a scene transition could resume a cancelled queue.
+                self.revision = None
+                self._interrupt_recovery(s, history, "RECOVERY_CONTEXT_UNAVAILABLE")
+                break
             remaining = deadline - monotonic()
             if s.queries_before_action < max_queries and remaining > 0:
                 sleep(min(remaining, self.settle_poll_sec))
@@ -283,14 +301,33 @@ class PlayAgentSession:
                               else "TRANSITION_SETTLE_TIMEOUT")
             break
         s.milestone = live_stage_context(world)[0] if world else None
-        if s.stall_category:
+        if s.stall_category or s.outcome_status == "BLOCKED":
             if self.on_frame:
-                self.on_frame(s, raw, world)
+                terminal = self.on_frame(s, raw, world)
+                if not s.stall_category and terminal is not None:
+                    s.stall_category, s.outcome_code = terminal
             return scene
         receipt = view["receipt"]
+        granted = health.get("requiresPlayerGrant") is True
+        human = health.get("humanControl", False) is not False
+        slot = health.get("writeSlot")
+        active = (world or {}).get("activeSaveSlot")
+        if (human or health.get("ok", True) is not True
+                or type(health.get("requiresPlayerGrant", False)) is not bool or granted and (
+                health.get("ok") is not True or not all(isinstance(value, str) and value.strip()
+                    for value in (slot, health.get("sessionId"), health.get("grantId")))
+                or not re.fullmatch(r"Save[1-9][0-9]*", slot)
+                or health["sessionId"] != receipt.get("sessionId")
+                or active is not None and (not isinstance(active, dict) or active.get("slotName") != slot
+                    or type(active.get("index")) is not int or active["index"] != int(slot[4:]) - 1)
+                or health.get("activeSaveSlot", slot) != slot)):
+            self.revision = None
+            s.outcome_status = "BLOCKED"
+            s.outcome_code = "HUMAN_CONTROL" if human else "PLAYER_GRANT_REQUIRED"
+            return scene
         observation = raw if s.observation_mode == "raw" else view
         if s.observation_mode == "delta":
-            observation = self.cache.observe(view, observation_scope(view), self.revision)
+            observation = self.cache.observe(view, delta_scope(view), self.revision)
             self.revision = observation["revision"]
             s.is_delta = "changed" in observation
         s.obs_bytes = len(wire(observation).encode())
@@ -299,7 +336,20 @@ class PlayAgentSession:
             if terminal is not None:
                 s.stall_category, s.outcome_code = terminal
                 return scene
-        while True:
+        decision = None
+        if plan:
+            try:
+                decision = plan.advance(view, health)
+            except Replan as reason:
+                self.revision = None
+                self._interrupt_recovery(s, history, reason)
+                return scene
+            if decision is None:
+                plan = None
+            else:
+                # The provider never received this frame. Force a full baseline next time.
+                self.revision = None
+        while decision is None:
             decision = policy_fn(deepcopy(observation), deepcopy(history))
             if not isinstance(decision, dict):
                 raise PolicyError("expected policy decision")
@@ -322,13 +372,24 @@ class PlayAgentSession:
                 s.stall_category = Termination.BUDGET_OR_STEP_LIMIT
                 return scene
             target = decision["inspect"]
-            if not isinstance(target, dict) or target.get("scope") not in {"option", "buff", "character_skill"}:
+            decision = None
+            if not isinstance(target, dict) or target.get("scope") not in TOOLTIP_SCOPES:
                 raise PolicyError("unsupported inspect")
+            if target["scope"] in ("hand", "fixed"):
+                # Resolve fixed skillKey/name and hand visibility from the full
+                # current frame, even if the policy was sent only a delta.
+                try:
+                    bound_target = bind_visible_tooltip(
+                        view, "inspect-" + target["scope"], native=target.get("view") == "native",
+                        actor_id=target.get("actorId"), instance_id=target.get("cardInstanceId"))
+                except ValueError as exc:
+                    raise PolicyError("invalid battle tooltip target") from exc
+            else:
+                bound_target = {**target, "stateHash": receipt["expectedStateHash"],
+                                "sessionId": receipt.get("sessionId"), "battleId": receipt["expectedBattleId"]}
             s.calls.append("/inspect-tooltip")
             s.queries_before_action += 1
-            bound_target = {**target, "stateHash": receipt["expectedStateHash"],
-                            "sessionId": receipt.get("sessionId"), "battleId": receipt["expectedBattleId"]}
-            http, tooltip = self.client.inspect_tooltip(**bound_target)
+            http, tooltip = inspect_bound_tooltip(self.client, bound_target)
             s.violations.extend(audit_boundary("/inspect-tooltip", tooltip))
             if s.violations:
                 s.stall_category = Termination.BRIDGE_MISSING_INFO
@@ -337,6 +398,28 @@ class PlayAgentSession:
                 history.append({"inspect": bound_target, "tooltipError": {"http": http, "body": tooltip}})
                 continue
             history.append({"inspect": bound_target, "tooltip": tooltip})
+        if plan is None:
+            try:
+                plan = RecoveryPlan.from_decision(decision, view, health)
+                if plan:
+                    # The model may have spent seconds choosing. Bind against its input,
+                    # then check the target on the snapshot actually used for submission.
+                    if s.queries_before_action >= max_queries:
+                        s.stall_category = Termination.BUDGET_OR_STEP_LIMIT
+                        return scene
+                    latest = read_health() if callable(read_health) else {}
+                    latest = latest if isinstance(latest, dict) else {}
+                    raw = self._snapshot(s, "world")
+                    if s.stall_category:
+                        return scene
+                    view = compact_decision_view(raw)
+                    receipt = view["receipt"]
+                    if self._ui_stall(raw, view, "world") or self._transient(raw, view, "world", latest):
+                        raise Replan("RECOVERY_CONTEXT_UNAVAILABLE")
+                    decision = plan.advance(view, latest)
+            except Replan as reason:
+                self._interrupt_recovery(s, history, reason)
+                return scene
         next_scene = decision.get("next_kind", scene)
         if next_scene not in ("battle", "world"):
             raise PolicyError("invalid next_kind")
@@ -363,12 +446,17 @@ class PlayAgentSession:
         if gov is not None and getattr(gov, "last_stop_reason", None) in {"REJECTED:STALE_STATE", "REJECTED:STALE_MODAL_STATE"}:
             gov.clear_safe_stop("reobserved_after_stale_state", f"{receipt['expectedSequence']}:{receipt['expectedStateHash']}")
         s.command_type = command
+        s.is_recovery = plan is not None
         s.command_id = str(uuid4())
         args = dict(command_type=command, payload=payload, command_id=s.command_id,
                     expected_sequence=receipt["expectedSequence"], expected_state_hash=receipt["expectedStateHash"],
                     expected_session_id=receipt.get("sessionId"))
+        if granted:
+            args.update(expected_grant_id=health["grantId"], expected_write_slot=slot)
         s.calls.append("/action")
         if scene == "world":
+            if plan:
+                args["expected_grant_id"] = plan.grant_id
             http, result = self.client.submit_world_action(**args)
         else:
             http, result = self.client.submit_action(expected_battle_id=receipt["expectedBattleId"], **args)
@@ -395,8 +483,16 @@ class PlayAgentSession:
         elif (scene == "battle" and s.outcome_code == "STAGE_BOSS_VICTORY_HANDOFF"
               and http == 200 and result.get("ok") is True and s.outcome_status == "SUCCEEDED"):
             next_scene = "world"
-        if action_class(s) == "unknown":
+        if (action_class(s) == "unknown"
+                or gov is not None and gov.get_pending_unknown(s.command_id) is not None):
             s.stall_category = Termination.BRIDGE_OUTCOME_UNKNOWN
+        if plan and not s.stall_category and action_class(s) == "success":
+            if (http == 200 and result.get("ok") is True and s.outcome_status == "SUCCEEDED"
+                    and verification.get("evidenceType") == "INVENTORY_TARGETED_ITEM_APPLIED"
+                    and plan.record_settlement(result)):
+                self.recovery = plan
+            else:
+                s.stall_category = Termination.BRIDGE_OUTCOME_UNKNOWN
         history.append({"observation": observation, "command": command, "payload": payload, "status": s.outcome_status,
                         "code": s.outcome_code, "command_id": s.command_id, "battle_outcome": s.battle_outcome})
         return next_scene
@@ -435,11 +531,15 @@ class PlayAgentSession:
                     rejections = 0
             if not step.stall_category and index == max_steps:
                 step.stall_category = Termination.BUDGET_OR_STEP_LIMIT
+            # Re-arm only after recording a nonterminal step successfully.
+            pending, self.recovery = self.recovery, None
             self.recorder.record(step)
             if step.stall_category:
                 break
+            self.recovery = pending
             if history_limit is not None:
-                del history[:max(0, len(history) - history_limit)]
+                keep = max(history_limit, int(bool(history and history[-1].get("remainingCancelled"))))
+                del history[:max(0, len(history) - keep)]
         return summarize_episode(*read_episode(self.recorder.path))
 
 

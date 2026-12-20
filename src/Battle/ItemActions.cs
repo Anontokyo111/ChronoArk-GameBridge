@@ -4,8 +4,14 @@ namespace ChronoArkGameBridge
 {
     internal sealed partial class CommandExecutor
     {
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static bool InNativeBattleScene()
+        {
+            return UnityEngine.SceneManagement.SceneManager.GetActiveScene().name == "Battle";
+        }
+
         private TriggerOutcome TriggerBattleItem(
-            CommandPayload payload, DecisionSnapshotDto before, BattleSystem battle, ExecutionTracker tracker)
+            CommandPayload payload, DecisionSnapshotDto before, BattleSystem battle, ExecutionTracker tracker, CommandLease lease)
         {
             string source = payload != null && payload.itemSource != null ? payload.itemSource : "active";
             int index = payload != null && payload.itemIndex.HasValue ? payload.itemIndex.Value : 0;
@@ -15,23 +21,27 @@ namespace ChronoArkGameBridge
                     "Use itemSource active or inventory and a non-negative itemIndex.", false, before);
 
             BattleItemDto selected = FindBattleItem(before.state.battleItems, source, index);
+            if (selected == null)
+                return TriggerOutcome.Reject(409, "BATTLE_ITEM_UNAVAILABLE", "The specified slot has no battle item.", false, before);
+            string mode = ActionEnumerator.ClassifyBattleItemTargetMode(selected.targetTypeKey);
+            if (mode == ActionEnumerator.TargetModeUnsupported)
+                return TriggerOutcome.Reject(409, "UNSUPPORTED_BATTLE_ITEM_TARGET", "The item uses an unsupported native target type.", false, before);
+            TriggerOutcome denied = ValidateTargetFields(BattleCommand.BattleItem, payload, mode, before);
+            if (denied != null) return denied;
+
             InventoryManager manager = source == "active"
                 ? (PartyInventory.Ins != null ? PartyInventory.Ins.ActiveInven : null)
                 : PartyInventory.InvenM;
             var slots = manager != null ? manager.InventoryItems : null;
             var item = slots != null && index < slots.Count ? slots[index] as Item_SkillBase : null;
-            if (selected == null || item == null || registry.GetOrAssignItemId(item) != selected.instanceId)
+            if (item == null || registry.GetOrAssignItemId(item) != selected.instanceId)
                 return TriggerOutcome.Reject(409, "BATTLE_ITEM_UNAVAILABLE", "The specified native inventory slot has no battle item.", false, before);
             if (selected.blockedReason != null)
                 return TriggerOutcome.Reject(409, selected.blockedReason, "The selected battle item cannot be used.", false, before);
             if (battle.UseingItem != null || battle.AllyTeam.DummyChar == null
-                || (source == "inventory" && UnityEngine.SceneManagement.SceneManager.GetActiveScene().name != "Battle")
+                || (source == "inventory" && !InNativeBattleScene())
                 || (FieldSystem.instance != null && FieldSystem.instance.BattleStartFlag))
                 return TriggerOutcome.Reject(409, "BATTLE_ITEM_NOT_READY", "The native item selection is unavailable.", false, before);
-
-            string mode = ActionEnumerator.ClassifyBattleItemTargetMode(selected.targetTypeKey);
-            if (mode == ActionEnumerator.TargetModeUnsupported)
-                return TriggerOutcome.Reject(409, "UNSUPPORTED_BATTLE_ITEM_TARGET", "The item uses an unsupported native target type.", false, before);
 
             string targetId = payload != null ? payload.targetActorId : null;
             int? targetCardId = payload != null ? payload.cardInstanceId : null;
@@ -53,10 +63,6 @@ namespace ChronoArkGameBridge
             {
                 return InvalidBattleItemCard(before, false);
             }
-            if ((!string.IsNullOrEmpty(targetId) && mode != ActionEnumerator.TargetModeSingleChar)
-                || (targetCardId.HasValue && mode != ActionEnumerator.TargetModeSingleHandCard))
-                return TriggerOutcome.Reject(400, "UNEXPECTED_BATTLE_ITEM_TARGET", "The target field does not match the item's native target mode.", false, before);
-
             if (mode == ActionEnumerator.TargetModeAllHandCards)
             {
                 cardTarget = battle.AllyTeam.Skills.Find(candidate =>
@@ -68,6 +74,9 @@ namespace ChronoArkGameBridge
 
             // Reuse the native item-skill setup and confirmation handlers. Skill preparation
             // invokes native extensions, so any failure after it starts is indeterminate.
+            BattleTerminalSettlement.Begin(lease.Request, before.state, battle, registry);
+            denied = CheckBattleWrite(lease, before);
+            if (denied != null) return denied;
             actionGate.ResetStability();
             tracker.SetStage(ExecutionStage.SideEffectPossible);
             var skill = new Skill();
@@ -101,27 +110,20 @@ namespace ChronoArkGameBridge
                 return InvalidBattleItemCard(before, true);
             if (item is Item_Potions && !SaveManager.NowData.unlockList.FoundConsumable.Contains(item.itemkey))
                 SaveManager.NowData.unlockList.FoundConsumable.Add(item.itemkey);
-            battle.ActionAlly = null;
             BattleTerminalSettlement.BindSkill(skill);
-            battle.UseingItem = item;
-            battle.TargetSelect(skill);
-            if (mode != ActionEnumerator.TargetModeNoTargetImmediate)
+            Action select = () =>
             {
-                if (!battle.TargetSelecting || !ReferenceEquals(battle.SelectedSkill, skill)
-                    || !ReferenceEquals(battle.UseingItem, item))
-                {
-                    if (ReferenceEquals(battle.UseingItem, item)) battle.TargetSelectCancel();
-                    return TriggerOutcome.Unknown(504, "ITEM_TARGET_SELECT_DID_NOT_START",
-                        "The item did not open its native target selection.", before);
-                }
-                if (actorTarget != null) actorTarget.Click();
-                else cardTarget.MyButton.Click();
-                if (battle.TargetSelecting && ReferenceEquals(battle.SelectedSkill, skill))
-                {
-                    battle.TargetSelectCancel();
-                    return TriggerOutcome.Unknown(504, "ITEM_TARGET_CLICK_REJECTED",
-                        "The native target did not accept the item action.", before);
-                }
+                battle.ActionAlly = null;
+                battle.UseingItem = item;
+                battle.TargetSelect(skill);
+            };
+            if (mode == ActionEnumerator.TargetModeNoTargetImmediate)
+                select();
+            else
+            {
+                var failure = RunTargetSelection(lease, before, battle, skill, item, select, null,
+                    () => { if (actorTarget != null) actorTarget.Click(); else cardTarget.MyButton.Click(); });
+                if (failure != null) return failure;
             }
             tracker.SetStage(ExecutionStage.Triggered);
             return TriggerOutcome.Success(before);

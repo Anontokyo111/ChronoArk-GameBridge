@@ -201,25 +201,26 @@ namespace ChronoArkGameBridge
             return true;
         }
 
-        private volatile string currentRequestFingerprint;
-
         private bool TryStoreNonTerminalState(
             CommandRequest request,
             string status,
             string stage,
             long receivedAt,
-            out Exception error)
+            out Exception error,
+            CommandLease lease = null)
         {
             error = null;
             try
             {
-                string fp = BridgeProtocol.ComputeRequestFingerprint(request);
-                currentRequestFingerprint = fp;
+                // Battle settlement resumes on the same lease after the trigger.
+                lease = lease ?? Volatile.Read(ref activeLease);
+                if (lease == null || !ReferenceEquals(lease.Request, request))
+                    throw new InvalidOperationException("Missing command lease.");
                 history.Upsert(new CommandResultDto
                 {
                     commandId = request.commandId,
                     commandType = request.commandType,
-                    requestFingerprint = fp,
+                    requestFingerprint = lease.Fingerprint,
                     status = status,
                     ok = false,
                     executionStage = stage,
@@ -236,13 +237,19 @@ namespace ChronoArkGameBridge
 
         private CommandResultDto FinalizeAndStore(CommandResultDto result)
         {
+            // The synchronous battle settler supplies a fresh result DTO without a fingerprint.
+            var lease = Volatile.Read(ref activeLease);
+            if (lease != null && result != null && lease.CommandId == result.commandId)
+                return lease.Store(result);
+            return StoreReceipt(result, result != null ? result.requestFingerprint : null);
+        }
+
+        private CommandResultDto StoreReceipt(CommandResultDto result, string fingerprint)
+        {
             if (result == null) return null;
+            result.requestFingerprint = fingerprint;
             if (result.ok && CommandStatus.IsTerminal(result.status))
                 BattleTerminalSettlement.ClearAfterOtherCommand(result.commandId);
-            if (string.IsNullOrEmpty(result.requestFingerprint) && !string.IsNullOrEmpty(currentRequestFingerprint))
-            {
-                result.requestFingerprint = currentRequestFingerprint;
-            }
 
             if (eventLog != null)
             {
@@ -346,22 +353,69 @@ namespace ChronoArkGameBridge
 
         private static bool RequiresSettlementEvidence(CommandResultDto result)
         {
+            var v = result.verification;
+            if (result.commandType == "char_stat_upgrade_mp" || (v != null && v.partyMp != null))
+            {
+                // Party MP outcomes (succeeded, post-invocation clean failure, and partial effect)
+                // require the partyMp native receipt in history; pre-execution rejections do not.
+                return result.ok
+                    || (result.status == CommandStatus.Failed
+                        && (result.executionStage != ExecutionStage.Validating
+                            && result.executionStage != ExecutionStage.NotStarted
+                            || result.errorCode == "PARTY_MP_NOT_APPLIED"))
+                    || (v != null && (v.partyMp != null || v.evidenceType == "PARTY_MP_NATIVE_STATE"));
+            }
             if (!result.ok) return false;
             switch (result.commandType)
             {
                 case "end_turn":
+                case "wait_turn":
                 case "play_card":
                 case "use_fixed_ability":
                 case "use_battle_item":
                 case "char_stat_close":
                 case "close_char_stat":
                 case GiftItemActions.Confirm:
+                case "camp_anvil_combine":
+                case "relic_install":
+                case "world_select_skill":
+                case "overworld_open_boss_door":
+                case "field_interact_object":
+                case "overworld_interact_nearby":
+                case "keep_playing_continue":
+                case "char_stat_level_up":
+                case "char_stat_upgrade_draw":
+                case "camp_item_select":
+                case "reward_claim_all":
+                case "reward_claim_item":
+                case "store_buy_item":
+                case "camp_next_stage":
+                case "world_cancel_ui":
+                case "equip_inventory_item":
+                case "discard_inventory_item":
+                case "event_take_item":
+                case "pre_run_set_difficulty":
+                case "overworld_teleport_tile":
+                case "overworld_map_fast_travel":
+                case "ark_start_run":
+                case "overworld_next_stage":
+                case "camp_red_wilderness_open":
+                case "dialogue_advance":
+                case "ui_click_button":
+                case "select_button_click":
+                case "endgame_necklace_submit":
+                case "endgame_master_portal_enter":
+                case "endgame_ending_choose":
+                case "overworld_move_direction":
+                case "camp_leave":
                     return true;
             }
-            var v = result.verification;
             return v != null && (v.battleTerminal != null || v.handoff != null || v.giftClaim != null ||
                 v.evidenceType == "BATTLE_DEFEAT_SETTLED" || v.evidenceType == "WORLD_SETTLED_HANDOFF" ||
-                v.evidenceType == "GIFT_ITEMS_CLAIMED");
+                v.evidenceType == "GIFT_ITEMS_CLAIMED" ||
+                v.evidenceType == "TEMP_SAVE_RESUMED" || v.lifecyclePhase == "TEMP_SAVE_RESUMED" ||
+                v.evidenceType == "MAPPING_SCROLL_USED" || v.evidenceType == "MAPPING_SCROLL_REVEALED_TILES" ||
+                v.evidenceType == "TELEPORT_SCROLL_USED" || v.evidenceType == "TELEPORT_SCROLL_RELOCATED");
         }
 
         private static CommandResultDto BuildErrorResult(

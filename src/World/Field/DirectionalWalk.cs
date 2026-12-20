@@ -97,13 +97,14 @@ namespace ChronoArkGameBridge
             var kingBinding = kingIntro != null ? new EndgameFrameBinding(EndgameAfter(before, true)) : null;
             var masterTrigger = EndgameTrueEndingActions.MasterTrigger(fs.NowMap, before.overworld != null ? before.overworld.stageKey : null);
             var masterBinding = masterTrigger != null ? new EndgameFrameBinding(EndgameAfter(before, true)) : null;
+            var masterOwner = masterBinding != null ? EndgameTrueEndingActions.ProgramMasterOwner(fs.NowMap, masterBinding.MapKey) : null;
             var job = new LocomotionJob(durationMs + 2500);
             var ark = before.sceneMode == "ark" ? WorldStateReader.FindActive<ArkCode>() : null;
             var hopeDoor = ark != null ? BindHopeDoorWalk(ark, fs) : null;
             if (redTouch != null) job.ReadRedWildernessTouched = () => redTouch != null && !redTouch.enabled;
             var walk = fs.StartCoroutine(DirectionalWalkCoroutine(stage, fs, pc, unitDir, dirLabel, durationMs, stopOnTileChange,
                 job, ark, before, bossEntrance, masterTrigger, hopeDoor));
-            BindWalkStop(job, fs, pc, walk);
+            BindWalkStop(job, fs, walk);
             if (hopeDoor != null) return SettleHopeDoorWalk(before, job, hopeDoor);
             var result = WorldTriggerResult.WithLocomotion(before, job);
             if (masterBinding != null)
@@ -123,15 +124,7 @@ namespace ChronoArkGameBridge
                     var scene = latest != null ? latest.sceneMode : null;
                     if (masterBinding.MapKey == EndgameTrueEndingActions.UnknownSpaceKey)
                         return EndgameTrueEndingActions.EvaluateMasterEntrance(masterBinding, after, scene, deadline);
-                    var battle = BattleSystem.instance;
-                    var owner = EndgameTrueEndingActions.ProgramMasterOwner(kingRoom, masterBinding.MapKey);
-                    var queue = battle != null && battle.isActiveAndEnabled && !battle.BattleEndBool &&
-                        battle.MainQueueData != null && fs != null && fs.BattleAfterDelegate != null &&
-                        owner != null && ReferenceEquals(fs.BattleAfterDelegate.Target, owner)
-                        ? battle.MainQueueData.Key : null;
-                    bool story = fs != null && fs.NowMap != null && after != null && ReferenceEquals(fs.NowMap, after.Map) &&
-                        EndgameTrueEndingActions.ReadMasterScene(fs.NowMap, after.MapKey) == EndgameTrueEndingActions.MasterScene.Cutscene;
-                    return EndgameTrueEndingActions.EvaluateProgramMaster(masterBinding, after, scene, queue, story, deadline);
+                    return EvaluateProgramMasterWalk(masterBinding, after, scene, fs, masterOwner, deadline);
                 };
                 return result;
             }
@@ -162,6 +155,31 @@ namespace ChronoArkGameBridge
                 bossEntrance != null);
             if (redTouch != null) BindRedWildernessWalk(result, job);
             return result;
+        }
+
+        private static CustomSettleDecision EvaluateProgramMasterWalk(EndgameFrameBinding binding, EndgameFrame after,
+            string scene, FieldSystem field, Behaviour originalOwner, bool deadline)
+        {
+            bool story = false;
+            string queue = null;
+            if (field != null && ReferenceEquals(field, FieldSystem.instance) && field.NowMap != null &&
+                binding.Matches(after, false) && ReferenceEquals(field.NowMap, after.Map) && binding.MapKey == after.MapKey)
+            {
+                var owner = originalOwner;
+                if (!ReferenceEquals(binding.Map, after.Map))
+                {
+                    owner = EndgameTrueEndingActions.ProgramMasterStoryOwner(field.NowMap, after.MapKey, scene == "battle");
+                    var ui = scene == "dialogue" ? WorldStateReader.FindActiveDialogue() : null;
+                    story = owner != null && (scene == "battle" || owner.isActiveAndEnabled) &&
+                        EndgameTrueEndingActions.ProgramMasterStoryBound(after.MapKey, owner, scene,
+                            ui != null && ui.isActiveAndEnabled ? ui._currentDialogue : null);
+                }
+                var battle = BattleSystem.instance;
+                if (scene == "battle" && owner != null && battle != null && battle.isActiveAndEnabled &&
+                    !battle.BattleEndBool && battle.MainQueueData != null)
+                    queue = EndgameTrueEndingActions.BoundProgramMasterQueue(battle.MainQueueData.Key, owner, field.BattleAfterDelegate);
+            }
+            return EndgameTrueEndingActions.EvaluateProgramMaster(binding, after, scene, queue, story, deadline);
         }
 
         private IEnumerator DirectionalWalkCoroutine(
@@ -197,8 +215,10 @@ namespace ChronoArkGameBridge
             var playerCollider = ark != null ? pc.GetComponent<Collider2D>() : null;
             var tileEntries = new Collider2D[16];
             var entryFilter = new ContactFilter2D { useTriggers = true };
+            Action stopMotion = () => StopWalkingMotion(pc, job.MasterTriggerReached);
             Action<Vector2> enterTile = position =>
             {
+                if (!job.TryBeginWrite()) return;
                 stage.PlayerPos = position;
                 stage.UpdateMove();
             };
@@ -226,7 +246,7 @@ namespace ChronoArkGameBridge
                         : null;
                     if (door != null && hopeDoor != null && door == hopeDoor.target && HopeDoorStillBound(hopeDoor, fs))
                     {
-                        if (TryTriggerHopeDoor(hopeDoor, pc, playerCollider))
+                        if (TryTriggerHopeDoor(job, hopeDoor, pc, playerCollider))
                         {
                             stopReason = "HOPE_PASSAGE_TRIGGERED";
                             break;
@@ -239,6 +259,7 @@ namespace ChronoArkGameBridge
                             ? "ARK_PASSAGE_NEARBY" : "ARK_PASSAGE_BLOCKED";
                         break;
                     }
+                    if (!job.TryBeginWrite(stopMotion)) break;
                     ApplyWalkingMotion(pc, unitDir, moveForce);
                     yield return new WaitForFixedUpdate();
                     elapsed += Time.fixedDeltaTime;
@@ -309,7 +330,7 @@ namespace ChronoArkGameBridge
             }
             finally
             {
-                if (hopeDoor == null || !hopeDoor.triggered) StopWalkingMotion(pc, job.MasterTriggerReached);
+                job.ReleaseMotion();
                 Vector2 endWorld = (fs != null && fs.Player != null) ? (Vector2)fs.Player.transform.position : startWorld;
                 float distMoved = Vector2.Distance(startWorld, endWorld);
                 string tileInfo = stage != null

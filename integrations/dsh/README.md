@@ -17,7 +17,7 @@ py -3.11 tools/dsh_next.py --bundle dist/dsh/GameBridge-Save3 --companion ../Chr
 
 在 DSH NEXT 桌面端通过本地插件管理选择其中一个目录。两者共用包名 @local/chronoark-gamebridge，切换前先移除旧包。若桌面端提供 plugin_manager，可使用 install_bundle 和目录绝对路径，卸载使用 remove_bundle 和包名。当前版本的 desktop profile 由 Electron 管理，CLI 不能直接改写。R59 在运行中的桌面 profile 通过本地 Cordis 补丁加载插件，未验证图形化安装器。
 
-- 默认只读包提供 bridge_health、bridge_observe、bridge_result、bridge_inspect、bridge_release。带桌宠时还有 bridge_express。
+- 默认只读包提供 bridge_health、bridge_observe、bridge_result、bridge_inspect、bridge_pet_reply 和 bridge_release。bridge_pet_reply 只向独立桌宠的本地聊天队列回复消息，不能操作游戏。带原生桌宠时还有 bridge_express。
 - 指定 --play-slot Save3 时额外提供 bridge_choices、bridge_act、bridge_act_batch、bridge_reconcile。仅在已备份并核实存档时启用。安装后同一宿主的其他会话也可能发现工具。会话锁不等同于服务端配对。勿同时运行多个写入客户端。
 - 本机包引用生成时的绝对路径，移动仓库或更换 Python 后请重新生成。桌宠素材与运行库仍由独立工作区维护。原生模式默认使用 18765。若游戏改用备用端口，在 `configure.py` 或 `tools/dsh_next.py` 后追加实际端口参数，例如 `--port 18766`，再生成本机包。
 - 停止使用前先核对最后一条命令的结果。若进程重启，原命令未知时不可重发。命令协议见 [接入说明](../../docs/MCP.md)。
@@ -44,7 +44,7 @@ py -3.11 -X utf8 tools/dsh_next.py --native --companion ../ChronoArkGameBridge/p
 使用同时指定 --play-slot Save3 和 --companion 的桌面包。在同一段 DSH 对话里给出任务，例如「用 bridge_health 和 bridge_observe 接手 Save3，探索到下一场战斗开始就停下。保留会话供我提问。」首个成功观察的会话接收桌宠消息。桌宠台词限 32 字，完整答复见聊天。
 
 - 点「提问」会申请接管。等待游戏确认且上一动作结束后发送问题。也可单独点「我要接管」。接管期间游戏时间仍会流逝，已经提交的动作可能完成。关掉输入框仍保持接管。
-- 点「交还并继续」后，插件检查游戏会话、存档和上一条动作回执。通过后向原会话发送一次 followup。Agent 应重新观察，只继续已授权且未完成的目标。已完成的任务需要新的指示。若桌宠报告投递失败，请回到原聊天核对状态。
+- 只读时点「结束接管」，不会自动续玩。代玩时点「交还并续玩」，插件检查游戏会话、存档、授权和上一条动作回执。通过后向原会话发送一次 followup。Agent 应重新观察，只继续已授权且未完成的目标。已完成的任务需要新的指示。若桌宠报告投递失败，请回到原聊天核对状态。
 - 未确认结果时保留接管，查询 bridge_result，必要时对账。不要重新发送原动作。交还并结束任务后才调用 bridge_release。卸载直连配置时仅移除 desktop/cordis.patch.yml 中 BEGIN gamebridge-native 至 END gamebridge-native 的块。
 
 ### 2026-12-12 R59

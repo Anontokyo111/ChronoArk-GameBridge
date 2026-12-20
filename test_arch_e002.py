@@ -103,12 +103,13 @@ class ArchE002Tests(unittest.TestCase):
         self.assertEqual(captured_submissions[0]["commandType"], "dialogue_choose")
         self.assertEqual(captured_submissions[0]["payload"], {"optionIndex": 1})
 
-    def _pending(self, action="event_choose", payload=None, via_response=False):
+    def _pending(self, action="event_choose", payload=None, via_response=False, session_id=None):
         client = GameBridgeClient()
         gate = client.governance
         lease = gate.evaluate_action(
             action_type=action, payload={"optionIndex": 0} if payload is None else payload,
             command_id="first", expected_sequence=100, expected_state_hash="h100", acquire_lease=True,
+            expected_session_id=session_id,
         )
         self.assertTrue(lease.allowed)
         if via_response:
@@ -143,15 +144,20 @@ class ArchE002Tests(unittest.TestCase):
         }
 
     def test_dropped_camp_leave_response_reads_original_receipt_and_never_resends(self):
-        client = self._pending(action="camp_leave", payload={})
+        client = self._pending(action="camp_leave", payload={}, session_id="camp-session")
+        pending = client.governance.get_pending_unknown("first")
+        world = self._snapshot(sessionId="camp-session")
         read_ids = []
-        client.world_snapshot_checked = lambda: (200, self._snapshot(sceneMode="overworld"))
+        client.world_snapshot_checked = lambda: (200, dict(world, sequence=102))
         client.submit_world_action = lambda *args, **kwargs: self.fail("reconciliation must not resend camp_leave")
 
         def get_result(command_id):
             read_ids.append(command_id)
-            return 200, self._recorded_result(commandType="camp_leave", verification={
+            return 200, self._recorded_result(commandType="camp_leave", requestFingerprint=pending.request_fingerprint,
+                errorCode=None, executionStage="COMPLETED", worldSnapshot=world, verification={
                 "accepted": True, "executed": True, "effectObserved": True,
+                "lifecyclePhase": "CAMP_LEFT", "beforeSequence": 100, "afterSequence": 101,
+                "beforeStateHash": "h100", "afterStateHash": "h101",
                 "evidenceType": "CAMP_LEFT", "provenFacts": ["ui_closed:CampUI"],
                 "riskTier": "REVERSIBLE", "retryPolicy": "REOBSERVE_AND_DECIDE",
             })

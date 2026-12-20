@@ -12,7 +12,13 @@ namespace ChronoArkGameBridge
 
         private WorldTriggerResult ExecDialogueAdvance(WorldSnapshotDto before)
         {
-            DialogueProgressSnapshot beforeDiag = routePrimitives.ReadDialogueState();
+            return AdvanceDialogue(before, routePrimitives.ReadDialogueState(),
+                routePrimitives.InvokeDialogueNextRaw, routePrimitives.ReadDialogueState);
+        }
+
+        internal static WorldTriggerResult AdvanceDialogue(WorldSnapshotDto before, DialogueProgressSnapshot beforeDiag,
+            Action<DialogueProgressSnapshot> next, Func<DialogueProgressSnapshot> read)
+        {
             if (beforeDiag == null || !beforeDiag.isActive)
             {
                 return WorldTriggerResult.Reject(409, "DIALOGUE_NOT_ACTIVE", "No active dialogue.", before);
@@ -28,9 +34,29 @@ namespace ChronoArkGameBridge
                     "Active dialogue signals a player choice, but no ChoiceButton options are currently readable; refusing blind dialogue_advance.", before);
             }
 
+            var ui = beforeDiag.nativeHandle as DialogueUI;
+            bool native = !ReferenceEquals(ui, null);
+            string blockedReason;
+            if (!WorldStateReader.CanAdvanceDialogue(native && ui.KeyDelayB, beforeDiag.nowPrinting,
+                native && ui.NoSkip, beforeDiag.maxText, out blockedReason))
+                return WorldTriggerResult.Reject(409, blockedReason, blockedReason == "DIALOGUE_KEY_DELAY" ?
+                    "Dialogue input is cooling down." : "Wait for this line to finish printing.", before);
+
+            bool accelerated = false;
             try
             {
-                routePrimitives.InvokeDialogueNextRaw(beforeDiag);
+                next(beforeDiag);
+                if (beforeDiag.nowPrinting)
+                {
+                    // Capture the acknowledgement before KeyDelay clears it. A route without
+                    // a native UI can demonstrate only a synchronous finish at dispatch.
+                    if (native) accelerated = ui.FastText && ui.KeyDelayB;
+                    else
+                    {
+                        var immediate = read();
+                        accelerated = immediate != null && immediate.isActive && !immediate.nowPrinting;
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -57,7 +83,7 @@ namespace ChronoArkGameBridge
             };
             return WorldTriggerResult.PendingEvaluation(before, baseDetail, (snap, isTimeout) =>
             {
-                DialogueProgressSnapshot afterDiag = routePrimitives.ReadDialogueState();
+                DialogueProgressSnapshot afterDiag = read();
                 if (afterDiag == null || !afterDiag.isActive)
                 {
                     return CustomSettleDecision.Succeeded(
@@ -68,7 +94,8 @@ namespace ChronoArkGameBridge
                         null,
                         "DIALOGUE_PROGRESSED");
                 }
-                bool printFinished = beforeDiag.nowPrinting && !afterDiag.nowPrinting;
+                bool printFinished = accelerated && !afterDiag.nowPrinting &&
+                    ReferenceEquals(beforeDiag.nativeHandle, afterDiag.nativeHandle);
                 // Both MainText and TextIndex change as the same line is revealed.
                 bool lineChanged = !string.Equals(beforeDiag.maxText, afterDiag.maxText, StringComparison.Ordinal)
                     || !string.Equals(beforeDiag.speaker, afterDiag.speaker, StringComparison.Ordinal);

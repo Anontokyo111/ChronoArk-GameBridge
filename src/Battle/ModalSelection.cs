@@ -149,18 +149,23 @@ namespace ChronoArkGameBridge
             return null;
         }
 
+        // The gate reports a closed action window before it reports queued work.
+        // A ready gate or an idle, readable delay flag ends the gap normally.
+        internal static bool AwaitSkillChoiceHandoff(ModalSelectionDto previous, ActionReadinessDto current)
+        {
+            return previous != null && previous.modalType == "SelectSkillList" && current != null &&
+                current.modalState == "CLOSED" && !current.selectSkillModalOpen && !current.ready &&
+                !current.paused && !current.blockingUiOpen && !current.battleEnded &&
+                (current.delayWait == true || current.pendingDelayCount > 0 ||
+                    !current.delayWait.HasValue && (current.actionWindow == false || current.reason == "DELAY_WAIT_ACTIVE"));
+        }
+
         /// <summary>
         /// TASK 006-HF2 P1-03: Strict modal selection outcome verification.
         /// modalRevision is version metadata ONLY — never proof of selection success.
         /// Same-session option reorder (selectedOptionId still present) MUST return Indeterminate
         /// (OUTCOME_UNKNOWN), never Confirmed / SUCCEEDED_AWAITING_MODAL_CHOICE.
         /// </summary>
-        internal static bool AwaitSkillChoiceHandoff(ModalSelectionDto previous, ActionReadinessDto current)
-        {
-            return previous != null && previous.modalType == "SelectSkillList" && current != null &&
-                current.modalState == "CLOSED" && !current.ready && current.reason == "DELAY_WAIT_ACTIVE";
-        }
-
         internal static EffectObservation CheckModalSelectionObserved(
             CommandRequest request,
             DecisionSnapshotDto before,
@@ -181,6 +186,10 @@ namespace ChronoArkGameBridge
             {
                 return new EffectObservation { Kind = EffectObservationKind.Indeterminate, IndeterminateReason = "BATTLE_ENDED_BEFORE_CONFIRMATION", ErrorCode = "BATTLE_ENDED_BEFORE_CONFIRMATION" };
             }
+
+            if (after.actionReadiness.reason == "MODAL_SKILL_SELECT_HIDDEN")
+                return new EffectObservation { Kind = EffectObservationKind.NotObserved,
+                    Summary = "Selection window hidden, awaiting native show or release." };
 
             if (before.modalSelection.modalType == "SelectItemUI" &&
                 (!selectedWindowClosed || !BattleTerminalSettlement.SameEncounterLater(before.state, after.state) ||
@@ -365,7 +374,7 @@ namespace ChronoArkGameBridge
             }
 
             // Guard against other blocking UI (GAME_PAUSED / CHAR_STAT_UI_OPEN) masking an unresolved modal.
-            if (ar.paused || ar.reason == "GAME_PAUSED" || ar.reason == "CHAR_STAT_UI_OPEN")
+            if (ar.paused || ar.blockingUiOpen || ar.reason == "GAME_PAUSED" || ar.reason == "CHAR_STAT_UI_OPEN")
             {
                 return new EffectObservation
                 {

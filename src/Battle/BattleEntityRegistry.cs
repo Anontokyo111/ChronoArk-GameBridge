@@ -46,6 +46,44 @@ namespace ChronoArkGameBridge
             return id;
         }
 
+        // Only current masked rows can resolve an anonymous ID for exchange.
+        // Modal options and visible cards keep their separate native identity.
+        private readonly Dictionary<Skill, int> maskedIds =
+            new Dictionary<Skill, int>(ReferenceEqualityComparer<Skill>.Instance);
+
+        internal int HandId(Skill skill, bool masked)
+        {
+            if (skill == null) return 0;
+            int id;
+            if (!masked)
+            {
+                if (maskedIds.TryGetValue(skill, out id))
+                {
+                    idToSkill.Remove(id);
+                    maskedIds.Remove(skill);
+                }
+                return GetOrAssignSkillId(skill);
+            }
+            if (!maskedIds.TryGetValue(skill, out id))
+            {
+                id = nextSkillId++;
+                maskedIds.Add(skill, id);
+                idToSkill.Add(id, skill);
+            }
+            return id;
+        }
+
+        internal void RetireAbsentMasks(List<Skill> hand)
+        {
+            if (maskedIds.Count == 0) return;
+            foreach (Skill skill in new List<Skill>(maskedIds.Keys))
+                if (!hand.Exists(row => ReferenceEquals(row, skill)))
+                {
+                    idToSkill.Remove(maskedIds[skill]);
+                    maskedIds.Remove(skill);
+                }
+        }
+
         private int nextSkillId = 1;
         private int nextAllyId = 1;
         private int nextEnemyId = 1;
@@ -66,6 +104,7 @@ namespace ChronoArkGameBridge
             itemToId.Clear();
             skillToId.Clear();
             idToSkill.Clear();
+            maskedIds.Clear();
             actorToId.Clear();
             idToActor.Clear();
             nextSkillId = 1;

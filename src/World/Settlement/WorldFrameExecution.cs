@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using UnityEngine;
 
 namespace ChronoArkGameBridge
@@ -15,9 +16,38 @@ namespace ChronoArkGameBridge
             internal WorldTriggerResult LegacyTrigger;
         }
 
+        // Independent of the per-frame clock and the caller's cancellation token.
+        internal int FrameFaultGraceMs = 4000;
+        private LocomotionJob activeFrameWalk;
+
+        internal void CheckWalkPermission()
+        {
+            var walk = activeFrameWalk ?? legacyFrameWalk;
+            if (walk != null) walk.StopIfDenied();
+        }
+
+        private static void RetainFrameLease(CommandExecutor.CommandLease lease, Task<FrameResult> completion)
+        {
+            lease.FrameWaitExpired = true;
+            completion.ContinueWith(done =>
+            {
+                // A trigger blocked at the deadline may hand a live walk to the legacy
+                // path after the HTTP owner has already left. Wait for its actual stop.
+                var legacy = done.Result.LegacyTrigger;
+                var walk = legacy != null ? legacy.locomotionJob : null;
+                if (walk != null && !walk.DoneEvent.WaitOne(0))
+                    ThreadPool.RegisterWaitForSingleObject(walk.DoneEvent, (_, timedOut) => lease.NativeStopped(),
+                        null, Timeout.Infinite, true);
+                else lease.NativeStopped();
+            }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        }
+
         private FrameResult AwaitFrameSettlement(CommandRequest request, long receivedAt, int timeoutMs,
             CancellationToken shutdownToken)
         {
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            var lease = Volatile.Read(ref boundLease);
+            var permission = WorldPermission(request);
             WorldTriggerResult trigger = null;
             WorldSnapshotDto latest = null;
             var work = frameSettlement.Enqueue(timeoutMs, current =>
@@ -38,10 +68,23 @@ namespace ChronoArkGameBridge
                         ? WorldFrameSettlementEngine<FrameResult>.Exit.QueueCancelled
                         : WorldFrameSettlementEngine<FrameResult>.Exit.QueueTimeout, null);
                 }
-                trigger = frameTrigger(request, before);
+                if (current.WaitExpired)
+                {
+                    current.CompleteInTriggerFrame = true;
+                    return _ => current.Abort(WorldFrameSettlementEngine<FrameResult>.Exit.Deadline, null);
+                }
+                trigger = CheckWorldWrite(permission, before) ?? frameTrigger(request, before);
+                if (trigger != null && trigger.locomotionJob != null)
+                    trigger.locomotionJob.BindPermission(permission);
                 return BeginFrameProbe(request, receivedAt, timeoutMs, current, trigger, capture);
             }, (exit, error) =>
             {
+                var walk = trigger != null ? trigger.locomotionJob : null;
+                if (walk != null && walk.PassageNotInvoked)
+                {
+                    walk.CancelRequested = true;
+                    return BuildLocomotionFailure(request, receivedAt, trigger.beforeSnapshot, null, walk);
+                }
                 bool timedOutInQueue = exit == WorldFrameSettlementEngine<FrameResult>.Exit.QueueTimeout;
                 bool unexecuted = timedOutInQueue || exit == WorldFrameSettlementEngine<FrameResult>.Exit.QueueCancelled;
                 var result = new FrameResult
@@ -71,11 +114,24 @@ namespace ChronoArkGameBridge
             {
                 frameSettlement.CancelQueued(work, false);
             }
-            FrameResult completed = work.Completion.Task.GetAwaiter().GetResult();
+            if (!WorldFrameSettlementEngine<FrameResult>.WaitForCompletion(work, elapsed, FrameFaultGraceMs))
+            {
+                if (lease != null) RetainFrameLease(lease, work.Completion.Task);
+                // Do not race Unity-owned snapshots/verification or publish a second receipt.
+                return new FrameResult
+                {
+                    HttpStatus = 504,
+                    Receipt = BuildWorldResult(request, CommandStatus.OutcomeUnknown, false, "OUTCOME_UNKNOWN",
+                        "Frame settlement stalled. The write lease remains held until the native work stops.",
+                        ExecutionStage.SideEffectPossible, receivedAt, null, null, null)
+                };
+            }
+            FrameResult completed = work.Completion.Task.Result;
             string timing = work.TimingSummary();
             try { log("World frame settlement " + request.commandId + " " + request.commandType + " " + timing); }
             catch (Exception) { }
-            if (completed.Receipt != null)
+            if (completed.Receipt != null && !(completed.Receipt.errorCode == "HUMAN_CONTROL" &&
+                completed.Receipt.executionStage == ExecutionStage.NotStarted))
             {
                 var verification = completed.Receipt.verification ?? new CommandVerificationDto();
                 // Early rejections and interrupted probes have no custom settlement diff.
@@ -143,8 +199,10 @@ namespace ChronoArkGameBridge
             }
 
             LocomotionJob job = trigger.locomotionJob;
+            activeFrameWalk = job;
             work.Cleanup = () =>
             {
+                activeFrameWalk = null;
                 try
                 {
                     if (job != null && !job.Completed && job.StopFrameWalk != null) job.StopFrameWalk();
@@ -177,15 +235,27 @@ namespace ChronoArkGameBridge
             return deadline =>
             {
                 long now = frameClock();
-                if (job != null && !job.Completed)
+                if (job != null) job.StopIfDenied();
+                if (job != null && !job.Completed && now >= walkDeadline)
                 {
-                    if (now >= walkDeadline)
-                    {
-                        job.DeadlineReached = true;
-                        job.CancelRequested = true;
-                    }
-                    return null;
+                    job.DeadlineReached = true;
+                    job.CancelRequested = true;
                 }
+                // A second read cannot add evidence to a zero-write takeover.
+                if (job != null && job.Interruption == "HUMAN_CONTROL" && !job.WriteStarted)
+                    return BuildLocomotionFailure(request, receivedAt, trigger.beforeSnapshot, null, job);
+                // Ark walks have no overworld grid to prove a short stop. Once
+                // cancelled, cleanup stops even a suspended FixedUpdate before release.
+                if (job != null && job.PassageNotInvoked && (job.Completed || job.DeadlineReached))
+                {
+                    WorldSnapshotDto fresh = null;
+                    try { fresh = capture(); }
+                    catch (Exception) { }
+                    return BuildLocomotionFailure(request, receivedAt, trigger.beforeSnapshot, fresh, job);
+                }
+                if (job != null && job.Interruption != null)
+                    return BuildLocomotionFailure(request, receivedAt, trigger.beforeSnapshot, capture(), job);
+                if (job != null && !job.Completed) return null;
 
                 bool transitionPending = job != null && job.IsWalkTransitionPending != null && job.IsWalkTransitionPending();
                 bool cancelledWalk = job != null && !job.RedWildernessTouched && !transitionPending &&
@@ -259,6 +329,44 @@ namespace ChronoArkGameBridge
         private FrameResult BuildLocomotionFailure(CommandRequest request, long receivedAt,
             WorldSnapshotDto before, WorldSnapshotDto fresh, LocomotionJob job)
         {
+            // A missed passage proves nothing about movement on the approach.
+            // On takeover, use the same first-write boundary as every other walk.
+            if (job.PassageNotInvoked && job.Interruption != "HUMAN_CONTROL")
+            {
+                string code = job.Interruption ?? job.ErrorCode ?? "ARK_PASSAGE_NOT_REACHED";
+                var verification = new CommandVerificationDto
+                {
+                    accepted = false, executed = false, effectObserved = false,
+                    lifecyclePhase = "ARK_PASSAGE_NOT_INVOKED",
+                    beforeStateHash = before.stateHash, beforeSequence = before.sequence,
+                    afterStateHash = fresh != null ? fresh.stateHash : null,
+                    afterSequence = fresh != null ? fresh.sequence : 0,
+                    diffSummary = ArkPassageTrace(job, false, "not_invoked")
+                };
+                return new FrameResult
+                {
+                    HttpStatus = job.Interruption != null ? 403 : 409,
+                    Receipt = BuildWorldResult(request, CommandStatus.Rejected, false, code,
+                        "The Ark passage was not invoked. Reobserve the current position.",
+                        ExecutionStage.NotStarted, receivedAt, fresh ?? before, verification, null)
+                };
+            }
+            if (job.Interruption != null)
+            {
+                bool uncertain = job.WriteStarted;
+                return new FrameResult
+                {
+                    HttpStatus = job.HttpStatusCode,
+                    Receipt = BuildWorldResult(request, uncertain ? CommandStatus.OutcomeUnknown : CommandStatus.Rejected,
+                        false, uncertain ? "OUTCOME_UNKNOWN" : job.Interruption, job.Detail,
+                        uncertain ? ExecutionStage.SideEffectPossible : ExecutionStage.Validating,
+                        receivedAt, fresh ?? before, new CommandVerificationDto
+                        {
+                            accepted = true, executed = uncertain, lifecyclePhase = job.Interruption,
+                            evidenceType = "NONE_UNVERIFIED", retryPolicy = "DO_NOT_RETRY_SAME_INTENT"
+                        }, job.Detail)
+                };
+            }
             bool physicalBlock = IsDirectionalPhysicalBlock(job.ErrorCode);
             if ((job.ErrorCode == "NO_MOVEMENT" || physicalBlock) &&
                 !(physicalBlock && before != null && before.sceneMode == "overworld"

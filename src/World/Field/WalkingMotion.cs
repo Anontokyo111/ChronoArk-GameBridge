@@ -201,7 +201,7 @@ namespace ChronoArkGameBridge
             return "EventObject.EventTrigger";
         }
 
-        private static void BindWalkStop(LocomotionJob job, FieldSystem field, PlayerController player, Coroutine walk)
+        internal static void BindWalkStop(LocomotionJob job, FieldSystem field, Coroutine walk)
         {
             job.StopFrameWalk = () =>
             {
@@ -210,7 +210,7 @@ namespace ChronoArkGameBridge
                 {
                     if (field != null && walk != null) field.StopCoroutine(walk);
                 }
-                finally { StopWalkingMotion(player); }
+                finally { job.ReleaseMotion(); }
             };
         }
 
@@ -219,7 +219,69 @@ namespace ChronoArkGameBridge
             internal readonly ManualResetEvent DoneEvent = new ManualResetEvent(false);
             internal readonly int MaxWaitMs;
             internal readonly bool AllowRequestedWalkBudget;
-            internal volatile bool CancelRequested;
+            // StartCoroutine can run before the route returns a trigger. Copy the
+            // creation scope once. Never read another command's authority on resume.
+            [ThreadStatic] internal static Func<string> StartPermission;
+            private Func<string> permission = StartPermission;
+            private volatile bool cancelled;
+            private bool stopping;
+            internal string Interruption { get; private set; }
+            internal bool WriteStarted { get; private set; }
+            private Action releaseMotion;
+
+            internal void BindPermission(Func<string> check)
+            {
+                if (permission == null) permission = check;
+            }
+
+            // Only the owner thread reads this at coroutine checkpoints (including
+            // directional movement and tile entry). Other threads may request a stop.
+            internal bool CancelRequested
+            {
+                get
+                {
+                    if (!Completed && !cancelled && permission != null)
+                    {
+                        try { Interruption = permission(); }
+                        catch (Exception) { Interruption = "PLAYER_GRANT_REQUIRED"; }
+                        if (Interruption != null) cancelled = true;
+                    }
+                    return cancelled;
+                }
+                set { if (value) cancelled = true; }
+            }
+
+            // A door or tile callback can be the first write without ever taking
+            // movement input. Only a permitted movement write owns its cleanup.
+            internal bool TryBeginWrite(Action releaseInput = null)
+            {
+                if (Completed || CancelRequested) return false;
+                WriteStarted = true;
+                if (releaseInput != null) releaseMotion = releaseInput;
+                return true;
+            }
+
+            internal void ReleaseMotion()
+            {
+                // StopCoroutine can run the iterator's finally before BindWalkStop's.
+                var release = releaseMotion;
+                releaseMotion = null;
+                if (release != null) release();
+            }
+
+            internal void StopIfDenied()
+            {
+                if (Completed || stopping || !CancelRequested || Interruption == null) return;
+                stopping = true;
+                try { if (StopFrameWalk != null) StopFrameWalk(); }
+                catch (Exception) { WriteStarted = true; }
+                finally
+                {
+                    stopping = false;
+                    // Some Unity versions do not dispose a stopped iterator.
+                    Complete(false, false, null);
+                }
+            }
             internal volatile bool DeadlineReached;
             internal bool Completed;
             internal bool StoppedOnDisable;
@@ -248,6 +310,13 @@ namespace ChronoArkGameBridge
             internal bool CampFacilityApproach;
             internal EventObject ExpectedEvent;
             internal EventObject TriggeredEvent;
+            internal ArkPassage Passage;
+            // Movement writes are separate from dispatch. A destroyed Unity target
+            // must still count as invoked after the source room has closed.
+            internal bool PassageNotInvoked
+            {
+                get { return Passage != ArkPassage.None && ReferenceEquals(TriggeredEvent, null); }
+            }
             internal ItemEventReceiptProbe ItemEventProbe;
             internal Collider2D BoundInteractionPoint;
             internal Func<bool> AtBoundInteraction;
@@ -271,7 +340,16 @@ namespace ChronoArkGameBridge
 
             internal void Complete(bool succeeded, bool immediateConfirm, string detail, string errorCode = null, int httpStatusCode = 200)
             {
-                if (Completed || StoppedOnDisable) return;
+                if (Completed || StoppedOnDisable || stopping) return;
+                if (Interruption != null)
+                {
+                    PathStopReason = Interruption;
+                    WriteStarted |= PathDistance > 0 || BossBattleStarted || TriggeredEvent != null || RedWildernessTouched;
+                    Finish(false, false, "Movement interrupted by " + Interruption +
+                        (WriteStarted ? " after possible native effects. Reconcile before acting." : " before native movement."),
+                        Interruption, WriteStarted ? 504 : Interruption == "HUMAN_CONTROL" ? 409 : 403);
+                    return;
+                }
                 Finish(ObserveRedWildernessTouch() || succeeded, immediateConfirm, detail, errorCode, httpStatusCode);
             }
 

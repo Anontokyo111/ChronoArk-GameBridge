@@ -42,7 +42,7 @@ def _response(purchase=True):
         "evidenceSequence": 10 if purchase else 12, "candidates": candidates,
         "reason": "EXACT_NATIVE_PURCHASE" if purchase else "EXACT_NATIVE_LEARNING",
     }
-    return {
+    result = {
         "commandId": cid, "commandType": action, "requestFingerprint": "f" * 64,
         "status": "SUCCEEDED_AWAITING_MODAL_CHOICE" if purchase else "SUCCEEDED",
         "ok": True, "errorCode": None, "executionStage": "COMPLETED", "duplicate": False,
@@ -50,6 +50,11 @@ def _response(purchase=True):
                          "evidenceType": "DRAW_NATIVE_STATE", "lifecyclePhase": stage,
                          "beforeSequence": dto["evidenceSequence"], "draw": dto},
     }
+    if not purchase:
+        result["worldSnapshot"] = dict(sessionId=dto["sessionId"], sceneMode="char_stat",
+                                       sequence=13, stateHash="finished")
+        result["verification"].update(beforeStateHash="real", afterSequence=13, afterStateHash="finished")
+    return result
 
 
 def _payload(receipt):

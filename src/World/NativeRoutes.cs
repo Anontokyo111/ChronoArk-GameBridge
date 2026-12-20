@@ -98,6 +98,9 @@ namespace ChronoArkGameBridge
 
         internal sealed class RewardClaimSnapshot
         {
+            internal TempSaveData run;
+            internal List<ItemBase> partySlots;
+            internal SpecialRewardDelivery special;
             internal bool rewardActive;
             internal bool rewardContainerReadable;
             internal object rewardPanel;
@@ -140,6 +143,63 @@ namespace ChronoArkGameBridge
             internal int invTotalStack;
             internal Dictionary<string, int> playerKeyStacks = new Dictionary<string, int>(StringComparer.Ordinal);
             internal int matchingNonCurrencyRefsInPlayer;
+
+            // ToInventory targets PartyInventory.InvenM. An equal key appearing
+            // in an active slot, a relic slot or a detached save list is not delivery.
+            internal void ReadPartyBag(List<ItemBase> slots, List<object> trackedRefs)
+            {
+                partySlots = slots;
+                if (slots == null || slots.Count == 0) return;
+                inventoryFreeSlots = slots.Count(item => item == null);
+                foreach (var item in slots)
+                {
+                    if (item == null) continue;
+                    int count = item.StackCount;
+                    invTotalStack += count;
+                    if (!string.IsNullOrEmpty(item.itemkey))
+                        playerKeyStacks[item.itemkey] = Quantity(playerKeyStacks, item.itemkey) + count;
+                    if (trackedRefs != null && trackedRefs.Exists(tracked => ReferenceEquals(tracked, item)))
+                        matchingNonCurrencyRefsInPlayer++;
+                }
+            }
+
+            internal void ReadRewardItems(List<ItemBase> items)
+            {
+                rewardContainerReadable = true;
+                allRewardsBlockedByFullBag = AllRewardsBlockedByFullBag(partySlots, items);
+                for (int i = 0; i < items.Count; i++)
+                {
+                    var it = items[i];
+                    if (it == null) continue;
+                    rewardItemCount++;
+                    if (CountTimeMoneyReward(it.itemkey, it.StackCount)) continue;
+                    int stack = it.StackCount > 0 ? it.StackCount : 1;
+                    if (it.itemkey == GDEItemKeys.Item_Misc_Gold)
+                    {
+                        currencyItemCount++;
+                        expectedGoldGain += stack;
+                    }
+                    else if (it.itemkey == GDEItemKeys.Item_Misc_Soul)
+                    {
+                        currencyItemCount++;
+                        expectedSoulGain += stack;
+                    }
+                    else if (IsSpecialReward(it.itemkey))
+                    {
+                        if (special == null) special = new SpecialRewardDelivery(items, run, timeMoneySave as NewSaveData);
+                        special.Track(i);
+                    }
+                    else
+                    {
+                        nonCurrencyItemCount++;
+                        nonCurrencyTotalStack += stack;
+                        nonCurrencyItemRefs.Add(it);
+                        rewardStacks[it] = new RewardStack(it.itemkey, stack);
+                        if (!string.IsNullOrEmpty(it.itemkey))
+                            expectedNonCurrencyKeyStacks[it.itemkey] = Quantity(expectedNonCurrencyKeyStacks, it.itemkey) + stack;
+                    }
+                }
+            }
 
             internal bool CountTimeMoneyReward(string itemKey, int stackCount)
             {
@@ -312,15 +372,16 @@ namespace ChronoArkGameBridge
                 var slots = bag != null ? bag.InventoryItems : null;
                 var snap = new RewardClaimSnapshot
                 {
+                    run = PlayData.TSavedata,
                     rewardActive = ui != null,
                     rewardPanel = ui,
-                    inventoryFreeSlots = slots != null && slots.Count > 0 ? (int?)slots.Count(item => item == null) : null,
                     rewardContainerReadable = false,
                     gold = PlayData.TSavedata != null ? PlayData.Gold : 0,
                     soulstones = PlayData.TSavedata != null ? PlayData.Soul : 0,
                     timeMoneySave = save,
                     timeMoney = save != null ? save.TimeMoney : 0
                 };
+                snap.ReadPartyBag(slots, trackedNonCurrencyRefs);
 
                 if (ui != null)
                 {
@@ -334,60 +395,10 @@ namespace ChronoArkGameBridge
                     }
                     else
                     {
-                        snap.rewardContainerReadable = true;
-                        var items = ui.MyInven.InventoryItems;
-                        snap.allRewardsBlockedByFullBag = snap.inventoryFreeSlots == 0 &&
-                            items.Where(item => item != null).All(item => BlockedByFullBag(slots, item, true));
-                        for (int i = 0; i < items.Count; i++)
-                        {
-                            ItemBase it = items[i];
-                            if (it == null) continue;
-                            snap.rewardItemCount++;
-                            if (snap.CountTimeMoneyReward(it.itemkey, it.StackCount)) continue;
-                            int stack = it.StackCount > 0 ? it.StackCount : 1;
-                            if (string.Equals(it.itemkey, GameDataEditor.GDEItemKeys.Item_Misc_Gold, StringComparison.Ordinal))
-                            {
-                                snap.currencyItemCount++;
-                                snap.expectedGoldGain += stack;
-                            }
-                            else if (string.Equals(it.itemkey, GameDataEditor.GDEItemKeys.Item_Misc_Soul, StringComparison.Ordinal))
-                            {
-                                snap.currencyItemCount++;
-                                snap.expectedSoulGain += stack;
-                            }
-                            else
-                            {
-                                snap.nonCurrencyItemCount++;
-                                snap.nonCurrencyTotalStack += stack;
-                                snap.nonCurrencyItemRefs.Add(it);
-                                snap.rewardStacks[it] = new RewardStack(it.itemkey, stack);
-                                if (!string.IsNullOrEmpty(it.itemkey))
-                                {
-                                    int cur;
-                                    snap.expectedNonCurrencyKeyStacks.TryGetValue(it.itemkey, out cur);
-                                    snap.expectedNonCurrencyKeyStacks[it.itemkey] = cur + stack;
-                                }
-                            }
-                        }
+                        snap.ReadRewardItems(ui.MyInven.InventoryItems);
                     }
                 }
 
-                TempSaveData ts = PlayData.TSavedata;
-                var visited = new List<object>();
-                int totalStack = 0;
-                int matchedRefs = 0;
-                if (ts != null)
-                {
-                    ScanPlayerContainer(ts.Inventory, trackedNonCurrencyRefs, visited, snap.playerKeyStacks, ref totalStack, ref matchedRefs);
-                    if (PartyInventory.InvenM != null && PartyInventory.InvenM.InventoryItems != null)
-                    {
-                        ScanPlayerContainer(PartyInventory.InvenM.InventoryItems, trackedNonCurrencyRefs, visited, snap.playerKeyStacks, ref totalStack, ref matchedRefs);
-                    }
-                    ScanPlayerContainer(ts.ActiveInventory, trackedNonCurrencyRefs, visited, snap.playerKeyStacks, ref totalStack, ref matchedRefs);
-                    ScanPlayerContainer(ts.Passive_Itembase, trackedNonCurrencyRefs, visited, snap.playerKeyStacks, ref totalStack, ref matchedRefs);
-                }
-                snap.invTotalStack = totalStack;
-                snap.matchingNonCurrencyRefsInPlayer = matchedRefs;
                 return snap;
             }
 
@@ -495,46 +506,6 @@ namespace ChronoArkGameBridge
                 }
                 var ped = new PointerEventData(EventSystem.current) { pointerId = -2, button = PointerEventData.InputButton.Right };
                 btn.Click(ped);
-            }
-
-            private static void ScanPlayerContainer(
-                List<ItemBase> list,
-                List<object> trackedRefs,
-                List<object> visitedLists,
-                Dictionary<string, int> keyStacks,
-                ref int totalStack,
-                ref int matchedRefs)
-            {
-                if (list == null) return;
-                for (int v = 0; v < visitedLists.Count; v++)
-                {
-                    if (ReferenceEquals(visitedLists[v], list)) return;
-                }
-                visitedLists.Add(list);
-                for (int i = 0; i < list.Count; i++)
-                {
-                    ItemBase it = list[i];
-                    if (it == null) continue;
-                    int stack = it.StackCount > 0 ? it.StackCount : 1;
-                    totalStack += stack;
-                    if (keyStacks != null && !string.IsNullOrEmpty(it.itemkey))
-                    {
-                        int cur;
-                        keyStacks.TryGetValue(it.itemkey, out cur);
-                        keyStacks[it.itemkey] = cur + stack;
-                    }
-                    if (trackedRefs != null)
-                    {
-                        for (int t = 0; t < trackedRefs.Count; t++)
-                        {
-                            if (ReferenceEquals(trackedRefs[t], it))
-                            {
-                                matchedRefs++;
-                                break;
-                            }
-                        }
-                    }
-                }
             }
         }
     }

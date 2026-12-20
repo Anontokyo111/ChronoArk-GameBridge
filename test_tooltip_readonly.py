@@ -23,4 +23,4 @@ class TooltipReadOnlyTests(unittest.TestCase):
         self.assertIn('return PassiveSkill(skill, row.name, null)', code)
         self.assertIn('return PassiveSkill(skill, name, hand)', code)
         self.assertIn('buff == null || buff.Hide', code)
-        self.assertIn('data.Hide || data.ClassName != buff.ClassName', code)
+        self.assertNotRegex(code, r"\bnew\s+(?:GameDataEditor\.)?GDE(?:Buff|SkillExtended)Data\s*\(")

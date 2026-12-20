@@ -149,6 +149,7 @@ namespace ChronoArkGameBridge
         {
             int nativeIndex = ui.ButtonList.IndexOf(button);
             var script = ui.MainScript;
+            if (script is RE_BlackMarket) return WorldActionExecutor.BlackMarketBlockedReason(nativeIndex, PlayData.TSavedata != null ? PlayData.Soul : 0);
             var bloodKey = script as RE_BloodKey;
             var knowledge = script as RE_EatingKnowledge;
             if ((nativeIndex == 0 && bloodKey != null && !HasPartyTarget(member => member.Hp > bloodKey.eachHp)) ||

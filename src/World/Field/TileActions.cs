@@ -230,13 +230,19 @@ namespace ChronoArkGameBridge
             {
                 var source = targetTile.TileEventObject;
                 var boss = ReadTimeShadeBoss(source);
-                if (boss != null && boss.Save != null && !boss.BossClear)
+                if (boss != null && boss.Save != null && !boss.BossClear && job.TryBeginWrite())
                     boss.BossAfter();
                 var campBoss = source != null ? source.MainBaseEventObject as MiniBossObject : null;
                 if (campBoss != null && campBoss.Save != null && !campBoss.BossClear &&
-                    IsCampBossStage(before.overworld.stageKey))
+                    IsCampBossStage(before.overworld.stageKey) && job.TryBeginWrite())
                     campBoss.BossAfter();
             }
+            if (job.CancelRequested)
+            {
+                job.Complete(false, false, null);
+                return WorldTriggerResult.WithLocomotion(before, job);
+            }
+            var previousBattle = BattleSystem.instance;
             var walk = fs.StartCoroutine(WalkPathCoroutine(
                 stage,
                 fs,
@@ -253,7 +259,7 @@ namespace ChronoArkGameBridge
                 facility,
                 job,
                 sameFieldBinding));
-            BindWalkStop(job, fs, pc, walk);
+            BindWalkStop(job, fs, walk);
             job.ReadStoppedGrid = () =>
             {
                 if (!sameFieldBinding() || !job.PathStoppedAt.HasValue) return null;
@@ -288,17 +294,11 @@ namespace ChronoArkGameBridge
             {
                 ItemEventReceiptProbe probe = job.ItemEventProbe;
                 result.frameCleanup = probe.Detach;
-                result.frameSignal = () => job.TriggeredEvent == null && job.ImmediateConfirm
-                    ? ReadPathFrameSignal(fs, job) : WithForeground(probe.Signal(job.TriggeredEvent));
+                result.frameSignal = () => WithForeground(probe.Signal(job.TriggeredEvent));
                 // Native event entrances can fade out before dispatching their callback.
                 result.settleThroughRequestTimeout = true;
                 result.customSettleEvaluator = (latest, timedOut) =>
-                {
-                    if (job.TriggeredEvent == null && job.ImmediateConfirm)
-                        return EvaluatePathMove(latest, timedOut, sameFieldBinding(), tx, ty,
-                            job.PathStopReason, job.PathDistance, job.Detail);
-                    return probe.Evaluate(job.TriggeredEvent, latest, timedOut, job.Detail, tileInteraction: true);
-                };
+                    probe.Evaluate(job.TriggeredEvent, latest, timedOut, job.Detail, tileInteraction: true);
             }
             else if (!isBossTile && eventSource != null && eventSource.MainBaseEventObject is FieldStore &&
                 !eventSource.Monster && !eventSource.Lock)
@@ -362,6 +362,13 @@ namespace ChronoArkGameBridge
                     moveCommand == EndgameTrueEndingActions.PortalEnter);
             }
             if (redTouch != null) BindRedWildernessWalk(result, job);
+            BindPathInterruption(result, job, interact, tx, ty, sameFieldBinding,
+                () => run != null && ReferenceEquals(PlayData.TSavedata, run), previousBattle,
+                () =>
+                {
+                    var battle = BattleSystem.instance;
+                    return battle != null && battle.isActiveAndEnabled && !battle.BattleEndBool ? battle : null;
+                }, expectsInquisitorIntro);
             return result;
         }
     }

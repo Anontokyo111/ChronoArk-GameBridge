@@ -1,20 +1,20 @@
 # Chrono Ark GameBridge · Public Beta
 
-让 Agent 读取《超时空方舟》中玩家可见的局面，在授权后通过游戏原生流程行动，并用命令回执核对结果。当前版本面向 Windows x64 和游戏 v1.2.10，测试基线为 Steam build 24139319。
+让 AI 读取《超时空方舟》中玩家可见的局面，在授权后通过游戏原生流程行动，并用命令回执核对结果。适用于 Windows x64 和游戏 v1.2.10。已核对 Steam Build `24139319` 和 `27371340` 两版的技能提示预览和说明模板。复杂机制仍在逐项验证，其他构建需另行核对。
 
-[Steam 创意工坊 Core](https://steamcommunity.com/sharedfiles/filedetails/?id=3854968042) · [Steam 桌宠与连接包（免 GitHub）](https://steamcommunity.com/sharedfiles/filedetails/?id=3855069228) · [二合一合集](https://steamcommunity.com/sharedfiles/filedetails/?id=3855069642) · [Core & Connect Lite 1.4.2-beta.4](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/v1.4.2-beta.4) · [Companion 桌宠 0.2.6](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/companion-v0.2.6)
+[Steam 创意工坊 Core](https://steamcommunity.com/sharedfiles/filedetails/?id=3854968042) · [Steam 桌宠与连接包（免 GitHub）](https://steamcommunity.com/sharedfiles/filedetails/?id=3855069228) · [二合一合集](https://steamcommunity.com/sharedfiles/filedetails/?id=3855069642) · [Core & Connect Lite 1.4.2-beta.5](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/v1.4.2-beta.5) · [Companion 桌宠 0.2.7](https://github.com/Anontokyo111/ChronoArk-GameBridge/releases/tag/companion-v0.2.7)
 
 ## 30 秒选好你要用的 AI 客户端
 
 | 客户端 | 怎么连网 | 桌宠体验 | 最适合谁 |
 | --- | --- | --- | --- |
-| **DSH NEXT** | 国内直接能用（支持 DeepSeek 等国产模型） | **最完整**：自带小桥桌宠，随时点「提问」打断、接管，答完一键「交还并继续」 | 想用中文边玩边聊、随时插嘴指挥的玩家 |
+| **DSH NEXT** | 国内直接能用（支持 DeepSeek 等国产模型） | **最完整**：自带小桥桌宠，随时点「提问」打断、接管，只读可结束接管，授权代玩可交还并续玩 | 想用中文边玩边聊、随时插嘴指挥的玩家 |
 | **Google Antigravity（反重力）** | 需要能正常访问 Google 服务 | 可选独立小桥桌宠（支持桌宠聊天框直聊） | 已有 Google 账号，想让向导全自动装好插件 |
 | **OpenAI Codex** | 需要能正常访问 OpenAI 服务 | 可选独立小桥桌宠（支持桌宠聊天框直聊） | 平时就用 Codex，想直接拿专家难度/残局考考模型 |
 
 > **国内打不开 GitHub？** 直接在 Steam 订阅 [二合一合集（3855069642）](https://steamcommunity.com/sharedfiles/filedetails/?id=3855069642) 或 [桌宠与连接包（3855069228）](https://steamcommunity.com/sharedfiles/filedetails/?id=3855069228)，Steam 会自动把 `Connect-Lite` 连接包下到本机，解压后双击 **`Setup.cmd`** 跟着中文向导即可完成**一键备份存档、选客户端、选只读/代玩、一键生成桌面「GameBridge 桌宠」快捷方式**。
 
-## 1.4.2-beta.4 / Companion 0.2.6 更新亮点
+## 1.4.2-beta.5 / Companion 0.2.7 更新亮点
 
 - **非程序员一键中文安装向导**：`Setup.cmd` 自动检测 64 位 Python 3.11（缺失时直接给出 `winget` 一键命令），支持一键备份存档、按 DSH NEXT / Antigravity / Codex 引导配置、几秒快速切换存档，并一键创建无黑框二次元图标的桌面「GameBridge 桌宠」快捷方式。
 - **跨平台桌宠直聊与自动发现**：`companion_pet.py --auto` 自动探测本机端口（`18765..18774`）与当前存档，游戏未开时弹窗友好提醒；支持在桌宠聊天框直接对话、求助卡人工确认解冻与防误闪。
@@ -30,10 +30,10 @@
 
 ## 选择接入方式
 
-- **DSH NEXT 桌宠**　订阅或下载 Core + Companion（已内置 Connect Lite），先双击 `GameBridge-Connect\Setup.cmd` 选 `3. DSH NEXT`，再双击 `GameBridge-Companion\Configure.cmd` 生成原生插件并装入 DSH NEXT（不要重复注册 MCP）。默认形象「小桥」无需外部素材，也可加载自备 Live2D 模型。详见[桌宠说明](integrations/dsh/COMPANION.md)。
+- **DSH NEXT 桌宠**　先运行 `GameBridge-Connect\Setup.cmd` 选择 DSH NEXT，再双击 `GameBridge-Companion\Configure.cmd`。只读参谋直接回车，代玩才填完整存档名。把生成的 `DSH-Plugin` 装入 DSH NEXT，避免重复注册 MCP。详见[桌宠说明](integrations/dsh/COMPANION.md)。
 - **Google Antigravity（反重力）**　双击 `GameBridge-Connect\Setup.cmd` 选 `1. Google Antigravity`，向导会自动安装原生插件（含 `chronoark-play` 技能与规则）并可一键创建桌面桌宠快捷方式；首次安装或切换模式后，在 **Customizations → MCP Servers** 中将 `chronoark-gamebridge` 开关一次即可。详见[原生插件指南](integrations/antigravity/README.md)。
 - **OpenAI Codex**　双击 `GameBridge-Connect\Setup.cmd` 选 `2. OpenAI Codex`，向导会同时生成 `codex-mcp-config.toml` 与一行 PowerShell 接入命令，任选其一配置后重启 Codex，并可一键创建桌面桌宠快捷方式。
-- **中途提问**　鼠标悬停小桥后点「提问」，等正在执行的动作结束再发送。接管不会暂停游戏。DSH NEXT 中点击「交还并继续」后，Agent 会自动重新观察并继续原目标；Antigravity / Codex 交还后回到原聊天框让它重新观察继续即可。
+- **中途提问**　等当前动作结束再发送。DSH 原生插件把问题发到绑定的 DSH 会话。独立桌宠把问题放入本地队列，AI 下次调用 `bridge_health` 时读取 `pendingPetMessages`，用 `bridge_pet_reply` 回复。独立桌宠不会自动唤醒客户端或请求续玩。
 
 ### 四句开场白，复制就能用
 
@@ -56,7 +56,7 @@
 
 ![游戏标题界面左上角的 GameBridge 授权状态](docs/screenshots/control.jpg)
 
-**想问就点提问。** 桌宠会申请接管，等正在执行的动作结束后才允许发送。你可以继续自己操作。点「交还并继续」后，AI 会收到重新读取局面并继续原目标的请求。关闭提问窗口会保留接管。
+**想问就点提问。** 接管不会暂停游戏，关闭提问窗口仍保留接管。只读时点「结束接管」，不会自动续玩。只有 DSH 代玩模式下，原会话、存档、授权和上次动作结果都核对通过，点「交还并续玩」才会请求 AI 重新观察，继续已授权的未完成目标。
 
 ![小桥提问窗口演示，问题发送到当前 DSH 会话](docs/screenshots/ask.png)
 
@@ -85,7 +85,8 @@
 
 ## 数据和边界
 
-- 默认仅开放观察与被动查看。主动悬停和行动需要游戏内授权。角色、手牌和当前场景等观察会交给你选择的宿主，云端模型可能收到这些内容。
+- stdio MCP 默认提供 5 个工具。4 个只读工具用于检查连接、观察局面、查询回执和查看提示。`bridge_pet_reply` 仅向本地桌宠回复消息，不能操作游戏或改变授权。
+- 加上 `--play-slot SaveN` 后增加候选查询、单步行动、批量行动和对账，共 9 个工具。执行游戏动作仍需在游戏内授权。角色、手牌和当前场景等观察会交给你选择的宿主，云端模型可能收到这些内容。
 - 本机回环服务不区分同一 Windows 用户下的客户端。该用户的其他进程也可能使用有效授权。请只运行可信客户端，不要代理或转发端口。
 - 游戏会自动保存，可能消耗资源或触发成就。结果不确定时保留原命令 ID，通过 bridge_result 对账，禁止自动重发。
 - 未知结果的写锁跨进程保留，MCP 适配器重启后仍约束原游戏会话和存档槽位。客户端在实际监听端口上通过同一条 HTTP Keep-Alive 连接核对 `/health` 中的端口、会话、槽位和授权 ID，再发送动作授权凭据。
@@ -126,4 +127,4 @@ From a clean Git checkout, build Core with `py -3.11 tools/package_v14.py`. To b
 
 The local manifest specifies private visibility for a new Workshop test. Check the visibility in the editor before any submission. This package does not publish anything automatically.
 
-桌宠源码测试请在安装项目 MCP 依赖、Node.js 和 .NET Framework 的 Windows 环境执行 `py -3.11 integrations/dsh/check.py`。使用 `py -3.11 tools/package_companion.py dist/GameBridge-Companion-0.2.1.zip` 生成独立压缩包。
+桌宠源码测试请在安装项目 MCP 依赖、Node.js 和 .NET Framework 的 Windows 环境执行 `py -3.11 integrations/dsh/check.py`。使用 `py -3.11 tools/package_companion.py dist/GameBridge-Companion-0.2.7.zip` 生成独立压缩包。

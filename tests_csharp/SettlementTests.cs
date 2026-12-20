@@ -14,6 +14,247 @@ public static partial class CommandExecutorDynamicTests
         return (T)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(T));
     }
 
+    private static void NativeWaitAndRefusalIL()
+    {
+        using (var assembly = Mono.Cecil.AssemblyDefinition.ReadAssembly(typeof(BattleSystem).Assembly.Location))
+        {
+            var module = assembly.MainModule;
+            var button = module.GetType("WaitButton");
+            var wait = button.Methods.Single(m => m.Name == "WaitAct").Body.Instructions;
+            Func<Mono.Cecil.Cil.Instruction, string> name = i =>
+                i.Operand is Mono.Cecil.MemberReference ? ((Mono.Cecil.MemberReference)i.Operand).Name : "";
+            var turns = wait.Where(i => name(i) == "EnemyTurn").ToArray();
+            Assert(turns.Length == 2 && turns.All(i => i.Previous.OpCode == Mono.Cecil.Cil.OpCodes.Ldc_I4_0),
+                "both native waits enter EnemyTurn(false)");
+            var counters = wait.Where(i => name(i) == "TurnUseWaitNum" && i.OpCode == Mono.Cecil.Cil.OpCodes.Stfld).ToArray();
+            Assert(counters.Length == 2 && counters[0].Offset < turns[0].Offset &&
+                turns[0].Offset < wait.Single(i => name(i) == "set_AP").Offset &&
+                wait.Single(i => name(i) == "set_AP").Offset < counters[1].Offset &&
+                counters[1].Offset < turns[1].Offset, "wait charges before enemy turn");
+            var party = ((Mono.Cecil.MethodReference)wait.Single(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Ldftn).Operand).Resolve();
+            Assert(party.Body.Instructions.Any(i => name(i) == "Character_LucyC") &&
+                wait.Single(i => name(i) == "Find").Next.OpCode == Mono.Cecil.Cil.OpCodes.Brtrue,
+                "LucyC excludes the AP route");
+            var use = module.GetType("BattleAlly").Methods.Single(m => m.Name == "UseSkill" &&
+                m.Parameters.Count == 2 && m.Parameters[1].ParameterType.FullName.Contains("<BattleChar>")).Body.Instructions;
+            var check = use.Single(i => name(i) == "PhoenixPassiveDontAct");
+            var refuse = use.Single(i => name(i) == "PhoenixDontAct");
+            Assert(use.Single(i => name(i) == "UseSkillAfter").Offset < check.Offset &&
+                check.Next.OpCode == Mono.Cecil.Cil.OpCodes.Brfalse_S && check.Offset < refuse.Offset &&
+                name(refuse.Next) == "DelayInput" && refuse.Next.Next.OpCode == Mono.Cecil.Cil.OpCodes.Ret &&
+                refuse.Next.Next.Offset < use.Single(i => name(i) == "UseSkill").Offset, "charged Phoenix refusal skips dispatch");
+            var list = module.GetType("SelectSkillList");
+            var hide = list.NestedTypes.Single(t => t.Name.Contains("Co_Hide")).Methods.Single(m => m.Name == "MoveNext");
+            Assert(hide.Body.Instructions.Count(i => name(i) == "Hide" && i.OpCode == Mono.Cecil.Cil.OpCodes.Stfld) == 2 &&
+                !hide.Body.Instructions.Any(i => name(i) == "ForceDelete") &&
+                list.Methods.Single(m => m.Name == "CancelButton").Body.Instructions.Any(i => name(i) == "ForceDelete"),
+                "toggle retains the window, cancel deletes it");
+        }
+    }
+
+    private static void PaidWaitAndDefeat()
+    {
+        Assert(BattleActionGate.PaidWaitAllowed(0, 1, false) && BattleActionGate.PaidWaitAllowed(-1, 2, false) &&
+            !BattleActionGate.PaidWaitAllowed(0, 1, true) && !BattleActionGate.PaidWaitAllowed(0, 0, false) &&
+            !BattleActionGate.PaidWaitAllowed(1, 1, false), "paid eligibility");
+        var before = MakeSnap(100, "h100", true, "READY", new List<int>()).state;
+        var after = MakeSnap(104, "later", true, "READY", new List<int>()).state;
+        before.turnActions = new TurnActionsDto();
+        after.turnActions = new TurnActionsDto { turnUseWaitNum = 1 };
+        Assert(CommandExecutor.CheckWaitTurnObserved(before, after).Kind != EffectObservationKind.Confirmed, "no AP charge");
+        after.mana.current--;
+        Assert(CommandExecutor.CheckWaitTurnObserved(before, after).EvidenceType == "WAIT_TURN_USED", "paid wait");
+        after.turnActions.turnUseWaitNum = 0;
+        Assert(CommandExecutor.CheckWaitTurnObserved(before, after).Kind != EffectObservationKind.Confirmed, "AP drift alone");
+        Assert(BattleTerminalSettlement.WaitCommitted(before, 1, 0, 1, 2) &&
+            !BattleTerminalSettlement.WaitCommitted(before, 1, 0, 1, 3) &&
+            !BattleTerminalSettlement.WaitCommitted(before, 2, 0, 1, 2), "bound paid wait");
+        before.turnActions.waitCount = 1;
+        Assert(BattleTerminalSettlement.WaitCommitted(before, 1, 0, 1, 3) &&
+            !BattleTerminalSettlement.WaitCommitted(before, 1, 0, 0, 3), "bound free wait");
+        before.victoryQueue = EndgameTrueEndingActions.MasterQueue;
+        after.inBattle = false;
+        after.battleEnded = true;
+        var victory = BattleTerminalSettlement.ProgramMasterVictoryProgress("wait_turn", before, after,
+            "WAIT_TURN_USED", true, true, false);
+        Assert(victory != null && victory.NativeVictory && victory.ActionWitness == "WAIT_TURN_USED" &&
+            victory.Scene.evidenceType == "PROGRAM_MASTER_BATTLE_VICTORY", "scripted wait handoff");
+        Assert(BattleTerminalSettlement.ProgramMasterVictoryProgress("wait_turn", before, after,
+            "WAIT_TURN_USED", false, true, false) == null &&
+            BattleTerminalSettlement.ProgramMasterVictoryProgress("wait_turn", before, after,
+            "WAIT_TURN_USED", true, false, false) == null, "both win and handoff required");
+        before.victoryQueue = null;
+        var req = new CommandRequest { commandType = "wait_turn", commandId = "wait-defeat" };
+        string fp = BridgeProtocol.ComputeRequestFingerprint(req);
+        Assert(BattleTerminalSettlement.Record(req, before, fp, "TURN_END_ENTERED_ENEMY_TURN", 1, 1, 101, 102) == null,
+            "turn end cannot witness wait");
+        var record = BattleTerminalSettlement.Record(req, before, fp, "WAIT_TURN_USED", 1, 1, 101, 102);
+        Assert(record != null, "wait defeat recorded");
+        after.battleTerminal = record.Clone();
+        after.battleId = "foreign";
+        Assert(BattleTerminalSettlement.Take(ref record, req, before, after) == null, "foreign defeat");
+        after.battleId = before.battleId;
+        Assert(BattleTerminalSettlement.Take(ref record, req, before, after) != null && record == null, "consume once");
+    }
+
+    private static void AssertTerminalExit(CommandResultDto receipt, DecisionSnapshotDto poll)
+    {
+        var snapshot = receipt.snapshot;
+        var state = snapshot.state;
+        Assert(receipt.ok && receipt.status == CommandStatus.Succeeded &&
+            state.status == (poll.state.inBattle ? "ended" : "outside") && state.battleId == poll.state.battleId &&
+            !state.inBattle && state.battleEnded && snapshot.actionReadiness.battleEnded &&
+            !snapshot.actionReadiness.ready && state.sequence == poll.state.sequence &&
+            state.stateHash != poll.state.stateHash && state.stateHash == GameStateReader.ComputeStateHash(state) &&
+            snapshot.availableActions.stateHash == state.stateHash && receipt.verification.afterStateHash == state.stateHash,
+            "only the terminal receipt and its matching hashes describe the completed encounter: " + receipt.commandType);
+    }
+
+    private static void TestDefeatReceipt(int end, bool bound, string unloadingCommand = null)
+    {
+        var request = PlayReq("defeat-exit", 1);
+        var before = MakeSnap(100, "h100", true, "READY", new List<int> { 1 });
+        bool unloading = unloadingCommand != null;
+        var poll = unloading ? MakeSnap(104, null, true, "READY", new List<int> { 1 }) :
+            MakeSnap(104, null, false, "NOT_IN_BATTLE", new List<int>(),
+                battleId: null, status: "outside", inBattle: false, turn: null);
+        if (unloading)
+        {
+            request.commandType = unloadingCommand;
+            if (unloadingCommand == "wait_turn" || unloadingCommand == "end_turn") request.payload = null;
+            if (unloadingCommand == "use_fixed_ability") request.payload = new CommandPayload { actorId = "ally_1" };
+            if (unloadingCommand == "use_battle_item") request.payload = new CommandPayload { itemSource = "inventory", itemIndex = 0 };
+            poll.actionReadiness.actionWindow = true;
+            poll.availableActions.canWait = true;
+            poll.state.phase = new BattlePhaseDto { actionWindow = true };
+            poll.state.turnActions = new TurnActionsDto { canEndTurn = true, canWait = true };
+        }
+        string witness = request.commandType == "end_turn" ? "TURN_END_ENTERED_ENEMY_TURN" :
+            request.commandType == "wait_turn" ? "WAIT_TURN_USED" :
+            request.commandType == "use_battle_item" ? "BOUND_ITEM_CONSUMED" : "BOUND_SKILL_USED";
+        var terminal = BattleTerminalSettlement.Record(request, before.state, BridgeProtocol.ComputeRequestFingerprint(request),
+            witness, end, end, 101, 102);
+        poll.state.battleTerminal = terminal.Clone();
+        poll.availableActions.stateHash = poll.state.stateHash = GameStateReader.ComputeStateHash(poll.state);
+        string original = StateSerializer.SerializeObject(poll);
+        var active = typeof(BattleTerminalSettlement).GetField("active", BindingFlags.Static | BindingFlags.NonPublic);
+        var lease = Activator.CreateInstance(active.FieldType, true);
+        active.FieldType.GetField("terminal", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(lease, terminal);
+        var dispatcher = new MainThreadDispatcher();
+        var history = new CommandHistoryStore(null);
+        var executor = new CommandExecutor(dispatcher, null, null, null, history, (ms, frames) => poll, null,
+            (r, play, ms, frames, tracker) =>
+            {
+                tracker.SetStage(ExecutionStage.Triggered);
+                if (bound) active.SetValue(null, lease);
+                return CommandExecutor.TriggerOutcome.Success(before);
+            }, 1000, 5);
+        try
+        {
+            int status = 0;
+            var task = System.Threading.Tasks.Task.Run(() => executor.Execute(request, CancellationToken.None, out status));
+            Assert(SpinWait.SpinUntil(() => { dispatcher.Drain(); return task.IsCompleted; }, 3000), "defeat poll completed");
+            var result = task.Result;
+            Assert(StateSerializer.SerializeObject(poll) == original, "the shared poll must remain unchanged");
+            if (!bound)
+            {
+                Assert(status == 504 && result.status == CommandStatus.OutcomeUnknown &&
+                    !result.snapshot.state.battleEnded && !result.snapshot.actionReadiness.battleEnded,
+                    "a published terminal alone cannot end another command's battle");
+                return;
+            }
+            CommandResultDto stored;
+            Assert(history.TryGet(request.commandId, out stored), "defeat retained");
+            foreach (var receipt in new[] { result, stored })
+            {
+                AssertTerminalExit(receipt, poll);
+                var readiness = receipt.snapshot.actionReadiness;
+                var actions = receipt.snapshot.availableActions;
+                Assert(!readiness.inBattle && readiness.reason == "BATTLE_ENDED" && readiness.actionWindow == false &&
+                    !actions.ready && actions.readinessReason == readiness.reason && !actions.canEndTurn && !actions.canWait &&
+                    actions.endTurnBlockedReason == readiness.reason && actions.waitBlockedReason == readiness.reason &&
+                    actions.sequence == poll.state.sequence && actions.battleId == poll.state.battleId &&
+                    actions.cards.Count == 0 && actions.modalActions.Count == 0 && receipt.snapshot.modalSelection == null &&
+                    (!unloading || receipt.snapshot.state.phase.actionWindow == false &&
+                        !receipt.snapshot.state.turnActions.canEndTurn && !receipt.snapshot.state.turnActions.canWait),
+                    "no battle input survives a committed defeat");
+                Assert(status == 200 && receipt.snapshot.state.stageBossVictorySurface == null &&
+                    receipt.verification.evidenceType == "BATTLE_DEFEAT_SETTLED" &&
+                    receipt.verification.battleTerminal.outcome == terminal.outcome &&
+                    receipt.verification.beforeStateHash == before.state.stateHash, "bound defeat only");
+            }
+        }
+        finally { BattleTerminalSettlement.Cancel(); }
+    }
+
+    private static void AuditWaitPoll(string scenario)
+    {
+        bool phoenix = scenario.StartsWith("phoenix");
+        var before = MakeSnap(100, "h100", true, "READY", new List<int> { 1 });
+        before.state.turnActions = new TurnActionsDto { waitCount = 1 };
+        var req = PlayReq("audit-" + scenario, 1, 180);
+        if (!phoenix) { req.commandType = "wait_turn"; req.payload = null; }
+        if (scenario == "phoenixFixed")
+        {
+            req.commandType = "use_fixed_ability";
+            req.payload = new CommandPayload { actorId = "ally_1" };
+        }
+        var progress = new BattleTerminalSettlement.ScriptedBattleProgress {
+            PhoenixRefused = phoenix && scenario != "phoenixNormal", NativeVictory = scenario != "early",
+            ActionWitness = phoenix ? (scenario == "phoenixNormal" ? "BOUND_SKILL_USED" : null) :
+                scenario == "missing" ? null : "WAIT_TURN_USED" };
+        int polls = 0;
+        var dispatcher = new MainThreadDispatcher();
+        using (var stop = new ManualResetEventSlim())
+        {
+            var thread = new Thread(() => { while (!stop.IsSet) { dispatcher.Drain(); Thread.Sleep(1); } });
+            thread.Start();
+            try
+            {
+                var executor = new CommandExecutor(dispatcher, null, null, null, new CommandHistoryStore(null),
+                    (ms, frames) => {
+                        polls++;
+                        var next = MakeSnap(100 + polls, "later", phoenix && scenario != "phoenix", "READY",
+                            new List<int>(), inBattle: phoenix, battleEnded: !phoenix);
+                        if (scenario == "foreign") next.state.battleId = "other";
+                        if (scenario == "stage" && polls > 1) next.state.stageBossVictorySurface = "dialogue";
+                        if (!phoenix && scenario != "stage") next.state.victoryRewardReady = true;
+                        return next;
+                    }, null, (r, play, ms, frames, tracker) => {
+                        tracker.SetStage(ExecutionStage.Triggered);
+                        return CommandExecutor.TriggerOutcome.Success(before);
+                    }, 1000, 5, scriptedProgressOverride: (r, origin, latest) => progress);
+                int code;
+                var result = executor.Execute(req, CancellationToken.None, out code);
+                if (phoenix && scenario != "phoenixNormal")
+                    Assert(code == 409 && !result.ok && !result.retryable && result.errorCode == "PHOENIX_DONT_ACT" &&
+                        !result.verification.effectObserved && polls == 1, "refusal overrides hand removal");
+                else if (scenario == "stage" || scenario == "reward" || phoenix)
+                    Assert(result.ok && result.verification.evidenceType == (phoenix ? "PLAY_CARD_REMOVED" :
+                        scenario == "stage" ? "STAGE_BOSS_VICTORY_HANDOFF" : "WAIT_TURN_USED"), scenario + result.errorCode);
+                else Assert(!result.ok && result.status == CommandStatus.OutcomeUnknown, scenario);
+            }
+            finally { stop.Set(); thread.Join(); }
+        }
+    }
+
+    private static void HiddenSelectionRecovery()
+    {
+        var before = MakeSnap(100, "h100", false, BattleActionGate.SkillModalReason, new List<int>());
+        before.modalSelection = new ModalSelectionDto { modalType = "SelectSkillList" };
+        var after = MakeSnap(101, "later", false, "MODAL_SKILL_SELECT_HIDDEN", new List<int>());
+        after.actionReadiness.modalState = "UNKNOWN";
+        string reason;
+        Assert(BattleActionGate.SkillModalState(true, false) == "HIDDEN" &&
+            !BattleActionGate.IsModalStateSafeForNormalAction("UNKNOWN", out reason) &&
+            CommandExecutor.CheckModalSelectionObserved(null, before, after).Kind != EffectObservationKind.Confirmed,
+            "hidden remains blocking");
+        Assert(BattleActionGate.SkillModalState(true, true) == "OPEN", "native show restores selection");
+        after.actionReadiness = new ActionReadinessDto { modalState = BattleActionGate.SkillModalState(false, false), ready = true };
+        Assert(CommandExecutor.CheckModalSelectionObserved(null, before, after).Kind == EffectObservationKind.Confirmed,
+            "released window closes");
+    }
+
     private static void TestFieldWalkWindows()
     {
         foreach (var ui in new UI[] { Blank<UseNecklaceUI>(), Blank<RandomEventUI>(),
@@ -196,6 +437,12 @@ public static partial class CommandExecutorDynamicTests
         req.commandType = "reward_close";
         req.payload.mode = WorldActionExecutor.AbandonRewards;
         Assert(WorldActionExecutor.CanResolveRewardCancel(snap, req), "explicit abandon");
+        req.payload.itemIndex = 0;
+        Assert(!WorldActionExecutor.CanResolveRewardCancel(snap, req), "extra payload field");
+        req.payload.itemIndex = null;
+        actions[1].payload.Clear();
+        Assert(!WorldActionExecutor.CanResolveRewardCancel(snap, req), "plain close is not an abandon advertisement");
+        actions[1].payload.Add("mode", WorldActionExecutor.AbandonRewards);
         req.expectedStateHash = null;
         Assert(!WorldActionExecutor.CanResolveRewardCancel(snap, req), "no unbound abandon");
         req.expectedStateHash = snap.stateHash;
@@ -205,6 +452,80 @@ public static partial class CommandExecutorDynamicTests
         actions.Clear();
         WorldStateReader.PublishRewardCancel(snap, false, false);
         Assert(actions.Count == 0 && snap.decisionReadiness == "TRANSITIONING", "no speculative buttons");
+    }
+
+    private static void TestPopupBackPolicy()
+    {
+        int calls = 0;
+        var popup = new WorldSnapshotDto { sceneMode = "modal_popup", activeUiType = "UI" };
+        WorldStateReader.PublishPopupCancel(popup, typeof(UI), true);
+        var blocked = WorldActionExecutor.CancelPopupByBack(popup, "UI", true, () => calls++, () => true);
+        Assert(popup.availableWorldActions.Count == 0 && !blocked.triggered && blocked.httpStatusCode == 409 &&
+            blocked.errorCode == "CANCEL_UNAVAILABLE" && calls == 0, "disabled Back has no fallback");
+        WorldStateReader.PublishPopupCancel(popup, typeof(UI), false);
+        bool closed = false;
+        var pending = WorldActionExecutor.CancelPopupByBack(popup, "UI", false, () => calls++, () => closed);
+        Assert(popup.availableWorldActions.Single().commandType == "world_cancel_ui" &&
+            pending.triggered && calls == 1, "ordinary Back exactly once");
+        popup.stateHash = "still-open";
+        Assert(!pending.customSettleEvaluator(popup, false).done, "Back alone does not prove closure");
+        closed = true;
+        Assert(pending.customSettleEvaluator(FrameSnapshot("camp"), false).done, "closed popup settles");
+        foreach (var type in new[] { typeof(UnlockWindow), typeof(UI_EnforceComplete) })
+        {
+            popup.availableWorldActions.Clear();
+            WorldStateReader.PublishPopupCancel(popup, type, true);
+            Assert(popup.availableWorldActions.Single().commandType == "world_cancel_ui", "dedicated " + type.Name);
+        }
+    }
+
+    private static void TestBoundDrawChoice()
+    {
+        var draw = new DrawEvidenceDto { stage = "SELECTION_PENDING", operationId = "op", candidateSetId = "set",
+            drawVersion = "v", candidates = new List<DrawCandidateDto> { new DrawCandidateDto { candidateId = "choice" } } };
+        var snap = new WorldSnapshotDto { sceneMode = "select_skill",
+            writeProtection = new WorldWriteProtectionDto { drawWriteBlocked = true, draw = draw },
+            selectSkill = new ModalSelectionDto { optionsComplete = false, canCancel = true } };
+        WorldStateReader.PopulateSelectSkillActions(snap);
+        WorldStateReader.ApplyDrawProtection(snap, snap.writeProtection);
+        var action = snap.availableWorldActions.Single();
+        Assert(snap.decisionReadiness == "READY" && action.commandType == "world_select_skill" &&
+            Equals(action.payload["drawCandidateId"], "choice") && action.payload.Count == 4,
+            "Draw uses only its owned candidate set");
+    }
+
+    private static void TestSkillChoiceCompleteness()
+    {
+        var modal = MakeModal("skill", 2, new ModalOptionDto { optionId = "opt", interactable = true });
+        modal.rawOptionCount = 2;
+        modal.unreadableOptionCount = 1;
+        modal.optionsComplete = false;
+        var snap = new WorldSnapshotDto { sceneMode = "select_skill", selectSkill = modal, stateHash = "h" };
+        WorldStateReader.PopulateSelectSkillActions(snap);
+        Assert(snap.decisionReadiness == "UNREADABLE_DECISION" && snap.availableWorldActions.Count == 0,
+            "no partial world choice or cancel");
+        foreach (string cmd in new[] { "world_select_skill", "world_cancel_ui" })
+        using (var h = new WorldFrameHarness(cmd, null, snap, published: new WorldActionDto { commandType = cmd }))
+        {
+            h.Tick(1, 0);
+            Assert(h.Receipt().errorCode == "STALE_MODAL_STATE" && h.HttpStatus == 409, "no direct " + cmd);
+        }
+        var battle = MakeSnap(130, "h130", false, "MODAL_SKILL_SELECT_OPEN", new List<int> { 1 }, modalType: "SelectSkillList");
+        battle.modalSelection = modal;
+        var cancel = new CommandRequest { commandType = "select_modal_skill",
+            payload = new CommandPayload { modalSessionId = "skill", modalRevision = 2, modalCancel = true } };
+        ModalOptionDto option; int http; string code, message;
+        Assert(!CommandExecutor.ValidateModalSelectionRequest(cancel, battle, out option, out http, out code, out message)
+            && code == "STALE_MODAL_STATE", "incomplete battle cancel");
+        modal.optionsComplete = true;
+        modal.rawOptionCount = 1;
+        modal.unreadableOptionCount = 0;
+        Assert(CommandExecutor.ValidateModalSelectionRequest(cancel, battle, out option, out http, out code, out message),
+            "complete battle cancel");
+        var complete = new WorldSnapshotDto { sceneMode = "select_skill", selectSkill = modal };
+        WorldStateReader.PopulateSelectSkillActions(complete);
+        Assert(complete.availableWorldActions.Select(a => a.commandType).SequenceEqual(
+            new[] { "world_select_skill", "world_cancel_ui" }), "complete world choice and cancel");
     }
 
     private static void TestRewardCancelTransition()
@@ -398,6 +719,157 @@ public static partial class CommandExecutorDynamicTests
             party = new List<PartyMemberDto> { new PartyMemberDto { key = "Priest" }, new PartyMemberDto { key = "MissChain" } },
             lucySkills = new List<string> { "S_LucySwimDLC_0" }
         };
+    }
+
+    private static void TestBedroomExitApproach()
+    {
+        // Build 27371340. At the south wall diagonal input would hit the sloping
+        // edge ending at (-36.86, 0.417). The narrowest ceiling is at y=1.023.
+        var door = new Vector2(-33.282f, 0.76f);
+        foreach (var start in new[] { new Vector2(-38.14f, -0.9f), new Vector2(-42f, 1.2f),
+            new Vector2(-38.14f, 0.586f), new Vector2(-36.45f, 0.63f), new Vector2(-35f, 1.58f) })
+        {
+            var position = start;
+            for (int i = 0; i < 60; i++)
+            {
+                var motion = WorldActionExecutor.BedroomExitMotion(position, door);
+                if (motion.x != 0)
+                {
+                    Assert(motion.x == 1 && motion.y == 0 && position.y - 0.2f > 0.417f &&
+                        position.y + 0.2f < 1.023f, "the player's circle fits through the passage before moving east");
+                    break;
+                }
+                Assert(i < 59 && motion.y * (door.y - position.y) > 0 && Math.Abs(motion.y) <= 1,
+                    "bounded vertical input must converge from either side of the door");
+                position.y += motion.y * 0.17f;
+            }
+        }
+    }
+
+    private static void TestArkPassageNotInvoked()
+    {
+        foreach (string stop in new[] { "blocked", "timeout", "field", "source", "binding", "ledger", "save", "party" })
+        {
+            var job = new WorldActionExecutor.LocomotionJob(10000)
+                { Passage = stop == "party" ? ArkPassage.ExpeditionPortal : ArkPassage.BedroomExit };
+            int calls = 0, probes = 0;
+            using (var h = new WorldFrameHarness("field_interact_object", before =>
+                WorldActionExecutor.PendingArkPassage(before, job,
+                    (after, timeout) => { probes++; return WorldActionExecutor.CustomSettleDecision.Continue(); }),
+                ArkPassageFrame(21, "ark")))
+            {
+                h.Tick(1, 0);
+                Assert(job.TryBeginWrite(), "the approach can already have moved the player");
+                h.Tick(2, 40);
+                Assert(h.Captures == 1 && h.Commands.IsActionInFlight, "a running approach cannot be rejected");
+                if (stop == "blocked" || stop == "timeout") job.PathStopReason = stop;
+                else WorldActionExecutor.InvokeArkPassage(job, Blank<EventObject>(), stop, () => calls++);
+                job.Complete(false, false, "untrusted detail", "ARK_PASSAGE_NOT_REACHED", 409);
+                h.Tick(3, 60);
+                var receipt = h.Receipt();
+                var v = receipt.verification;
+                CommandResultDto stored;
+                Assert(h.HttpStatus == 409 && calls == 0 && probes == 0 && h.Captures == 2 &&
+                    receipt.status == CommandStatus.Rejected && receipt.executionStage == ExecutionStage.NotStarted &&
+                    receipt.errorCode == "ARK_PASSAGE_NOT_REACHED" && !v.accepted && !v.executed && !v.effectObserved &&
+                    v.lifecyclePhase == "ARK_PASSAGE_NOT_INVOKED" && v.diffSummary.Contains("invoked=false walkStop=" + stop) &&
+                    v.diffSummary.Contains("candidate=false") && !v.diffSummary.Contains("untrusted") &&
+                    h.History.TryGet(h.Request.commandId, out stored) && stored.status == receipt.status,
+                    "a stopped approach rejects immediately and durably: " + stop);
+            }
+        }
+    }
+
+    private static void TestArkPassageSuspendedWalk()
+    {
+        foreach (string stop in new[] { "timeout", "interrupted", "takeover", "takeoverBeforeMove" })
+        {
+            int stops = 0, calls = 0;
+            var job = new WorldActionExecutor.LocomotionJob(10000) { Passage = ArkPassage.BedroomExit };
+            job.StopFrameWalk = () => stops++;
+            using (var h = new WorldFrameHarness("field_interact_object",
+                before => WorldActionExecutor.WorldTriggerResult.WithLocomotion(before, job), ArkPassageFrame(21, "ark")))
+            {
+                h.Tick(1, 0);
+                if (stop != "takeoverBeforeMove") Assert(job.TryBeginWrite(), "the walk began before physics stopped");
+                if (stop.StartsWith("takeover")) h.Commands.HumanControlRequested = () => true;
+                if (stop == "interrupted") h.World.StopFrameSettlement();
+                else h.Tick(2, stop == "timeout" ? 15000 : 40);
+                var receipt = h.Receipt();
+                WorldActionExecutor.InvokeArkPassage(job, Blank<EventObject>(), null, () => calls++);
+                Assert(stops == 1 && calls == 0 && job.CancelRequested, "no late native dispatch after cancelling a suspended walk");
+                if (stop == "takeoverBeforeMove") AssertControlRejection(receipt, h.Request);
+                else if (stop == "takeover")
+                    Assert(h.HttpStatus == 504 && receipt.status == CommandStatus.OutcomeUnknown &&
+                        receipt.executionStage == ExecutionStage.SideEffectPossible && !receipt.retryable &&
+                        receipt.verification.lifecyclePhase == "HUMAN_CONTROL", "the approach already started");
+                else
+                    Assert(receipt.status == CommandStatus.Rejected && receipt.executionStage == ExecutionStage.NotStarted &&
+                        receipt.verification.diffSummary.Contains("invoked=false walkStop=" + stop), "preserve deadline evidence");
+            }
+        }
+    }
+
+    private static void TestNearbyPassageNotInvoked()
+    {
+        var job = new WorldActionExecutor.LocomotionJob(10000) { Passage = ArkPassage.HallEntrance };
+        using (var h = new WorldFrameHarness("overworld_interact_nearby", before =>
+            WorldActionExecutor.PendingArkPassage(before, job,
+                (after, deadline) => { throw new Exception("unexpected probe"); }).SettleOnLegacyPath(),
+            ArkPassageFrame(21, "ark")))
+        {
+            h.Tick(1, 0);
+            job.PathStopReason = "blocked";
+            job.Complete(false, false, "blocked", "ARK_PASSAGE_NOT_REACHED", 409);
+            Assert(SpinWait.SpinUntil(() => h.Dispatcher.PendingCount == 1, 2000), "refresh after the stopped walk");
+            h.Dispatcher.Drain();
+            var receipt = h.Receipt();
+            Assert(receipt.status == CommandStatus.Rejected && receipt.executionStage == ExecutionStage.NotStarted &&
+                !receipt.verification.executed && receipt.verification.diffSummary.Contains("walkStop=blocked"),
+                "nearby and indexed passage commands agree about a missed native call");
+        }
+    }
+
+    private static void TestArkPassageDispatchBoundary()
+    {
+        foreach (bool throws in new[] { false, true })
+        {
+            var job = new WorldActionExecutor.LocomotionJob(10000) { Passage = ArkPassage.BedroomExit };
+            var target = Blank<EventObject>();
+            int calls = 0;
+            bool marked = false;
+            WorldActionExecutor.InvokeArkPassage(job, target, null, () =>
+            {
+                marked = !job.PassageNotInvoked && ReferenceEquals(job.TriggeredEvent, target);
+                calls++;
+                if (throws) throw new InvalidOperationException("native details");
+            });
+            Assert(calls == 1 && marked && !job.PassageNotInvoked &&
+                job.PathStopReason == (throws ? "native_exception" : "reached"), "mark the actual call even if it throws");
+            job.Complete(true, false, null);
+            int probes = 0;
+            using (var h = new WorldFrameHarness("field_interact_object", before =>
+            {
+                var stable = new HandoffStability(1, before.sequence);
+                return WorldActionExecutor.PendingArkPassage(before, job, (after, deadline) =>
+                {
+                    probes++;
+                    return WorldActionExecutor.SettleArkPassage(job.Passage, stable, false, null, Vector3.zero, 2, 22, deadline);
+                });
+            }, ArkPassageFrame(21, "ark")))
+            {
+                h.Tick(1, 0);
+                h.Tick(2, 20);
+                h.Tick(3, 30000);
+                var receipt = h.Receipt();
+                Assert(receipt.status == CommandStatus.OutcomeUnknown && receipt.executionStage == ExecutionStage.SideEffectPossible &&
+                    receipt.verification.executed && !receipt.verification.effectObserved &&
+                    receipt.verification.lifecyclePhase == "ARK_PASSAGE_UNVERIFIED" && probes == (throws ? 0 : 2) &&
+                    (!throws || receipt.verification.diffSummary.Contains("invoked=true walkStop=native_exception")) &&
+                    !receipt.verification.diffSummary.Contains("native details"),
+                    "an unverified native call cannot become a clean rejection");
+            }
+        }
     }
 
     private static void TestArkBedroomDoor()
@@ -684,11 +1156,13 @@ public static partial class CommandExecutorDynamicTests
         internal WorldFrameHarness(string command, Func<WorldSnapshotDto, WorldActionExecutor.WorldTriggerResult> trigger,
             WorldSnapshotDto snapshot = null, WorldActionExecutor.INativeLevelUpPrimitives levelUp = null,
             WorldActionDto published = null, WorldActionExecutor.INativeRoutePrimitives route = null,
-            int settleBudgetMs = 0, Func<WorldSnapshotDto> capture = null)
+            int settleBudgetMs = 0, Func<WorldSnapshotDto> capture = null, Func<bool> grant = null,
+            int timeoutMs = 15000, int faultGraceMs = 4000)
         {
             if (snapshot != null) Snapshot = snapshot;
             Request = new CommandRequest { protocolVersion = BridgeProtocol.ProtocolVersion, commandId = "frame-run",
-                commandType = command, payload = new CommandPayload { x = 3, y = 4 }, timeoutMs = 15000 };
+                commandType = command, payload = new CommandPayload { x = 3, y = 4 }, timeoutMs = timeoutMs,
+                CheckGrant = grant };
             if (published != null)
             {
                 Request.payload = StateSerializer.DeserializeObject<CommandPayload>(StateSerializer.SerializeObject(published.payload));
@@ -699,6 +1173,7 @@ public static partial class CommandExecutorDynamicTests
                 frameClock: () => Interlocked.Read(ref now),
                 frameTrigger: trigger == null ? (Func<CommandRequest, WorldSnapshotDto, WorldActionExecutor.WorldTriggerResult>)null :
                     (_, before) => { Triggers++; return trigger(before); });
+            World.FrameFaultGraceMs = faultGraceMs;
             Commands = new CommandExecutor(Dispatcher, null, null, null, History, (ms, frames) => null, null, worldExecutor: World);
             History.BeforeMemoryUpsertHook = (_, terminal) => { if (terminal) TerminalWrites++; };
             http = new Thread(() =>
@@ -1892,6 +2367,217 @@ public static partial class CommandExecutorDynamicTests
         var wrongWindow = WorldActionExecutor.EvaluateMapInventoryModal(item, true, false, true, false,
             true, true, null);
         Assert(wrongWindow.status == CommandStatus.OutcomeUnknown, "an item-only chooser cannot settle on a reward window");
+    }
+
+    private static void TestFrameControlGeneration()
+    {
+        using (var h = new WorldFrameHarness("overworld_interact_tile",
+            before => WorldActionExecutor.WorldTriggerResult.Ok(before, "unreachable")))
+        {
+            h.Commands.InvalidateControl();
+            h.Tick(1, 10);
+            var result = h.Receipt();
+            int status;
+            var replay = h.Commands.Execute(h.Request, CancellationToken.None, out status);
+            Assert(h.HttpStatus == 409 && result.errorCode == "HUMAN_CONTROL" && h.Triggers == 0 &&
+                replay.duplicate && replay.errorCode == result.errorCode, "a short hold invalidates the queued frame");
+            AssertControlRejection(result, h.Request);
+            AssertControlRejection(replay, h.Request);
+        }
+    }
+
+    private static void TestWalkingInputCleanup(bool moved)
+    {
+        var job = new WorldActionExecutor.LocomotionJob(1000);
+        WorldActionExecutor.BindWalkStop(job, null, null);
+        bool takeover = !moved;
+        job.BindPermission(() => takeover ? "HUMAN_CONTROL" : null);
+        int stops = 0;
+        Action stopMotion = () => stops++;
+        Assert(job.TryBeginWrite(stopMotion) == moved, "takeover gates the first movement");
+        if (moved) Assert(job.TryBeginWrite(stopMotion), "a second movement still owns one input");
+        takeover = true;
+        job.StopIfDenied();  // StopCoroutine need not dispose the iterator.
+        Assert(stops == (moved ? 1 : 0), "forced stop only releases acquired input");
+        job.ReleaseMotion(); // A later iterator finally must not clear the player's selection.
+        Assert(stops == (moved ? 1 : 0) && job.Completed && job.WriteStarted == moved &&
+            job.Interruption == "HUMAN_CONTROL", "cleanup neither invents nor repeats a native write");
+    }
+
+    private static void TestHopeDoorFirstWrite(bool denyBefore)
+    {
+        int calls = 0;
+        bool takeover = false, marked = false, triggered = false;
+        var job = new WorldActionExecutor.LocomotionJob(1000);
+        job.BindPermission(() => takeover ? "HUMAN_CONTROL" : null);
+        using (var h = new WorldFrameHarness("overworld_move_direction", before =>
+        {
+            // StartCoroutine runs all of this before its first yield on initial contact.
+            takeover = denyBefore;
+            triggered = WorldActionExecutor.HopeDoorReached(true, true, true) &&
+                WorldActionExecutor.InvokeHopeDoor(job, () =>
+                {
+                    marked = job.WriteStarted;
+                    calls++;
+                    takeover = true;
+                });
+            bool completedNormally = !job.CancelRequested;
+            job.ReleaseMotion();
+            job.Complete(completedNormally, false, null);
+            return WorldActionExecutor.WorldTriggerResult.WithLocomotion(before, job);
+        }, ArkPassageFrame(21, "ark")))
+        {
+            h.Tick(1, 0);
+            h.Snapshot = ArkPassageFrame(22, "ark");
+            h.Tick(2, 20);
+            var receipt = h.Receipt();
+            if (denyBefore)
+            {
+                Assert(!triggered && calls == 0 && !job.WriteStarted && h.HttpStatus == 409 && h.Captures == 1,
+                    "no door callback or movement after takeover");
+                AssertControlRejection(receipt, h.Request);
+                return;
+            }
+            Assert(triggered && marked && calls == 1 && h.HttpStatus == 504 && !receipt.ok &&
+                receipt.status == CommandStatus.OutcomeUnknown && receipt.executionStage == ExecutionStage.SideEffectPossible &&
+                receipt.worldSnapshot.sequence == 22 && receipt.verification.executed && !receipt.retryable &&
+                receipt.verification.lifecyclePhase == "HUMAN_CONTROL" &&
+                receipt.verification.retryPolicy == "DO_NOT_RETRY_SAME_INTENT",
+                "takeover after an immediate Hope door callback cannot prove non-execution");
+        }
+    }
+
+    private static void TestWalkControl(bool moved, bool human, bool legacy)
+    {
+        var slot = new ActiveSaveSlotDto { slotName = "Save3", index = 2 };
+        var dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        var grant = new PlayerGrant(dir, "walk");
+        grant.Bind(28767);
+        try
+        {
+            grant.Grant(slot);
+            string file = System.IO.Path.Combine(dir, "control-28767.key");
+            string key = (string)Newtonsoft.Json.Linq.JObject.Parse(System.IO.File.ReadAllText(file))["token"];
+            int writes = 0, stops = 0;
+            var job = new WorldActionExecutor.LocomotionJob(1000);
+            job.StopFrameWalk = () =>
+            {
+                stops++;
+                job.Complete(true, true, "iterator disposed during stop");
+            };
+            using (var h = new WorldFrameHarness(legacy ? "overworld_move_direction" : "overworld_interact_tile",
+                before =>
+                {
+                    var trigger = WorldActionExecutor.WorldTriggerResult.WithLocomotion(before, job);
+                    trigger.customSettleEvaluator = (after, deadline) => { writes++; return null; };
+                    return legacy ? trigger.SettleOnLegacyPath() : trigger;
+                }, grant: grant.BindCheck(key, () => slot)))
+            {
+                h.Tick(1, 0);
+                if (moved && job.TryBeginWrite()) writes++;
+                if (human)
+                {
+                    h.Commands.HumanControlRequested = () => true;
+                    Assert(h.Commands.HumanControl, "takeover observed between physics steps");
+                    h.Commands.HumanControlRequested = () => false;
+                }
+                else
+                {
+                    grant.Revoke();
+                    grant.Grant(slot);
+                    h.Request.CheckGrant = () => true;
+                }
+                if (legacy)
+                {
+                    h.World.CheckWalkPermission();
+                    Assert(SpinWait.SpinUntil(() => h.Dispatcher.PendingCount == 1, 2000), "legacy read-only snapshot");
+                    h.Dispatcher.Drain();
+                }
+                else
+                {
+                    if (job.TryBeginWrite()) writes++; // next step or arrival interaction
+                    h.Tick(2, 20);
+                }
+                var receipt = h.Receipt();
+                string denial = human ? "HUMAN_CONTROL" : "PLAYER_GRANT_REQUIRED";
+                Assert(writes == (moved ? 1 : 0) && stops == 1 && job.Completed && !job.Succeeded &&
+                    !job.ImmediateConfirm && job.Interruption == denial && !job.TryBeginWrite(),
+                    "no further motion, interaction or success on iterator disposal");
+                if (human && !moved)
+                {
+                    Assert(h.HttpStatus == 409 && (legacy || h.Captures == 1), "takeover before the first movement");
+                    AssertControlRejection(receipt, h.Request);
+                    return;
+                }
+                Assert(h.Captures == 2 && receipt.worldSnapshot != null && !receipt.retryable &&
+                    receipt.verification.lifecyclePhase == denial && receipt.status ==
+                        (moved ? CommandStatus.OutcomeUnknown : CommandStatus.Rejected) &&
+                    receipt.errorCode == (moved ? "OUTCOME_UNKNOWN" : denial) &&
+                    h.HttpStatus == (moved ? 504 : 403), "read-only receipt reflects possible movement");
+            }
+        }
+        finally
+        {
+            grant.Revoke();
+            if (System.IO.Directory.Exists(dir)) System.IO.Directory.Delete(dir);
+        }
+    }
+
+    private static void TestFrameStall(bool stop)
+    {
+        int cleanups = 0;
+        using (var h = new WorldFrameHarness("dialogue_advance", before =>
+        {
+            var trigger = WorldActionExecutor.WorldTriggerResult.PendingEvaluation(before, "stalled",
+                (after, deadline) => WorldActionExecutor.CustomSettleDecision.Continue());
+            trigger.frameCleanup = () => cleanups++;
+            return trigger;
+        }, timeoutMs: 300, faultGraceMs: 100))
+        {
+            h.Tick(1, 0);
+            var result = h.WaitForReceipt();
+            int status;
+            var contender = h.Commands.Execute(PlayReq("while-stalled", 2), CancellationToken.None, out status);
+            Assert(h.HttpStatus == 504 && result.status == CommandStatus.OutcomeUnknown &&
+                result.errorCode == "OUTCOME_UNKNOWN" && !result.retryable && cleanups == 0 && h.Triggers == 1 &&
+                h.Commands.IsActionInFlight && status == 409 && contender.errorCode == "ACTION_IN_FLIGHT",
+                "HTTP is bounded independently of a frozen frame clock and the lease stays isolated");
+            if (stop) h.World.StopFrameSettlement();
+            else h.Tick(2, 301);
+            Assert(SpinWait.SpinUntil(() => !h.Commands.IsActionInFlight, 2000) && cleanups == 1, "real cleanup released");
+            var replay = h.Commands.Execute(h.Request, CancellationToken.None, out status);
+            Assert(replay.duplicate && replay.status == CommandStatus.OutcomeUnknown && h.TerminalWrites == 1,
+                "late end cannot overwrite the original receipt");
+        }
+    }
+
+    private static void TestStallDuringLegacyHandoff()
+    {
+        using (var entered = new ManualResetEventSlim())
+        using (var resume = new ManualResetEventSlim())
+        {
+            var job = new WorldActionExecutor.LocomotionJob(1000);
+            using (var h = new WorldFrameHarness("overworld_move_direction", before =>
+            {
+                entered.Set();
+                resume.Wait(5000);
+                return WorldActionExecutor.WorldTriggerResult.WithLocomotion(before, job).SettleOnLegacyPath();
+            }, timeoutMs: 300, faultGraceMs: 100))
+            {
+                var native = System.Threading.Tasks.Task.Run(() => h.Tick(1, 0));
+                try
+                {
+                    Assert(entered.Wait(2000) && h.WaitForReceipt().status == CommandStatus.OutcomeUnknown &&
+                        h.Commands.IsActionInFlight, "caller released while native trigger is blocked");
+                }
+                finally { resume.Set(); }
+                Assert(native.Wait(2000) && h.Commands.IsActionInFlight && !job.DoneEvent.WaitOne(0),
+                    "legacy handoff is not the end of a walk");
+                h.World.StopFrameSettlement();
+                Assert(SpinWait.SpinUntil(() => !h.Commands.IsActionInFlight, 2000) &&
+                    job.DoneEvent.WaitOne(0) && h.TerminalWrites == 1, "native stop ends retained ownership");
+            }
+        }
     }
 
     private static void TestFrameLeaseAndDisconnect()
@@ -3206,8 +3892,418 @@ public static partial class CommandExecutorDynamicTests
         }
     }
 
+    private static CommandResultDto DispatchBattleFixture(CommandRequest request, DecisionSnapshotDto before,
+        BattleEntityRegistry registry, int expectedHttp, string expectedCode,
+        Func<CommandExecutor, CommandExecutor.ExecutionTracker, CommandExecutor.TriggerOutcome> trigger = null)
+    {
+        var dispatcher = new MainThreadDispatcher();
+        CommandExecutor commands = null;
+        Func<CommandRequest, bool, int, int, CommandExecutor.ExecutionTracker, CommandExecutor.TriggerOutcome> invoke = null;
+        if (trigger != null)
+            invoke = (r, play, ms, frames, tracker) => trigger(commands, tracker);
+        commands = new CommandExecutor(dispatcher, registry, new BattleActionGate(), new ActionEnumerator(registry),
+            new CommandHistoryStore(null), (ms, frames) => before, null, invoke, 2000, 10);
+        using (var stop = new ManualResetEventSlim(false))
+        {
+            var thread = new Thread(() => { while (!stop.IsSet) { dispatcher.Drain(); Thread.Sleep(1); } });
+            thread.Start();
+            try
+            {
+                int http;
+                var result = commands.Execute(request, CancellationToken.None, out http);
+                Assert(http == expectedHttp && result.errorCode == expectedCode && !result.ok && !result.retryable &&
+                    !result.retryRequiresNewCommandId, request.commandType + " expected " + expectedCode +
+                    ", got " + http + " " + result.errorCode + " " + result.errorMessage);
+                if (trigger == null)
+                    Assert(result.status == CommandStatus.Rejected && result.executionStage == ExecutionStage.Validating,
+                        "must stop before any native action: " + expectedCode);
+                else
+                {
+                    Assert(result.status == CommandStatus.OutcomeUnknown && result.executionStage == ExecutionStage.SideEffectPossible,
+                        "cleanup cannot make the command retryable");
+                    var replay = commands.Execute(request, CancellationToken.None, out http);
+                    Assert(replay.duplicate && replay.status == result.status && replay.errorCode == expectedCode &&
+                        !replay.retryable, "replay must preserve the indeterminate outcome");
+                }
+                return result;
+            }
+            finally { stop.Set(); thread.Join(); }
+        }
+    }
+
+    private static void TestBattleTargetFields()
+    {
+        var before = MakeSnap(100, "h100", true, "READY", new List<int> { 1, 2 });
+        var card = before.availableActions.cards[0];
+        var fixedAbility = new AvailableFixedAbilityDto { actorId = "ally_1", supported = true, valid = true, feasible = true };
+        before.availableActions.fixedAbilities.Add(fixedAbility);
+        var item = new BattleItemDto { itemIndex = 0, instanceId = 7 };
+        before.state.battleItems = new BattleItemInventoryDto { active = new List<BattleItemDto> { item } };
+        // No native entities are registered. Legal shapes pass through to the live identity checks.
+        Action<string, CommandPayload, int, string> check = (command, payload, http, code) =>
+        {
+            var request = PlayReq("fields", 1);
+            request.commandType = command;
+            request.payload = payload;
+            DispatchBattleFixture(request, before, new BattleEntityRegistry(), http, code);
+        };
+        var actor = new CommandPayload { cardInstanceId = 1, targetActorId = "enemy_1" };
+        var hand = new CommandPayload { cardInstanceId = 1, targetCardInstanceId = 2 };
+        var both = new CommandPayload { cardInstanceId = 1, targetActorId = "enemy_1", targetCardInstanceId = 2 };
+        card.targetMode = fixedAbility.targetMode = ActionEnumerator.TargetModeNoTargetImmediate;
+        check("play_card", actor, 400, "UNEXPECTED_TARGET");
+        check("play_card", hand, 400, "UNEXPECTED_TARGET_CARD");
+        check("play_card", new CommandPayload { cardInstanceId = 1, targetActorId = "" }, 400, "UNEXPECTED_TARGET");
+        check("play_card", new CommandPayload { cardInstanceId = 1 }, 409, "CARD_INSTANCE_STALE");
+        var fixedActor = new CommandPayload { actorId = "ally_1", targetActorId = "enemy_1" };
+        check("use_fixed_ability", fixedActor, 400, "UNEXPECTED_TARGET");
+        check("use_fixed_ability", new CommandPayload { actorId = "ally_1", cardInstanceId = 1 }, 400, "UNEXPECTED_TARGET");
+        foreach (string mode in new[] { ActionEnumerator.TargetModeNoTargetConfirm, ActionEnumerator.TargetModeSingleChar })
+        {
+            card.targetMode = fixedAbility.targetMode = mode;
+            check("play_card", both, 400, "UNEXPECTED_TARGET_CARD");
+            check("play_card", actor, 409, "CARD_INSTANCE_STALE");
+            check("use_fixed_ability", new CommandPayload { actorId = "ally_1", targetCardInstanceId = 2 },
+                400, "UNEXPECTED_TARGET_CARD");
+            check("use_fixed_ability", fixedActor, 409, "ACTOR_NOT_FOUND");
+        }
+        Assert(CommandExecutor.ConfirmationAnchor(card.validTargetIds, null) == "enemy_1" &&
+            CommandExecutor.ConfirmationAnchor(card.validTargetIds, "enemy_1") == "enemy_1" &&
+            CommandExecutor.ConfirmationAnchor(card.validTargetIds, "") == null &&
+            CommandExecutor.ConfirmationAnchor(card.validTargetIds, "other") == null, "only omitted anchors default");
+        card.targetMode = ActionEnumerator.TargetModeSingleHandCard;
+        card.candidateCardInstanceIds = new List<int> { 2 };
+        check("play_card", both, 400, "UNEXPECTED_TARGET");
+        check("play_card", hand, 409, "CARD_INSTANCE_STALE");
+        Assert(CommandExecutor.PublishedHandTarget(card, hand, before.state) &&
+            !CommandExecutor.PublishedHandTarget(card, both, before.state), "hand target is exclusive");
+
+        foreach (string key in new[] { "Misc", "allskill", "all_ally", "enemy", "skill" })
+        {
+            item.targetTypeKey = key;
+            check("use_battle_item", new CommandPayload { targetCardInstanceId = 2 }, 400, "UNEXPECTED_BATTLE_ITEM_TARGET");
+            check("use_battle_item", actor, 400, "UNEXPECTED_BATTLE_ITEM_TARGET");
+            var legal = new CommandPayload();
+            if (key == "enemy") legal.targetActorId = "enemy_1";
+            else if (key == "skill") legal.cardInstanceId = 2;
+            else
+            {
+                check("use_battle_item", new CommandPayload { targetActorId = "ally_1" }, 400, "UNEXPECTED_BATTLE_ITEM_TARGET");
+                check("use_battle_item", new CommandPayload { cardInstanceId = 2 }, 400, "UNEXPECTED_BATTLE_ITEM_TARGET");
+            }
+            check("use_battle_item", legal, 409, "BATTLE_ITEM_UNAVAILABLE");
+        }
+        foreach (string command in new[] { "wait_turn", "end_turn", "select_modal_skill", "exchange_card" })
+            check(command, hand, 400, "UNEXPECTED_TARGET_CARD");
+    }
+
+    private static T BattleFixtureObject<T>(int id) where T : UnityEngine.Object
+    {
+        var value = Blank<T>();
+        typeof(UnityEngine.Object).GetField("m_CachedPtr", BindingFlags.Instance | BindingFlags.NonPublic)
+            .SetValue(value, new IntPtr(id));
+        return value;
+    }
+
+    private static Skill BattleFixtureSkill(string targetKey)
+    {
+        var type = Blank<GameDataEditor.GDEs_targettypeData>();
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        type.GetType().GetField("_key", flags).SetValue(type, targetKey);
+        var data = NewSacrificeTestSkill("test-play", 1).SkillInfo;
+        data.GetType().GetField("_Target", flags).SetValue(data, type);
+        var skill = new Skill { MySkill = data, Master = BattleFixtureObject<BattleAlly>(2),
+            MyButton = BattleFixtureObject<SkillButton>(3), AllExtendeds = new List<Skill_Extended>() };
+        skill.MyButton.Myskill = skill;
+        skill.MyButton.interactable = true;
+        return skill;
+    }
+
+    private sealed class TargetValidationProbe : Skill_Extended
+    {
+        internal int calls;
+        public override bool TargetSelectExcept(BattleChar target) { calls++; return false; }
+    }
+
+    private static void TestActorTargetDispatch()
+    {
+        var previous = BattleSystem.instance;
+        try
+        {
+            foreach (string key in new[] { "ally", "all_ally" })
+            foreach (bool fixedAbility in new[] { false, true })
+            {
+                var registry = new BattleEntityRegistry();
+                var battle = BattleSystem.instance = BattleFixtureObject<BattleSystem>(1);
+                battle.AllyTeam = Blank<BattleTeam>();
+                battle.CastSkills = new List<CastingSkill>();
+                var skill = BattleFixtureSkill(key);
+                var probe = new TargetValidationProbe();
+                skill.AllExtendeds.Add(probe);
+                skill.Counting = 1;
+                skill.BasicSkill = fixedAbility;
+                battle.AllyTeam.Skills = new List<Skill> { skill };
+                var ally = (BattleAlly)skill.Master;
+                ally.IsLucy = true; // GetStat uses the cached stat without Unity's frame clock.
+                ally.Info = Blank<Character>();
+                ally.Info.Ally = true;
+                ally.Info.G_get_stat = Blank<Stat>();
+                ally.MyBasicSkill = BattleFixtureObject<BasicSkill>(4);
+                ally.MyBasicSkill.buttonData = skill;
+                ally.MyBasicSkill.interactable = true;
+                string actorId = registry.GetOrAssignActorId(ally, false);
+                int id = registry.GetOrAssignSkillId(skill);
+                var before = MakeSnap(100, "h100", true, "READY", new List<int> { id });
+                var card = before.availableActions.cards.Single();
+                card.targetTypeKey = key;
+                card.targetMode = ActionEnumerator.ClassifyTargetMode(key);
+                card.validTargetIds = new List<string> { actorId };
+                before.availableActions.fixedAbilities.Add(new AvailableFixedAbilityDto { actorId = actorId,
+                    supported = true, valid = true, feasible = true, targetMode = card.targetMode,
+                    targetTypeKey = key, validTargetIds = card.validTargetIds });
+                var request = PlayReq("actor-target", id);
+                if (fixedAbility)
+                {
+                    request.commandType = "use_fixed_ability";
+                    request.payload = new CommandPayload { actorId = actorId };
+                }
+                request.payload.targetActorId = actorId;
+                request.payload.targetCardInstanceId = 2;
+                DispatchBattleFixture(request, before, registry, 400, "UNEXPECTED_TARGET_CARD");
+                Assert(probe.calls == 0, "redundant fields must not enter native target callbacks");
+                request.payload.targetCardInstanceId = null;
+                DispatchBattleFixture(request, before, registry, 409,
+                    key == "all_ally" ? "NO_VALID_ANCHOR_TARGET" : "TARGET_NOT_SELECTABLE");
+                Assert(probe.calls == 0, "unreviewed TargetSelectExcept overrides must be rejected purely");
+                skill.AllExtendeds.Remove(probe);
+                int checks = 0;
+                request.CheckGrant = () => ++checks == 1; // Stop at the last guard before a Unity click.
+                DispatchBattleFixture(request, before, registry, 403, "PLAYER_GRANT_REQUIRED");
+                Assert(probe.calls == 0 && checks == 2, "legal target passed pure CanSelectTarget");
+                request.payload.targetActorId = null;
+                checks = 0;
+                if (key == "all_ally")
+                {
+                    DispatchBattleFixture(request, before, registry, 403, "PLAYER_GRANT_REQUIRED");
+                    Assert(checks == 2, "omitted confirmation anchor resolves to the published actor");
+                }
+                else DispatchBattleFixture(request, before, registry, 400, "MISSING_TARGET_ACTOR_ID");
+            }
+        }
+        finally { BattleSystem.instance = previous; }
+    }
+
+    private static void TestPlayObserverGate()
+    {
+        var registry = new BattleEntityRegistry();
+        var publisher = new ActionEnumerator(registry);
+        var battle = BattleFixtureObject<BattleSystem>(1);
+        battle.AllyTeam = Blank<BattleTeam>();
+        battle.CastSkills = new List<CastingSkill>();
+        var skill = BattleFixtureSkill("Misc");
+        battle.AllyTeam.Skills = new List<Skill> { skill };
+        int id = registry.GetOrAssignSkillId(skill);
+        var before = MakeSnap(100, "h100", true, "READY", new List<int> { id });
+        Func<bool, AvailableCardActionDto> publish = ready =>
+        {
+            var actions = before.availableActions;
+            actions.cards.Clear();
+            publisher.AddCardActions(actions, battle, before.state, new List<BattleChar>(), ready);
+            return actions.Clone().cards.Single();
+        };
+        bool readyNow = BattleTerminalSettlement.Health().ready;
+        Assert(!readyNow, "offline runtime has no installed observer");
+        var unavailable = publish(readyNow);
+        Assert(unavailable.supported && unavailable.valid && !unavailable.feasible &&
+            unavailable.blockedReason == "BATTLE_OBSERVER_DEGRADED" && before.availableActions.canEndTurn &&
+            before.availableActions.ready, "only the observer-dependent play becomes infeasible");
+        var previous = BattleSystem.instance;
+        BattleSystem.instance = battle;
+        try
+        {
+            var request = PlayReq("degraded", id);
+            DispatchBattleFixture(request, before, registry, 409, "BATTLE_OBSERVER_DEGRADED");
+            var healthy = publish(true);
+            Assert(healthy.feasible && healthy.blockedReason == null, "healthy publication remains playable");
+            // Even a feasible snapshot cannot bypass the execution-time health check.
+            DispatchBattleFixture(request, before, registry, 409, "BATTLE_OBSERVER_DEGRADED");
+            skill.Counting = 1;
+            Assert(publish(false).feasible, "ordinary counting cards have an independent cast witness");
+            int checks = 0;
+            request.CheckGrant = () => ++checks == 1;
+            DispatchBattleFixture(request, before, registry, 403, "PLAYER_GRANT_REQUIRED");
+            Assert(checks == 2, "counting card reached the final write gate without invoking the button");
+            before.state.victoryQueue = EndgameSanctuaryActions.KingQueue;
+            Assert(publish(false).blockedReason == "BATTLE_OBSERVER_DEGRADED", "scripted plays require bound evidence even when counting");
+            before.state.victoryQueue = null;
+            battle.CastSkills = null;
+            Assert(!publish(false).feasible, "no independent witness without the cast queue");
+            before.availableActions.ready = false;
+            before.availableActions.readinessReason = "ACTION_WINDOW_CLOSED";
+            Assert(publish(false).blockedReason == "ACTION_WINDOW_CLOSED", "existing readiness failure has priority");
+        }
+        finally { BattleSystem.instance = previous; }
+    }
+
+    private static void TestSelectionFault(string command, string fault)
+    {
+        var previous = BattleSystem.instance;
+        var battle = BattleFixtureObject<BattleSystem>(1);
+        battle.ActWindow = BattleFixtureObject<BattleActWindow>(2);
+        battle.ActWindow.On = true;
+        // The getter references Unity animator internal calls. Read the value written by the real setter.
+        var on = typeof(BattleActWindow).GetField("_On", BindingFlags.Instance | BindingFlags.NonPublic);
+        Func<BattleActWindow, bool> readWindow = window => (bool)on.GetValue(window);
+        var caster = BattleFixtureObject<BattleAlly>(3);
+        battle.AllyTeam = Blank<BattleTeam>();
+        battle.AllyTeam.DummyCharAlly = caster;
+        var skill = new Skill { Master = caster, BasicSkill = command == "use_fixed_ability" };
+        var item = command == "use_battle_item" ? Blank<Item_Potions>() : null;
+        var before = MakeSnap(100, "h100", true, "READY", new List<int> { 1 });
+        var request = PlayReq("selection-fault", 1);
+        request.commandType = command;
+        int opens = 0, clicks = 0, cancels = 0;
+        Action open = () =>
+        {
+            opens++;
+            battle.ActionAlly = caster;
+            battle.UseingItem = item;
+            battle.SelectedSkill = skill;
+            battle.TargetSelecting = true;
+        };
+        Action clear = () =>
+        {
+            battle.TargetSelecting = false;
+            battle.SelectedSkill = null;
+            battle.ActionAlly = null;
+            battle.UseingItem = null;
+        };
+        BattleSystem.instance = battle;
+        try
+        {
+            var result = DispatchBattleFixture(request, before, new BattleEntityRegistry(), 504,
+                "EXECUTION_EXCEPTION_AFTER_START", (commands, tracker) =>
+            {
+                var lease = new CommandExecutor.CommandLease(commands, request, 0);
+                tracker.SetBeforeSnapshot(before);
+                tracker.SetStage(ExecutionStage.SideEffectPossible);
+                return commands.RunTargetSelection(lease, before, battle, skill, item,
+                    () =>
+                    {
+                        open();
+                        if (fault == "open") throw new InvalidOperationException(fault);
+                    },
+                    () =>
+                    {
+                        if (fault == "revalidate") throw new InvalidOperationException(fault);
+                        return true;
+                    },
+                    () =>
+                    {
+                        clicks++;
+                        switch (fault)
+                        {
+                            case "committed": battle.ActWindow.On = false; break;
+                            case "consumed": clear(); break;
+                            case "other-battle": BattleSystem.instance = BattleFixtureObject<BattleSystem>(4); break;
+                            case "other-turn": battle.TurnNum++; break;
+                            case "other-window": battle.ActWindow = BattleFixtureObject<BattleActWindow>(5); battle.ActWindow.On = true; break;
+                            case "other-skill": battle.SelectedSkill = new Skill { Master = caster }; break;
+                            case "other-caster": battle.ActionAlly = BattleFixtureObject<BattleAlly>(6); break;
+                            case "other-item": battle.UseingItem = Blank<Item_Potions>(); break;
+                            case "control-lost": commands.InvalidateControl(); break;
+                        }
+                        throw new InvalidOperationException(fault);
+                    },
+                    () =>
+                    {
+                        cancels++;
+                        if (fault == "cancel-failed") throw new Exception("secondary failure");
+                        clear();
+                    }, readWindow);
+            });
+            bool pending = fault == "open" || fault == "revalidate" || fault == "click" || fault == "cancel-failed";
+            Assert(result.errorMessage == fault && opens == 1 && clicks == (fault == "open" || fault == "revalidate" ? 0 : 1)
+                && cancels == (pending ? 1 : 0), "original fault and exactly scoped cancellation: " + command + "/" + fault +
+                    " open=" + opens + " click=" + clicks + " cancel=" + cancels + " error=" + result.errorMessage);
+            if (pending && fault != "cancel-failed")
+            {
+                Assert(!battle.TargetSelecting && battle.SelectedSkill == null && battle.UseingItem == null,
+                    "the same unsubmitted selection is released");
+                var commands = new CommandExecutor(new MainThreadDispatcher(), null, null, null, new CommandHistoryStore(null), null, null);
+                var lease = new CommandExecutor.CommandLease(commands, request, 0);
+                var failure = commands.RunTargetSelection(lease, before, battle, skill, item, open, () => true,
+                    () => { clicks++; battle.ActWindow.On = false; clear(); }, () => cancels++, readWindow);
+                Assert(failure == null && opens == 2 && cancels == 1, "next selection can commit without cancellation");
+            }
+        }
+        finally { BattleSystem.instance = previous; }
+    }
+
+    private static void TestNativeSelectionCommitOrder()
+    {
+        using (var assembly = Mono.Cecil.AssemblyDefinition.ReadAssembly(typeof(BattleSystem).Assembly.Location))
+        {
+            var native = assembly.MainModule.GetType("BattleSystem");
+            Func<Mono.Cecil.MethodDefinition, string, int> position = (method, name) =>
+                method.Body.Instructions.ToList().FindIndex(i => i.Operand is Mono.Cecil.MemberReference &&
+                    ((Mono.Cecil.MemberReference)i.Operand).Name == name);
+            var open = native.Methods.Single(m => m.Name == "TargetSelect");
+            int selecting = position(open, "TargetSelecting");
+            Assert(selecting >= 0 && position(open, "Special_TargetSelectEnable") > selecting,
+                "the native extension can throw with selection already open");
+            var click = assembly.MainModule.GetType("BattleChar").Methods.Single(m => m.Name == "Click");
+            int veto = position(click, "Special_TargetSelectClick");
+            Assert(veto >= 0 && position(click, "SkillTargetAdd") > veto, "target callback precedes submission");
+            foreach (string target in new[] { "BattleChar", "Skill" })
+            {
+                var add = native.Methods.Single(m => m.Name == "SkillTargetAdd" && m.Parameters.Count == 1 &&
+                    m.Parameters[0].ParameterType.Name == target);
+                int close = position(add, "set_On");
+                Assert(close > 0 && add.Body.Instructions[close - 1].OpCode == Mono.Cecil.Cil.OpCodes.Ldc_I4_0 &&
+                    position(add, "UseSkill") > close && position(add, "CastEnqueue") > close &&
+                    position(add, "SkillUseHandBefore") > close, "action window closes before " + target + " execution");
+            }
+        }
+    }
+
     private static void RegisterSettlementTests()
     {
+        Run("P105_BattleTargetFields_RejectExtrasBeforeNativeResolutionAndKeepLegalShapes", TestBattleTargetFields);
+        Run("P105_ActorTargets_LegalCardAndFixedAnchorsReachNativeValidationOnlyWhenExclusive", TestActorTargetDispatch);
+        Run("P106_PlayObserver_EnumerationAndLiveDispatchRespectIndependentCastWitness", TestPlayObserverGate);
+        Run("P108_Selection_NativeCallbackAndCommitOrder", TestNativeSelectionCommitOrder);
+        Run("P108_Selection_OpenRevalidateAndConfirmFaultsReleaseOwnedContext", () =>
+        {
+            TestSelectionFault("play_card", "open");
+            TestSelectionFault("use_fixed_ability", "revalidate");
+            TestSelectionFault("use_battle_item", "click");
+            TestSelectionFault("play_card", "cancel-failed");
+        });
+        Run("P108_Selection_CommittedForeignAndRevokedContextsAreUntouched", () =>
+        {
+            foreach (string fault in new[] { "committed", "consumed", "other-battle", "other-turn", "other-window",
+                "other-skill", "other-caster", "other-item", "control-lost" })
+                TestSelectionFault("use_battle_item", fault);
+            TestSelectionFault("play_card", "committed");
+            TestSelectionFault("use_fixed_ability", "other-item");
+        });
+        RegisterHostConcurrencyTests();
+        Run("ControlRace_FrameHandbackInvalidatesIntent", TestFrameControlGeneration);
+        Run("WalkControl_NoCleanupBeforeFirstWrite", () => TestWalkingInputCleanup(false));
+        Run("WalkControl_ReleaseOwnedInputOnce", () => TestWalkingInputCleanup(true));
+        Run("WalkControl_HopeDoorDeniedAtInitialContact", () => TestHopeDoorFirstWrite(true));
+        Run("WalkControl_HopeDoorTakeoverAfterInitialContact", () => TestHopeDoorFirstWrite(false));
+        Run("WalkControl_RegrantBeforeFirstWrite", () => TestWalkControl(false, false, false));
+        Run("WalkControl_HumanBeforeArrival", () => TestWalkControl(false, true, false));
+        Run("WalkControl_RegrantAfterMovement", () => TestWalkControl(true, false, false));
+        Run("WalkControl_HumanAfterMovement", () => TestWalkControl(true, true, false));
+        Run("WalkControl_LegacyWalkStopsOnUpdate", () => TestWalkControl(true, false, true));
+        Run("WalkControl_LegacyHumanBeforeFirstWrite", () => TestWalkControl(false, true, true));
+        Run("WalkControl_LegacyHumanAfterMovement", () => TestWalkControl(true, true, true));
+        Run("FrameStall_ResumeCompletesRetainedLease", () => TestFrameStall(false));
+        Run("FrameStall_StopCompletesRetainedLease", () => TestFrameStall(true));
+        Run("FrameStall_LateLegacyHandoff", TestStallDuringLegacyHandoff);
         Run("Frame_GraveyardRequiresExactCurseClosedSelectorAndCompletedReward", TestFrameGraveyardChoice);
         Run("NativeChoice_ExactRemovalReplacementAndBoundCancel", TestNativeChoiceDeltaAndCancellation);
         Run("NativeChoice_ForgetBindsTheCopiedCardToTheSavedSeed", TestNativeForgetBindsCopiedCard);
@@ -3350,6 +4446,11 @@ public static partial class CommandExecutorDynamicTests
         Run("NearbyInteraction_ReaderAndExecutorAgreeOnSupportedTargets", TestNearbyInteractionReaderExecutorParity);
 
         Run("ArkBedroomDoor_RequiresStableVisibleDestination", TestArkBedroomDoor);
+        Run("ArkBedroomDoor_AlignsBeforeCrossingSouthWall", TestBedroomExitApproach);
+        Run("ArkPassage_RejectsStoppedWalkBeforeDispatch", TestArkPassageNotInvoked);
+        Run("ArkPassage_SuspendedWalkCannotDispatchLate", TestArkPassageSuspendedWalk);
+        Run("ArkPassage_NearbyWalkAlsoRejectsBeforeDispatch", TestNearbyPassageNotInvoked);
+        Run("ArkPassage_NativeDispatchRemainsUncertainWithoutProof", TestArkPassageDispatchBoundary);
         Run("StageTransition_ModalArrival0010AndSiblings", TestStageModalArrival);
         Run("StageTransition_ParkArrivalReward", TestParkArrivalReward);
         Run("ArkExpedition_RequiresReadyStageAndPreparedParty", TestArkExpedition);
@@ -3416,6 +4517,12 @@ public static partial class CommandExecutorDynamicTests
             Assert(!BattleTerminalSettlement.OwnsSkillExecution(false, queued, unrelated), "unrelated delayed iterator");
             Assert(!BattleTerminalSettlement.OwnsSkillExecution(true, null, unrelated), "unbound iterator on trigger stack");
         });
+        Run("Defeat_OutsideGameOverReceipt", () => TestDefeatReceipt(1, true));
+        Run("Defeat_OutsideNoGameOverReceipt", () => TestDefeatReceipt(2, true));
+        Run("Defeat_PublicationAloneDoesNotEndOutsideSnapshot", () => TestDefeatReceipt(1, false));
+        foreach (string command in new[] { "play_card", "end_turn", "wait_turn", "use_fixed_ability", "use_battle_item" })
+        foreach (int end in new[] { 1, 2 })
+            Run("Defeat_Unloading_" + command + "_" + end, () => TestDefeatReceipt(end, true, command));
         Run("Defeat_PublicationExpiresAndClearsAfterNextCommand", () =>
         {
             var field = typeof(BattleTerminalSettlement).GetField("lastCommitted", BindingFlags.Static | BindingFlags.NonPublic);
@@ -3440,7 +4547,76 @@ public static partial class CommandExecutorDynamicTests
             }
             finally { BattleTerminalSettlement.Uninstall(); }
         });
-        Run("Settlement_LostEvidenceNeverReturnsOrRecordsSucceeded", TestSettlementHistoryFailure);
+        Run("Settlement_LostEvidenceNeverReturnsOrRecordsSucceeded", () =>
+            TestSettlementHistoryFailure("example", "WORLD_SETTLED_HANDOFF", "BATTLE_DEFEAT_SETTLED", "GIFT_ITEMS_CLAIMED", "TEMP_SAVE_RESUMED"));
+        Run("Settlement_LostWorldEvidence_camp_anvil_combine", () =>
+            TestSettlementHistoryFailure("camp_anvil_combine", "ANVIL_COMBINATION_RESULT_OPENED"));
+        Run("Settlement_LostWorldEvidence_relic_install", () =>
+            TestSettlementHistoryFailure("relic_install", "RELIC_INSTALLED"));
+        Run("Settlement_LostWorldEvidence_world_select_skill", () =>
+            TestSettlementHistoryFailure("world_select_skill", "LUCY_SKILL_LEARNED", "PARTY_SKILL_LEARNED"));
+        Run("Settlement_LostWorldEvidence_overworld_open_boss_door", () =>
+            TestSettlementHistoryFailure("overworld_open_boss_door", "CLEARED_BOSS_DOOR_OPENED"));
+        Run("Settlement_LostWorldEvidence_keep_playing_continue", () =>
+            TestSettlementHistoryFailure("keep_playing_continue", "TEMP_SAVE_RESUMED"));
+        Run("Settlement_LostWorldEvidence_char_stat_level_up", () =>
+            TestSettlementHistoryFailure("char_stat_level_up", "UPGRADE_PASSIVE_UNLOCK_ATTRIBUTED", "UPGRADE_MODAL_ATTRIBUTED"));
+        Run("Settlement_LostWorldEvidence_char_stat_upgrade_draw", () =>
+            TestSettlementHistoryFailure("char_stat_upgrade_draw", "DRAW_NATIVE_STATE"));
+        Run("Settlement_LostWorldEvidence_camp_item_select", () =>
+            TestSettlementHistoryFailure("camp_item_select", "CAMP_ITEM_CONSUMED"));
+        Run("Settlement_LostWorldEvidence_reward_claim_all", () =>
+            TestSettlementHistoryFailure("reward_claim_all", "REWARD_CLAIM_VERIFIED", "REWARD_PARTIAL_INVENTORY_FULL", "ANVIL_RELIC_DELIVERED"));
+        Run("Settlement_LostWorldEvidence_reward_claim_item", () =>
+            TestSettlementHistoryFailure("reward_claim_item", "REWARD_ITEM_CLAIMED", "ANVIL_RELIC_DELIVERED"));
+        Run("Settlement_LostWorldEvidence_store_buy_item", () =>
+            TestSettlementHistoryFailure("store_buy_item", "STORE_BUY_DELIVERY"));
+        Run("Settlement_LostWorldEvidence_camp_next_stage", () =>
+            TestSettlementHistoryFailure("camp_next_stage", "CAMP_NEXT_STAGE_ENTERED", "CAMP_EXIT_DIALOGUE_READY"));
+        Run("Settlement_LostWorldEvidence_world_cancel_ui", () =>
+            TestSettlementHistoryFailure("world_cancel_ui", "PASSIVE_UNLOCK_DISMISSED", "UI_CANCELLED"));
+        Run("Settlement_LostWorldEvidence_equip_inventory_item", () =>
+            TestSettlementHistoryFailure("equip_inventory_item", "EQUIP_CONSERVATION_FASTPATH", "EQUIP_ASYNC_CONFIRMED"));
+        Run("Settlement_LostWorldEvidence_discard_inventory_item", () =>
+            TestSettlementHistoryFailure("discard_inventory_item", "INVENTORY_ITEM_DISCARDED"));
+        Run("Settlement_LostWorldEvidence_event_take_item", () =>
+            TestSettlementHistoryFailure("event_take_item", "EVENT_ITEM_TAKEN"));
+        Run("Settlement_LostWorldEvidence_pre_run_set_difficulty", () =>
+            TestSettlementHistoryFailure("pre_run_set_difficulty", "PRE_RUN_DIFFICULTY_CHANGED", "ALREADY_SATISFIED"));
+        Run("Settlement_LostWorldEvidence_overworld_teleport_tile", () =>
+            TestSettlementHistoryFailure("overworld_teleport_tile", "TELEPORT_TILE_ARRIVED"));
+        Run("Settlement_LostWorldEvidence_overworld_map_fast_travel", () =>
+            TestSettlementHistoryFailure("overworld_map_fast_travel", "MAP_FAST_TRAVEL_ARRIVED"));
+        Run("Settlement_LostWorldEvidence_ark_start_run", () =>
+            TestSettlementHistoryFailure("ark_start_run", "ARK_STAGE_1_1_CONFIRMED", "ARK_RUN_TRANSITIONED"));
+        Run("Settlement_LostWorldEvidence_overworld_next_stage", () =>
+            TestSettlementHistoryFailure("overworld_next_stage", "FIELD_NEXT_STAGE_READY"));
+        Run("Settlement_LostWorldEvidence_camp_red_wilderness_open", () =>
+            TestSettlementHistoryFailure("camp_red_wilderness_open", "RED_WILDERNESS_PASSAGE_OPENED"));
+        Run("Settlement_LostWorldEvidence_dialogue_advance", () =>
+            TestSettlementHistoryFailure("dialogue_advance", "DIALOGUE_PROGRESSED"));
+        Run("Settlement_LostWorldEvidence_ui_click_button", () =>
+            TestSettlementHistoryFailure("ui_click_button", "POPUP_BUTTON_TRANSITION"));
+        Run("Settlement_LostWorldEvidence_select_button_click", () =>
+            TestSettlementHistoryFailure("select_button_click", "SELECT_BUTTON_TRANSITION"));
+        Run("Settlement_LostWorldEvidence_endgame_necklace_submit", () =>
+            TestSettlementHistoryFailure("endgame_necklace_submit", "NECKLACE_PORTAL_ACTIVATED"));
+        Run("Settlement_LostWorldEvidence_endgame_master_portal_enter", () =>
+            TestSettlementHistoryFailure("endgame_master_portal_enter", "UNKNOWN_SPACE_ENTERED"));
+        Run("Settlement_LostWorldEvidence_endgame_ending_choose", () =>
+            TestSettlementHistoryFailure("endgame_ending_choose", "ENDING_CHOICE_ADVANCED"));
+        Run("Settlement_LostWorldEvidence_overworld_move_direction", () =>
+            TestSettlementHistoryFailure("overworld_move_direction", "TEMP_SAVE_RESUMED", "PROGRAM_MASTER_BATTLE_STARTED"));
+        Run("Settlement_LostWorldEvidence_use_inventory_item", () =>
+            TestSettlementHistoryFailure("use_inventory_item", "MAPPING_SCROLL_USED", "MAPPING_SCROLL_REVEALED_TILES", "TELEPORT_SCROLL_USED", "TELEPORT_SCROLL_RELOCATED"));
+        Run("Settlement_LostWorldEvidence_camp_leave", () =>
+            TestSettlementHistoryFailure("camp_leave", "CAMP_LEFT"));
+        Run("Settlement_LostBattleEvidence_wait_turn", () =>
+            TestSettlementHistoryFailure("wait_turn", "PROGRAM_MASTER_BATTLE_VICTORY", "WAIT_TURN_USED"));
+        Run("Settlement_LostWorldEvidence_field_interact_object", () =>
+            TestSettlementHistoryFailure("field_interact_object", "ARK_STAGE_1_1_ENTERED", "HUB_OBJECT_INTERACTED"));
+        Run("Settlement_LostWorldEvidence_overworld_interact_nearby", () =>
+            TestSettlementHistoryFailure("overworld_interact_nearby", "ARK_STAGE_1_1_ENTERED", "ARK_DEPARTURE_HALL_ENTERED"));
         Run("Handoff_OnlyManagerOwnedForegroundCloseOptsIn", () =>
         {
             var commands = WorldActionExecutor.SupportedWorldCommands;
@@ -3581,10 +4757,21 @@ public static partial class CommandExecutorDynamicTests
         Run("FormerBareWorldActions_FrameRoutingAndEvidence", TestFormerBareWorldActions);
         Run("WaypointSteering_ProgressAndBoundedRecovery", TestWaypointSteering);
         Run("WaypointSteering_ContactAndSealedCorner", TestContactSteering);
+        Run("BattleAudit_WaitPhoenixHide_NativeIL", NativeWaitAndRefusalIL);
+        Run("BattleAudit_PaidWaitAndDefeat", PaidWaitAndDefeat);
+        Run("BattleAudit_HiddenSelectionRecovery", HiddenSelectionRecovery);
+        foreach (string scenario in new[] { "stage", "reward", "early", "foreign", "missing", "phoenix", "phoenixFixed", "phoenixNormal" })
+        {
+            string test = scenario;
+            Run("BattleAudit_WaitOrRefusal_" + test, () => AuditWaitPoll(test));
+        }
         Run("FieldWalkWindows_KeepAllInterruptionTypes", TestFieldWalkWindows);
         Run("Reward_ScriptedHandoffRequiresSameContainerAndBattle", TestRewardHandoff);
         Run("Reward_CreditWindowOnlyPublishesOneBoundConfirm", TestCreditConfirmation);
         Run("Reward_CancelDecisionOwnsInput", TestRewardCancelDecision);
+        Run("Popup_BackRespectsNativeRestriction", TestPopupBackPolicy);
+        Run("Skill_OnlyCompleteListsAllowChoiceOrBack", TestSkillChoiceCompleteness);
+        Run("Skill_BoundDrawRemainsAvailable", TestBoundDrawChoice);
         Run("Reward_CancelTransitionRequiresSamePanelAndLoot", TestRewardCancelTransition);
         Run("Reward_NoClaimsBehindOtherWindows", TestObscuredReward);
         Run("CharacterSheet_MinimapFadePreservesOnlyTheSheetBinding", () =>
@@ -3904,10 +5091,10 @@ public static partial class CommandExecutorDynamicTests
         }
     }
 
-    private static void TestSettlementHistoryFailure()
+    private static void TestSettlementHistoryFailure(string command, params string[] evidenceTypes)
     {
         var finalize = typeof(CommandExecutor).GetMethod("FinalizeAndStore", BindingFlags.Instance | BindingFlags.NonPublic);
-        foreach (string evidence in new[] { "WORLD_SETTLED_HANDOFF", "BATTLE_DEFEAT_SETTLED", "GIFT_ITEMS_CLAIMED" })
+        foreach (string evidence in evidenceTypes)
         {
             var history = new CommandHistoryStore(null);
             history.CloneOverride = dto =>
@@ -3917,18 +5104,34 @@ public static partial class CommandExecutorDynamicTests
             };
             var executor = new CommandExecutor(new MainThreadDispatcher(), null, null, null, history,
                 (ms, frames) => null, null, null, 1000, 15);
-            var input = new CommandResultDto { commandId = evidence, commandType = "example", requestFingerprint = "fp",
+            var request = new CommandRequest { protocolVersion = BridgeProtocol.ProtocolVersion,
+                commandId = evidence, commandType = command };
+            string fingerprint = BridgeProtocol.ComputeRequestFingerprint(request);
+            var input = new CommandResultDto { commandId = evidence, commandType = command, requestFingerprint = fingerprint,
                 status = CommandStatus.Succeeded, ok = true, executionStage = ExecutionStage.Completed,
                 verification = new CommandVerificationDto { evidenceType = evidence } };
+            if (command == "wait_turn")
+            {
+                input.snapshot = evidence == "PROGRAM_MASTER_BATTLE_VICTORY"
+                    ? MakeSnap(104, "handoff", false, "BATTLE_ENDED", new List<int>(),
+                        battleId: "pm", status: "ended", inBattle: false, battleEnded: true)
+                    : MakeSnap(104, "wait", true, "READY", new List<int>());
+            }
+            else if (command != "example") input.worldSnapshot = FrameSnapshot("overworld");
             var output = (CommandResultDto)finalize.Invoke(executor, new object[] { input });
             CommandResultDto stored;
             ErrorResponseDto error;
             int status;
             Assert(executor.TryGetCommandResult(input.commandId, out stored, out status, out error) && status == 200, "fallback in history");
-            foreach (var receipt in new[] { output, stored })
+            var replay = executor.Execute(request, CancellationToken.None, out status);
+            Assert(replay.duplicate, "fallback must prevent replay");
+            foreach (var receipt in new[] { output, stored, replay })
                 Assert(!receipt.ok && receipt.status == CommandStatus.OutcomeUnknown &&
-                    receipt.errorCode == "SETTLEMENT_HISTORY_UNAVAILABLE" && receipt.requestFingerprint == "fp" &&
-                    receipt.executionStage == ExecutionStage.SideEffectPossible && !receipt.retryable, evidence);
+                    receipt.errorCode == "SETTLEMENT_HISTORY_UNAVAILABLE" && receipt.requestFingerprint == fingerprint &&
+                    receipt.executionStage == ExecutionStage.SideEffectPossible && !receipt.retryable &&
+                    !receipt.retryRequiresNewCommandId && receipt.snapshot == null &&
+                    receipt.worldSnapshot == null && receipt.verification == null,
+                    command + " " + evidence);
         }
     }
 }

@@ -24,6 +24,7 @@ public static partial class CommandExecutorDynamicTests
         internal static void RunAll()
         {
             Run("Terminal_HarmonyTargetsInShippedGame", TerminalHookSignatures);
+            BattleAuditFixesTests.RunAll();
             Run("Lucy_AccelerateNativeDataAndTargets", Accelerate);
             Run("Lucy_AccelerateClonedHandPublication", ClonedAcceleration);
             Run("Lucy_AccelerateSettlement", () => ReadyCard("skill", false));
@@ -61,6 +62,7 @@ public static partial class CommandExecutorDynamicTests
             Run("Endgame_KingDoorPublishesOnlyItsNativeWalkContract", KingDoorPublication);
             Run("Endgame_KingRoomTransitionAndIntroRequireBoundWitnesses", KingOpeningWitnesses);
             Run("Endgame_KingBoundForegroundUnlock", KingUnlock);
+            Run("Endgame_HealthRoutesOnlyForegroundUnlock", KingInputRoute);
             Run("Endgame_KingUnlockPreservesBoundSkillWitness", () => ScriptedPlayCard(false, "BOUND_SKILL_USED", queue: Sanctuary.KingQueue));
             Run("Endgame_KingUnlockRequiresCommandWitness", () => ScriptedPlayCard(false, queue: Sanctuary.KingQueue));
             Run("Endgame_TeleportNoHitRequiresExactHandler", ScrollNoHit);
@@ -90,8 +92,16 @@ public static partial class CommandExecutorDynamicTests
             Run("Endgame_ProgramMasterFixedAbilityVictoryHandoff", () =>
             {
                 ProgramMasterVictoryReceipt(TrueEnding.MasterQueue, field: false, witness: "BOUND_SKILL_USED");
-                ProgramMasterVictoryReceipt(TrueEnding.FinalStoryQueue, field: true, witness: "BOUND_SKILL_USED");
                 ProgramMasterVictoryReceipt(TrueEnding.MasterQueue, field: false, witness: null);
+            });
+            Run("Endgame_ProgramMasterFieldVictoryReceipts", () =>
+            {
+                ProgramMasterVictoryReceipt(TrueEnding.FinalStoryQueue, true, "BOUND_SKILL_USED");
+                ProgramMasterVictoryReceipt(TrueEnding.MasterQueue, true, "BOUND_SKILL_USED", "play_card");
+                ProgramMasterVictoryReceipt(TrueEnding.MasterQueue, true, "BOUND_ITEM_CONSUMED", "use_battle_item");
+                ProgramMasterVictoryReceipt(TrueEnding.MasterQueue, true, "TURN_END_ENTERED_ENEMY_TURN", "end_turn");
+                ProgramMasterVictoryReceipt(TrueEnding.MasterQueue, true, "WAIT_TURN_USED", "wait_turn");
+                ProgramMasterVictoryReceipt(TrueEnding.MasterQueue, true, null);
             });
             Run("Endgame_PublicActionsRejectStaleItemKeysAndEndingLabels", PayloadWiring);
             Run("Endgame_BattlePipelineSuppressesScriptedVictoryRewards", BattleWiring);
@@ -498,6 +508,22 @@ public static partial class CommandExecutorDynamicTests
                 Assert(snap.availableWorldActions.Count == 4 && snap.availableWorldActions.TrueForAll(
                     a => a.commandType == "overworld_move_direction"), "SD map exposes physical walking");
             }
+        }
+
+        private static void KingInputRoute()
+        {
+            var unlock = Blank<UnlockWindow>();
+            Assert(!WorldStateReader.BattleUnlockOwnsInput(true, null, false), "ordinary battle or hidden unlock");
+            Assert(!WorldStateReader.BattleUnlockOwnsInput(true, Blank<SelectSkillList>(), false), "different foreground");
+            Assert(WorldStateReader.BattleUnlockOwnsInput(true, unlock, false), "foreground unlock owns world input");
+            Assert(!WorldStateReader.BattleUnlockOwnsInput(true, unlock, true), "gift contention wins");
+            Assert(!WorldStateReader.BattleUnlockOwnsInput(false, unlock, false), "outside battle");
+            var first = new WorldSnapshotDto();
+            var replacement = new WorldSnapshotDto();
+            WorldStateReader.PublishBattleUnlock(first, 42);
+            WorldStateReader.PublishBattleUnlock(replacement, 43);
+            Assert(WorldStateReader.ComputeWorldStateHash(first) != WorldStateReader.ComputeWorldStateHash(replacement),
+                "identical-looking replacements invalidate the MCP binding");
         }
 
         private static void KingUnlock()
@@ -1210,9 +1236,8 @@ public static partial class CommandExecutorDynamicTests
             Assert(!CommandExecutor.AwaitAzarFinalAttack(before, after, progress), "Different encounter.");
         }
 
-        private static void ProgramMasterVictoryReceipt(string queue, bool field, string witness)
+        private static void ProgramMasterVictoryReceipt(string queue, bool field, string witness, string command = "use_fixed_ability")
         {
-            const string command = "use_fixed_ability";
             var before = MakeSnap(5002, "before", true, "READY", new List<int> { 2 }, battleId: "pm", turn: 7);
             before.state.victoryQueue = queue;
             before.state.enemies.Add(new ActorDto { id = "enemy_1", hp = 232 });
@@ -1223,10 +1248,9 @@ public static partial class CommandExecutorDynamicTests
             Assert(BattleTerminalSettlement.ProgramMasterVictoryProgress(command, before.state, oneHp.state, witness,
                 true, true, false) == null, "1 HP and a delayed queue are never victory evidence");
 
-            var after = MakeSnap(5157, "handoff", false, "NOT_IN_BATTLE", new List<int> { 2 }, battleId: "pm", turn: 7);
-            after.state.inBattle = false;
-            after.state.battleEnded = !field;
-            if (field) after.state.battleId = null;
+            var after = MakeSnap(5157, "handoff", false, "NOT_IN_BATTLE", new List<int> { 2 },
+                battleId: field ? null : "pm", status: field ? "outside" : "battle", inBattle: false, battleEnded: !field, turn: 7);
+            after.availableActions.stateHash = after.state.stateHash = GameStateReader.ComputeStateHash(after.state);
             Assert(BattleTerminalSettlement.ProgramMasterVictoryProgress(command, before.state, after.state, witness,
                 false, !field, field) == null, "a defeat or an unrelated surface cannot verify victory");
             Assert(BattleTerminalSettlement.ProgramMasterVictoryProgress(command, before.state, after.state, witness,
@@ -1248,7 +1272,8 @@ public static partial class CommandExecutorDynamicTests
                 try
                 {
                     int polls = 0;
-                    var executor = new CommandExecutor(dispatcher, null, null, null, new CommandHistoryStore(null),
+                    var history = new CommandHistoryStore(null);
+                    var executor = new CommandExecutor(dispatcher, null, null, null, history,
                         (_, __) => ++polls == 1 ? oneHp : after, null, (_, __, ms, frames, tracker) =>
                         {
                             tracker.SetStage(ExecutionStage.Triggered);
@@ -1268,6 +1293,22 @@ public static partial class CommandExecutorDynamicTests
                         ? status == 200 && result.status == CommandStatus.Succeeded && result.verification.effectObserved
                         : status == 504 && result.errorCode == "SCRIPTED_BATTLE_ACTION_UNVERIFIED" &&
                             !result.verification.effectObserved, "victory requires its own bound action witness");
+                    Assert(after.state.stageBossVictorySurface == null && after.state.battleEnded == !field &&
+                        after.actionReadiness.battleEnded == !field, "polls retain their original state");
+                    if (field && witness != null)
+                    {
+                        CommandResultDto stored;
+                        Assert(history.TryGet(request.commandId, out stored), "field victory retained");
+                        foreach (var receipt in new[] { result, stored })
+                        {
+                            AssertTerminalExit(receipt, after);
+                            Assert(receipt.snapshot.state.stageBossVictorySurface == "field" &&
+                                receipt.verification.diffSummary.EndsWith(" actionWitness=" + witness),
+                                command + " requires a field handoff and its own witness");
+                        }
+                    }
+                    else Assert(result.snapshot.state.stageBossVictorySurface == null,
+                        "no field receipt without both the handoff and the witness");
                 }
                 finally { stop.Set(); thread.Join(); }
             }
@@ -1429,7 +1470,11 @@ public static partial class CommandExecutorDynamicTests
                     typeof(BattleTerminalSettlement).GetMethod(callback, flags) != null, callback);
                 roles.Add(method.DeclaringType.Name + "." + method.Name + "/" + callback + "/" + role);
             });
-            Assert(roles.Count == 4 && roles.Contains("BattleChar.SkillUseEffect/UsedSkill/prefix") &&
+            Assert(roles.Count == 8 && roles.Contains("BattleChar.SkillUseEffect/UsedSkill/prefix") &&
+                roles.Contains("BattleSystem.SkillTargetReturn/ResolvedTargets/postfix") &&
+                roles.Contains("BattleAlly.UseSkill/EnterAllyUse/prefix") &&
+                roles.Contains("BattleAlly.UseSkill/LeaveAllyUse/finalizer") &&
+                roles.Contains("BattleAlly.UseSkillAfter/FinishTargetSelection/prefix") &&
                 roles.Contains("BattleAlly.UseSkill/UsedHandSkill/postfix") &&
                 roles.Contains("BattleSystem.CastEnqueue/BeforeCast/prefix") &&
                 roles.Contains("BattleSystem.CastEnqueue/AfterCast/postfix"), "all skill dispatch hooks are registered");

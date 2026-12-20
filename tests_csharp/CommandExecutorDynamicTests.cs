@@ -65,6 +65,11 @@ public static partial class CommandExecutorDynamicTests
         Run("CampAnvil_RequiresExactInputsAndNewDistinctRewardEquipment", Test_CampAnvilIdentityEvidence);
         Run("CampAnvil_RelicsAlwaysOfferFourNewChoicesAndDeliverExactSelection", Test_CampAnvilRelicRecipe);
         Run("BattleItem_ReceiptsRequireSelectedNativeItemEvidence", Test_BattleItemReceipts);
+        Run("BattleItem_SettlementRequiresSameEncounterLaterAndPersistsHistory", Test_BattleItemSettlementBinding);
+        Run("BattleItem_TerminalRejectsOtherSession", () => CheckCachedItemEnding("s2", 11, 12, false));
+        Run("BattleItem_TerminalRejectsStaleSequence", () => CheckCachedItemEnding("s1", 11, 9, false));
+        Run("BattleItem_TerminalCannotPredateConsumption", () => CheckCachedItemEnding("s1", 13, 12, false));
+        Run("BattleItem_TerminalAcceptsSameEncounter", () => CheckCachedItemEnding("s1", 11, 12, true));
         Run("BattleConsumable_ExactStackAndRenderedShield", Test_BattleConsumable);
         Run("BattleRelics_RenderedCounterSurvivesSnapshotClone", Test_BattleRelicCounter);
         Run("RelicDisplay_UsesEmptySlotBeforeReplacement", Test_RelicDisplaySlotSelection);
@@ -82,12 +87,18 @@ public static partial class CommandExecutorDynamicTests
         Run("Tooltip_RecheckHandIdentityAndWindow", Test_HandTooltipBinding);
         Run("Hand_VisibleIconsHaveBattleLocalGroupsAndStableCopies", Test_HandIcons);
         Run("Tooltip_RejectSharedBuffTagWrites", Test_TagPreview);
+        Run("Tooltip_AuditedModuleInventory", Test_TooltipModules);
+        Run("Tooltip_ActualModuleAndAssemblyHash", Test_TooltipAssembly);
+        Run("Tooltip_DirectReplacementIL", Test_TooltipReplacements);
+        Run("Tooltip_PassiveTemplateGuards", Test_PassiveTemplateGuards);
+        Run("Tooltip_PassiveHandAndFixedCacheMiss", Test_PassiveTemplateFallback);
         Run("Tooltip_OnlyReviewedBattleInitializers", Test_ReviewedInit);
         Run("HumanControl_RejectsWorldAndBattleUnderLease", Test_HumanControl);
         Run("Modal_ObserveDelayedSuccessorAfterSkillSelection", Test_SkillChoiceHandoff);
         Run("Tooltip_RejectsMissingOrInvalidSnapshotBinding", Test_TooltipSnapshotBinding);
         Run("Tooltip_CharacterSheetBindsOwnerAndExactSlot", Test_CharacterSheetTooltipBinding);
         Run("MapInventoryUse_StaleRewardLayout", Test_StaleRewardLayout);
+        Run("MapInventoryUse_NativeSelectorContract", Test_NativeSelectorContract);
         Run("PreRun_DifficultyReachability", Test_DifficultyReachability);
         Run("MapInventoryUse_BindsConsumptionToTheOriginalStack", Test_MapInventoryUseStackIdentity);
         Run("MapInventoryUse_RequiresBoundChooserOrTargetReceipt", Test_MapInventoryUseEvidence);
@@ -287,6 +298,7 @@ public static partial class CommandExecutorDynamicTests
         RunDrawTests();
         Run("KT002_PartyMpNativeReceipt", Test_KT002_PartyMpNativeReceipt);
         Run("KT002_PartyMpCounterexamples", Test_KT002_PartyMpCounterexamples);
+        Run("KT002_PartyMpCommandExecutorPipelineAndHistoryFallback", Test_KT002_PartyMpCommandExecutorPipelineAndHistoryFallback);
 
         // Task NEON-E006: Verified pre_run_toggle_char (Character-Key Bound Postconditions & Counterexamples) (2)
         Run("E006_PreRunToggleChar_ValidSelectAndDeselect_VerifiedByKeyAndOthersUnchanged", Test_E006_PreRunToggleChar_Valid);
@@ -316,6 +328,22 @@ public static partial class CommandExecutorDynamicTests
         Run("MidasScroll_RejectReboundTargets", TestMidasScroll);
         Run("Character_RejectStaleSequenceWithoutHash", TestStalePartySequence);
         Run("ArchE002_CampItemRequiresNewPanelOwnedByCamp", Test_ArchE002_CampItemPanel);
+        Run("P2_F6_Reward_CurrentHashRejectsBeforeEquip", () => CheckEquipInput("reward", null, false));
+        Run("P2_F6_Event_CurrentHashRejectsBeforeEquip", () => CheckEquipInput("event", null, false));
+        Run("P2_F6_Field_RewardOwnsInput", () => CheckEquipInput("overworld", "RewardInven", false));
+        Run("P2_F6_Field_EventOwnsInput", () => CheckEquipInput("overworld", "RandomEventUI", false));
+        Run("P2_F6_ActiveSelectorBehindSheet", () => CheckEquipInput("char_stat", "CharStatV4", false, WorldActionExecutor.FieldInput.Blocked));
+        Run("P2_F6_Field_Equip", () => CheckEquipInput("overworld", null, true));
+        Run("P2_F6_Camp_Equip", () => CheckEquipInput("camp", "CampUI", true));
+        Run("P2_F6_CharacterSheet_Equip", () => CheckEquipInput("char_stat", "CharStatV4", true));
+        Run("P2_F6_StaleLayout_Equip", () => CheckEquipInput("overworld", null, true, WorldActionExecutor.FieldInput.StaleSelector));
+        Run("P2_F6_StaleLayout_CharacterSheet", () => CheckEquipInput("char_stat", "CharStatV4", true, WorldActionExecutor.FieldInput.StaleSelector));
+        Run("P2_F6_StaleLayout_Camp", () => CheckEquipInput("camp", "CampUI", true, WorldActionExecutor.FieldInput.StaleSelector));
+        Run("P2_F6_Camp_RewardOwnsInput", () => CheckEquipInput("camp", "RewardInven", false));
+        Run("P2_F6_CharacterSheet_EventOwnsInput", () => CheckEquipInput("char_stat", "RandomEventUI", false));
+        Run("P2_F6_EquipmentPublishedByBothPanelBranches", TestPanelEquipmentPublication);
+        Run("A08_EquipmentAndUpgradeLocksAreIndependent", TestWriteProtectedPublication);
+        Run("A08_UnknownUpgradeRequiresReconciliation", TestUnknownUpgradePublication);
 
         Console.WriteLine("SUMMARY: passed=" + passed + " failed=" + failed);
         return failed == 0 ? 0 : 1;
@@ -338,6 +366,31 @@ public static partial class CommandExecutorDynamicTests
         Assert(WorldActionExecutor.MapInventoryItemConsumed(inventory, 0, item, 1), "last unit gone from inventory must confirm");
     }
 
+    private static void Test_NativeSelectorContract()
+    {
+        using (var assembly = Mono.Cecil.AssemblyDefinition.ReadAssembly(typeof(ItemObject).Assembly.Location))
+        {
+            var il = assembly.MainModule.GetType("ItemObject").Methods.Single(m => m.Name == "PadUse2").Body.Instructions;
+            var gate = il.Single(i => i.Operand is Mono.Cecil.MethodReference &&
+                ((Mono.Cecil.MethodReference)i.Operand).Name == "TypeExist");
+            var owners = (Type[])typeof(WorldActionExecutor).GetField("ItemSelectionOwners",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static).GetValue(null);
+            Assert(il.TakeWhile(i => i != gate).Where(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Ldtoken)
+                .Select(i => ((Mono.Cecil.TypeReference)i.Operand).FullName).OrderBy(n => n)
+                .SequenceEqual(owners.Select(t => t.FullName).OrderBy(n => n)), "selector list drifted from PadUse2");
+            var settle = il.Single(i => i.Operand is Mono.Cecil.MethodReference &&
+                ((Mono.Cecil.MethodReference)i.Operand).FullName == "System.Void InventoryManager::UseItem(InventoryManager,System.Int32)");
+            var use = il.TakeWhile(i => i != settle).Last(i => i.Operand is Mono.Cecil.MethodReference &&
+                ((Mono.Cecil.MethodReference)i.Operand).FullName == "System.Boolean ItemBase::Use()");
+            var deferred = use.Next.Operand as Mono.Cecil.Cil.Instruction;
+            Assert(gate.Offset < use.Offset && (use.Next.OpCode == Mono.Cecil.Cil.OpCodes.Brfalse_S ||
+                use.Next.OpCode == Mono.Cecil.Cil.OpCodes.Brfalse) && deferred != null && deferred.Offset > settle.Offset &&
+                il.SkipWhile(i => i != deferred).Take(5).Any(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Stfld &&
+                    ((Mono.Cecil.FieldReference)i.Operand).FullName == "ItemBase FieldSystem::UseingItemObject"),
+                "review native deferred item binding before using the stale-layout route");
+        }
+    }
+
     private static void Test_StaleRewardLayout()
     {
         var layouts = typeof(GamepadManager).GetField("Layouts",
@@ -350,16 +403,29 @@ public static partial class CommandExecutorDynamicTests
             layouts.SetValue(null, new List<PadLayout> { stale, null });
             Assert(WorldActionExecutor.PadSelectsItem(),
                 "native pad branch diverts to selection even for a stale non-top reward layout");
-            Assert(WorldActionExecutor.CanInvokeFieldItem(true, WorldActionExecutor.PadSelectsItem(), () => false)
-                && !WorldActionExecutor.CanInvokeFieldItem(true, true, () => true)
-                && !WorldActionExecutor.CanInvokeFieldItem(false, true, () => false),
-                "only stale selectors allow the book-specific branch");
+            var staleInput = WorldActionExecutor.FieldInput.StaleSelector;
+            var blocked = WorldActionExecutor.FieldRoute.Blocked;
+            Assert(WorldActionExecutor.FieldItemRoute(staleInput, false, true, true) == WorldActionExecutor.FieldRoute.Recovery
+                && WorldActionExecutor.FieldItemRoute(staleInput, false, false, true) == blocked
+                && WorldActionExecutor.FieldItemRoute(staleInput, false, true, false) == blocked
+                && WorldActionExecutor.FieldItemRoute(staleInput, true, false, false) == blocked
+                && WorldActionExecutor.FieldItemRoute(WorldActionExecutor.FieldInput.Blocked, false, true, true) == blocked
+                && WorldActionExecutor.FieldItemRoute(WorldActionExecutor.FieldInput.Inventory, false, true, true)
+                    == WorldActionExecutor.FieldRoute.Pad, "selector ownership, binding and native route");
+            int uses = 0, binds = 0, settles = 0;
+            WorldActionExecutor.InvokeFieldRecovery(false, () => { uses++; return false; }, () => settles++, () => binds++);
+            Assert(uses == 1 && binds == 1 && settles == 0, "deferred use binds once without consuming early");
+            WorldActionExecutor.InvokeFieldRecovery(false, () => { uses++; return true; }, () => settles++, () => binds++);
+            Assert(uses == 2 && binds == 1 && settles == 1, "immediate use settles once without rebinding");
+            WorldActionExecutor.InvokeFieldRecovery(true, () => { Assert(binds == 2, "bind potion first"); uses++; return true; },
+                () => settles++, () => binds++);
+            Assert(uses == 3 && binds == 2 && settles == 1, "potion must not trigger a second inventory settlement");
             foreach (string script in new[] { "SkillBookCharacter", "SkillBookInfinity", "SkillBookCharacter_Rare",
                 "SkillBookLucy", "SkillBookLucy_Rare", "SkillBookSuport" })
             {
                 bool book = WorldActionExecutor.IsConsumableSkillBook(script);
-                Assert(WorldActionExecutor.CanInvokeFieldItem(book, WorldActionExecutor.PadSelectsItem(), () => false)
-                    && !WorldActionExecutor.CanInvokeFieldItem(book, true, () => true), script);
+                Assert(WorldActionExecutor.FieldItemRoute(staleInput, book, false, true) == WorldActionExecutor.FieldRoute.Book
+                    && WorldActionExecutor.FieldItemRoute(WorldActionExecutor.FieldInput.Blocked, book, false, true) == blocked, script);
             }
             Assert(!WorldActionExecutor.IsConsumableSkillBook(null) &&
                 !WorldActionExecutor.IsConsumableSkillBook("SmallChest"), "no fallback for unrelated items");
@@ -960,6 +1026,300 @@ public static partial class CommandExecutorDynamicTests
             "Cloning a battle item action must isolate both target candidate lists.");
     }
 
+    private static DecisionSnapshotDto MakeBattleItemDecisionSnapshot(
+        string sessionId,
+        string battleId,
+        long sequence,
+        string stateHash,
+        bool itemConsumed,
+        bool ready,
+        int stableMs = 500)
+    {
+        var snap = new GameStateSnapshot
+        {
+            sessionId = sessionId,
+            battleId = battleId,
+            sequence = sequence,
+            stateHash = stateHash,
+            status = "battle",
+            inBattle = true,
+            battleEnded = false,
+            turn = 1,
+            battleItems = new BattleItemInventoryDto
+            {
+                usedPotions = itemConsumed ? 1 : 0,
+                maxPotions = 3,
+                potionLimitApplies = false,
+                active = new List<BattleItemDto>(),
+                inventory = itemConsumed
+                    ? new List<BattleItemDto>()
+                    : new List<BattleItemDto>
+                    {
+                        new BattleItemDto
+                        {
+                            itemIndex = 2,
+                            instanceId = 17,
+                            key = "Potion_Test",
+                            kind = "potion",
+                            stackCount = 1,
+                            consumedOnUse = true,
+                            countsAsPotion = true,
+                            identified = true
+                        }
+                    }
+            }
+        };
+        return new DecisionSnapshotDto
+        {
+            state = snap,
+            actionReadiness = new ActionReadinessDto
+            {
+                ready = ready,
+                reason = ready ? "READY" : "DELAY_WAIT_ACTIVE",
+                inBattle = true,
+                battleEnded = false,
+                modalState = "CLOSED",
+                stableMs = stableMs,
+                stableFrames = ready ? 4 : 0
+            },
+            availableActions = new AvailableActionsDto()
+        };
+    }
+
+    private static CommandResultDto ExecuteBattleItemSettlementCase(
+        string commandId,
+        DecisionSnapshotDto before,
+        Func<DecisionSnapshotDto> nextPoll,
+        int timeoutMs,
+        out int httpStatus,
+        out CommandExecutor executor,
+        out CommandHistoryStore history)
+    {
+        var dispatcher = new MainThreadDispatcher();
+        history = new CommandHistoryStore(null);
+        var exec = new CommandExecutor(
+            dispatcher,
+            null,
+            null,
+            null,
+            history,
+            (ms, frames) => nextPoll(),
+            null,
+            (req, isPlay, preMs, preFrames, tracker) =>
+            {
+                tracker.SetBeforeSnapshot(before);
+                tracker.SetStage(ExecutionStage.Triggered);
+                return CommandExecutor.TriggerOutcome.Success(before);
+            },
+            1000,
+            15);
+        executor = exec;
+        var reqObj = new CommandRequest
+        {
+            protocolVersion = 1,
+            commandId = commandId,
+            commandType = "use_battle_item",
+            expectedBattleId = before.state.battleId,
+            expectedStateHash = before.state.stateHash,
+            timeoutMs = timeoutMs,
+            payload = new CommandPayload
+            {
+                itemSource = "inventory",
+                itemIndex = 2
+            }
+        };
+        bool stop = false;
+        var drain = new Thread(() =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                if (dispatcher.PendingCount > 0) dispatcher.Drain();
+                else Thread.Sleep(5);
+            }
+        });
+        drain.Start();
+        try
+        {
+            return exec.Execute(reqObj, CancellationToken.None, out httpStatus);
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+            drain.Join(1000);
+        }
+    }
+
+    private static void CheckCachedItemEnding(string session, long consumedSeq, long terminalSeq, bool expected)
+    {
+        var before = MakeBattleItemDecisionSnapshot("s1", "b1", 10, "h10", false, true);
+        var consumed = MakeBattleItemDecisionSnapshot("s1", "b1", consumedSeq, "spent", true, false, 0);
+        var terminal = MakeBattleItemDecisionSnapshot(session, "b1", terminalSeq, "ended", false, true);
+        terminal.state.battleEnded = true;
+        terminal.state.inBattle = false;
+        int polls = 0, code;
+        CommandExecutor executor;
+        CommandHistoryStore history;
+        var result = ExecuteBattleItemSettlementCase("item-ending-" + session + "-" + consumedSeq + "-" + terminalSeq,
+            before, () => ++polls == 1 ? consumed : terminal, 1000, out code, out executor, out history);
+        Assert(polls == 2, "Requires consumption before the terminal poll.");
+        if (expected)
+            Assert(code == 200 && result.ok && result.status == CommandStatus.Succeeded &&
+                result.verification.evidenceType == "BATTLE_POTION_USED", "Lost valid cached consumption.");
+        else
+            Assert(code == 504 && !result.ok && result.status == CommandStatus.OutcomeUnknown &&
+                !result.verification.effectObserved, "Stale terminal frame reused cached consumption.");
+    }
+
+    private static void Test_BattleItemSettlementBinding()
+    {
+        DecisionSnapshotDto before = MakeBattleItemDecisionSnapshot("s1", "b1", 10, "h10", false, true);
+
+        // 1. Normal path: same session, same battle, strictly later sequence, item consumed -> 200 SUCCEEDED + history + duplicate + conflict.
+        int code;
+        CommandExecutor exec;
+        CommandHistoryStore history;
+        CommandResultDto okRes = ExecuteBattleItemSettlementCase(
+            "item-ok",
+            before,
+            () => MakeBattleItemDecisionSnapshot("s1", "b1", 11, "h11", true, true),
+            1000,
+            out code,
+            out exec,
+            out history);
+        Assert(code == 200 && okRes.ok && okRes.status == CommandStatus.Succeeded
+            && okRes.executionStage == ExecutionStage.Completed
+            && okRes.verification != null && okRes.verification.effectObserved
+            && okRes.verification.evidenceType == "BATTLE_POTION_USED"
+            && okRes.verification.beforeSequence == 10 && okRes.verification.afterSequence == 11,
+            "Normal battle item settlement should succeed with BATTLE_POTION_USED evidence.");
+
+        CommandResultDto storedOk;
+        ErrorResponseDto lookupErr;
+        int lookupCode;
+        Assert(exec.TryGetCommandResult("item-ok", out storedOk, out lookupCode, out lookupErr)
+            && lookupCode == 200 && storedOk.ok && storedOk.status == CommandStatus.Succeeded
+            && storedOk.verification != null && storedOk.verification.evidenceType == "BATTLE_POTION_USED",
+            "GET /result should return the recorded SUCCEEDED battle item receipt.");
+
+        int dupCode;
+        CommandResultDto dupRes = exec.Execute(new CommandRequest
+        {
+            protocolVersion = 1,
+            commandId = "item-ok",
+            commandType = "use_battle_item",
+            expectedBattleId = "b1",
+            expectedStateHash = "h10",
+            payload = new CommandPayload { itemSource = "inventory", itemIndex = 2 }
+        }, CancellationToken.None, out dupCode);
+        Assert(dupCode == 200 && dupRes.duplicate && dupRes.ok && dupRes.status == CommandStatus.Succeeded,
+            "Replaying identical use_battle_item commandId should return duplicate SUCCEEDED receipt.");
+
+        int conflictCode;
+        CommandResultDto conflictRes = exec.Execute(new CommandRequest
+        {
+            protocolVersion = 1,
+            commandId = "item-ok",
+            commandType = "use_battle_item",
+            expectedBattleId = "b1",
+            expectedStateHash = "h10",
+            payload = new CommandPayload { itemSource = "inventory", itemIndex = 3 }
+        }, CancellationToken.None, out conflictCode);
+        Assert(conflictCode == 409 && !conflictRes.ok && conflictRes.errorCode == "IDEMPOTENCY_KEY_CONFLICT",
+            "Reusing use_battle_item commandId for a different slot must conflict with 409.");
+
+        // 2. Stale sequence with item already spent must NEVER return 200 SUCCEEDED.
+        foreach (long staleSeq in new[] { 10L, 9L })
+        {
+            CommandResultDto staleSpent = ExecuteBattleItemSettlementCase(
+                "item-stale-seq-" + staleSeq,
+                before,
+                () => MakeBattleItemDecisionSnapshot("s1", "b1", staleSeq, "h10-spent", true, true),
+                1000,
+                out code,
+                out exec,
+                out history);
+            Assert(code == 504 && !staleSpent.ok && staleSpent.status == CommandStatus.OutcomeUnknown
+                && staleSpent.errorCode == "EFFECT_INDETERMINATE"
+                && staleSpent.errorMessage == "BATTLE_ITEM_BINDING_CHANGED"
+                && staleSpent.verification != null && !staleSpent.verification.effectObserved,
+                "Stale sequence=" + staleSeq + " must classify as OUTCOME_UNKNOWN, got http=" + code
+                    + " status=" + staleSpent.status + " err=" + staleSpent.errorCode + "/" + staleSpent.errorMessage);
+            CommandResultDto storedStale;
+            Assert(exec.TryGetCommandResult("item-stale-seq-" + staleSeq, out storedStale, out lookupCode, out lookupErr)
+                && storedStale.status == CommandStatus.OutcomeUnknown && !storedStale.ok,
+                "History must record OUTCOME_UNKNOWN for stale sequence battle item settlement.");
+        }
+
+        // 3. Cross-session snapshot (same battleId, different/empty sessionId) with item spent must NEVER return 200 SUCCEEDED.
+        foreach (string wrongSession in new[] { "s2", "" })
+        {
+            string id = "item-wrong-session-" + (string.IsNullOrEmpty(wrongSession) ? "empty" : wrongSession);
+            CommandResultDto wrongSessRes = ExecuteBattleItemSettlementCase(
+                id,
+                before,
+                () => MakeBattleItemDecisionSnapshot(wrongSession, "b1", 11, "h11", true, true),
+                1000,
+                out code,
+                out exec,
+                out history);
+            Assert(code == 504 && !wrongSessRes.ok && wrongSessRes.status == CommandStatus.OutcomeUnknown
+                && wrongSessRes.errorCode == "EFFECT_INDETERMINATE"
+                && wrongSessRes.errorMessage == "BATTLE_ITEM_BINDING_CHANGED"
+                && wrongSessRes.verification != null && !wrongSessRes.verification.effectObserved,
+                "Cross-session snapshot sessionId='" + wrongSession + "' must classify as OUTCOME_UNKNOWN, got http=" + code
+                    + " status=" + wrongSessRes.status + " err=" + wrongSessRes.errorCode + "/" + wrongSessRes.errorMessage);
+        }
+
+        // 4. Stale sequence with item unchanged must NOT classify as 409 FAILED / ACTION_NO_EFFECT after 600ms.
+        CommandResultDto staleNoOp = ExecuteBattleItemSettlementCase(
+            "item-stale-noop",
+            before,
+            () => MakeBattleItemDecisionSnapshot("s1", "b1", 10, "h10", false, true, stableMs: 500),
+            1200,
+            out code,
+            out exec,
+            out history);
+        Assert(code == 504 && !staleNoOp.ok && staleNoOp.status == CommandStatus.OutcomeUnknown
+            && staleNoOp.errorCode == "EFFECT_INDETERMINATE"
+            && staleNoOp.errorMessage == "BATTLE_ITEM_BINDING_CHANGED",
+            "Stale unchanged snapshot must not return ACTION_NO_EFFECT; got http=" + code
+                + " status=" + staleNoOp.status + " err=" + staleNoOp.errorCode + "/" + staleNoOp.errorMessage);
+
+        // 5. Transient stale (not ready) poll followed by valid later confirmed poll must still succeed.
+        int transientCount = 0;
+        CommandResultDto recovered = ExecuteBattleItemSettlementCase(
+            "item-transient-stale",
+            before,
+            () => ++transientCount == 1
+                ? MakeBattleItemDecisionSnapshot("s1", "b1", 10, "h10", false, false, stableMs: 0)
+                : MakeBattleItemDecisionSnapshot("s1", "b1", 11, "h11", true, true, stableMs: 500),
+            1000,
+            out code,
+            out exec,
+            out history);
+        Assert(code == 200 && recovered.ok && recovered.status == CommandStatus.Succeeded
+            && recovered.verification != null && recovered.verification.effectObserved
+            && recovered.verification.evidenceType == "BATTLE_POTION_USED",
+            "Transient stale unready poll followed by valid later snapshot should succeed.");
+
+        // 6. Prior confirmed observation in same encounter must NOT settle on a subsequent cross-session poll.
+        int crossAfterConfirmCount = 0;
+        CommandResultDto crossAfterConfirm = ExecuteBattleItemSettlementCase(
+            "item-cross-after-confirm",
+            before,
+            () => ++crossAfterConfirmCount == 1
+                ? MakeBattleItemDecisionSnapshot("s1", "b1", 11, "h11", true, false, stableMs: 0)
+                : MakeBattleItemDecisionSnapshot("s2", "b1", 12, "h12", true, true, stableMs: 500),
+            1000,
+            out code,
+            out exec,
+            out history);
+        Assert(code == 504 && !crossAfterConfirm.ok && crossAfterConfirm.status == CommandStatus.OutcomeUnknown
+            && crossAfterConfirm.errorCode == "EFFECT_INDETERMINATE"
+            && crossAfterConfirm.errorMessage == "BATTLE_ITEM_BINDING_CHANGED",
+            "Cached confirmation must not settle on a subsequent cross-session snapshot.");
+    }
+
     private static void Test_BookLearningRecipient()
     {
         var world = new WorldSnapshotDto();
@@ -1106,11 +1466,14 @@ public static partial class CommandExecutorDynamicTests
             "Do not leak difficulty-only clauses before native inspection.");
         var field = typeof(Skill_Extended).GetField("_Des",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-        foreach (var type in new[] { typeof(Skill_Extended), typeof(Extended_Joey_7_3) })
+        foreach (var type in new[] { typeof(Skill_Extended), typeof(Extended_Joey_7_3), typeof(Extended_Joey_7_4),
+            typeof(Extended_Joey_7_6), typeof(Extended_Joey_7_7), typeof(Extended_Joey_7_8), typeof(UnreviewedInline) })
         {
             var ext = (Skill_Extended)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type);
             field.SetValue(ext, "<b>heal</b> &a");
-            Assert(PlayerTooltip.InlineBody(ext) == "heal &a", "Read template without a battle owner");
+            bool readable = type == typeof(Skill_Extended) || AuditedTooltipModules.Contains(type.Module.ModuleVersionId);
+            Assert(PlayerTooltip.InlineBody(ext) == (readable ? "heal &a" : null),
+                "Read the base or reviewed template only, without a battle owner");
             ext.Data = (GameDataEditor.GDESkillExtendedData)System.Runtime.Serialization.FormatterServices
                 .GetUninitializedObject(typeof(GameDataEditor.GDESkillExtendedData));
             ext.Data.IsIcon_Path = "badge";
@@ -1286,9 +1649,58 @@ public static partial class CommandExecutorDynamicTests
         Assert(!exec.HumanControl, "Explicit release");
     }
 
+    private sealed class UnreviewedInline : Skill_Extended
+    {
+        public override string ExtendedDes() { throw new Exception("Must not call extension code."); }
+    }
+
+    private static readonly Guid[] AuditedTooltipModules = {
+        new Guid("8c332201-57dd-4e3d-9374-38c16172bf2d"),
+        new Guid("11de4614-cf07-457f-bc3a-9752786aec56")
+    };
+
+    private static void Test_TooltipModules()
+    {
+        // Use metadata, never construct native buffs or run their initializers.
+        using (var assembly = Mono.Cecil.AssemblyDefinition.ReadAssembly(typeof(Buff).Assembly.Location))
+        {
+            var types = assembly.MainModule.Types.Select(t => t.FullName).ToArray();
+            var cached = new[] { "B_Joey_T_0", "B_Lian_10_S", "B_SilverStein_T_2" };
+            var templates = new[] { "Extended_Joey_7_3", "Extended_Joey_7_4", "Extended_Joey_7_6",
+                "Extended_Joey_7_7", "Extended_Joey_7_8" };
+            foreach (var module in AuditedTooltipModules.Concat(new[] {
+                Guid.Empty, new Guid("11de4614-cf07-457f-bc3a-9752786aec57") }))
+            {
+                bool audited = AuditedTooltipModules.Contains(module);
+                Assert(LocalBuffInitializers.IsReviewedModule(module) == audited, "Selector module " + module);
+                Assert(SkillPreviewSafety.ReviewedExtension(module, "Leryn_8_Ex", "") == audited,
+                    "Nested extension module " + module);
+                int localCount = 0, initCount = 0;
+                foreach (var type in types)
+                {
+                    bool local = LocalBuffInitializers.Matches(module, type);
+                    bool init = SkillPreviewSafety.ReviewedInit(module, type, true);
+                    if (local) localCount++;
+                    if (init) initCount++;
+                    Assert(!local || (audited && init), "Local initializer " + module + " " + type);
+                    Assert(SkillPreviewSafety.ReviewedInit(module, type, false) == (init && !cached.Contains(type)),
+                        "Cache requirement " + module + " " + type);
+                    Assert(LocalBuffInitializers.HasStatTemplate(module, type) == (audited && templates.Contains(type)),
+                        "Inline template " + module + " " + type);
+                }
+                Assert(localCount == (audited ? 161 : 0) && initCount == (audited ? 183 : 0),
+                    "Generated and manual initializer counts " + module);
+            }
+        }
+    }
+
     private static void Test_ReviewedInit()
     {
-        Guid module = new Guid("8c332201-57dd-4e3d-9374-38c16172bf2d");
+        foreach (var module in AuditedTooltipModules) CheckReviewedInit(module);
+    }
+
+    private static void CheckReviewedInit(Guid module)
+    {
         Assert(SkillPreviewSafety.ReviewedInit(module, "B_SilverStein_6", false), "Temporary stats only.");
         Assert(SkillPreviewSafety.ReviewedInit(module, "S_Lian_2", false) &&
             SkillPreviewSafety.ReviewedInit(module, "B_Taunt", false) &&
@@ -2275,6 +2687,7 @@ public static partial class CommandExecutorDynamicTests
             CheckPlayCardAfterTerminalFrame(null, surface);
         CheckPlayCardAfterTerminalFrame(null, "unlock", confirmCard: false);
         CheckPlayCardAfterTerminalFrame(null, "field", terminalSession: "other");
+        CheckPlayCardAfterTerminalFrame(null, terminalSession: "other");
     }
 
     private static void CheckPlayCardAfterTerminalFrame(string scriptedQueue, string surface = null,
@@ -4977,9 +5390,18 @@ public static partial class CommandExecutorDynamicTests
         public WorldSnapshotDto CaptureSnapshot()
         {
             string mode = SelectSkillOpen ? "select_skill" : (UnrelatedModalOpen ? "modal_popup" : (CharStatActive ? "char_stat" : "overworld"));
+            var modal = SelectSkillOpen ? MakeModal(ActiveModalInstanceId, ModalSequence) : null;
+            if (modal != null)
+            {
+                modal.rawOptionCount = SelectSkillOptionCount;
+                for (int i = 0; i < modal.rawOptionCount; i++)
+                    modal.options.Add(new ModalOptionDto { optionId = "opt_" + i, optionIndex = i,
+                        interactable = i < SelectSkillInteractableCount });
+            }
             return new WorldSnapshotDto
             {
                 sceneMode = mode,
+                selectSkill = modal,
                 stateHash = mode + ":lv" + Party[0].Level + ":soul" + Soul + ":sk" + Party[0].Skills.Count + ":um" + UnrelatedModalOpen,
                 sequence = 1
             };
@@ -8042,6 +8464,236 @@ public static partial class CommandExecutorDynamicTests
         }
     }
 
+    private static void Test_KT002_PartyMpCommandExecutorPipelineAndHistoryFallback()
+    {
+        // 1. Normal pipeline via CommandExecutor + WorldActionExecutor (with frame settlement):
+        //    validation -> execution -> verification -> classification -> history & idempotency.
+        {
+            var disp = new MainThreadDispatcher();
+            var hist = new CommandHistoryStore(null);
+            long seq = 0;
+            long now = 0;
+            var native = new FakePartyMp
+            {
+                End = new PartyMpStateDto { soulstones = 0, upgradeCount = 2, effectiveAp = 8 }
+            };
+            var world = new WorldActionExecutor(
+                disp,
+                () =>
+                {
+                    long s = Interlocked.Increment(ref seq);
+                    return new WorldSnapshotDto
+                    {
+                        sessionId = "mp-sess",
+                        sequence = s,
+                        stateHash = "mp-hash-" + s,
+                        sceneMode = "char_stat"
+                    };
+                },
+                null,
+                partyMpPrimitives: native,
+                frameClock: () => Interlocked.Read(ref now));
+            var exec = new CommandExecutor(disp, null, null, null, hist, (ms, fr) => null, null, worldExecutor: world);
+
+            var req = new CommandRequest
+            {
+                protocolVersion = BridgeProtocol.ProtocolVersion,
+                commandId = "mp-pipe-ok",
+                commandType = "char_stat_upgrade_mp",
+                expectedStateHash = "mp-hash-1",
+                payload = new CommandPayload(),
+                timeoutMs = 2000
+            };
+
+            int http1 = 0;
+            CommandResultDto res1 = null;
+            var worker = new Thread(() => { res1 = exec.Execute(req, CancellationToken.None, out http1); }) { IsBackground = true };
+            worker.Start();
+            Assert(SpinWait.SpinUntil(() => world.HasQueuedFrameSettlement, 3000), "char_stat_upgrade_mp should enter frame queue");
+            world.StepFrameSettlement(1);
+            Interlocked.Exchange(ref now, 20);
+            world.StepFrameSettlement(2);
+            Assert(worker.Join(3000) && res1 != null, "framed char_stat_upgrade_mp must complete");
+            Assert(http1 == 200 && res1.ok && res1.status == CommandStatus.Succeeded
+                && res1.executionStage == ExecutionStage.Completed
+                && res1.verification != null && res1.verification.effectObserved
+                && res1.verification.evidenceType == "PARTY_MP_NATIVE_STATE"
+                && res1.verification.lifecyclePhase == "PARTY_MP_CHECKED"
+                && res1.verification.partyMp != null && res1.verification.partyMp.outcome == "CONFIRMED_APPLIED"
+                && native.Calls == 1,
+                "framed pipeline must confirm applied party MP upgrade");
+
+            // History lookup returns identical verified receipt.
+            CommandResultDto stored;
+            int histHttp;
+            ErrorResponseDto histErr;
+            Assert(exec.TryGetCommandResult("mp-pipe-ok", out stored, out histHttp, out histErr) && histHttp == 200
+                && stored.ok && stored.status == CommandStatus.Succeeded
+                && stored.verification != null && stored.verification.partyMp != null
+                && stored.verification.partyMp.outcome == "CONFIRMED_APPLIED",
+                "history must persist verified partyMp receipt");
+
+            // Replay with identical request returns cached duplicate without re-invoking native action.
+            int httpDup;
+            CommandResultDto dup = exec.Execute(req, CancellationToken.None, out httpDup);
+            Assert(httpDup == 200 && dup.duplicate && dup.ok && dup.status == CommandStatus.Succeeded
+                && native.Calls == 1,
+                "idempotent replay must not re-execute native MP upgrade");
+
+            // Replay with same commandId and different payload rejects with IDEMPOTENCY_KEY_CONFLICT.
+            int httpConflict;
+            CommandResultDto conflict = exec.Execute(new CommandRequest
+            {
+                protocolVersion = BridgeProtocol.ProtocolVersion,
+                commandId = "mp-pipe-ok",
+                commandType = "char_stat_upgrade_mp",
+                expectedStateHash = "mp-hash-2",
+                payload = new CommandPayload()
+            }, CancellationToken.None, out httpConflict);
+            Assert(httpConflict == 409 && !conflict.ok && conflict.errorCode == "IDEMPOTENCY_KEY_CONFLICT"
+                && native.Calls == 1,
+                "reused commandId with different state binding must conflict");
+        }
+
+        // 2. History Upsert failure on post-trigger outcomes (CONFIRMED_APPLIED, CONFIRMED_NOT_APPLIED,
+        //    CONFIRMED_PARTIAL_EFFECT) must fail closed consistently across POST, replay, and GET /result.
+        var fallbackCases = new[]
+        {
+            new { Id = "mp-fb-applied", ExpectedHttp = 200, End = new PartyMpStateDto { soulstones = 0, upgradeCount = 2, effectiveAp = 8 } },
+            new { Id = "mp-fb-not-applied", ExpectedHttp = 409, End = new PartyMpStateDto { soulstones = 3, upgradeCount = 1, effectiveAp = 7 } },
+            new { Id = "mp-fb-partial", ExpectedHttp = 500, End = new PartyMpStateDto { soulstones = 0, upgradeCount = 1, effectiveAp = 7 } }
+        };
+        foreach (var item in fallbackCases)
+        {
+            var disp = new MainThreadDispatcher();
+            var hist = new CommandHistoryStore(null);
+            hist.CloneOverride = dto =>
+            {
+                if (dto.verification != null) throw new InvalidOperationException("simulated settlement clone fault");
+                return dto.Clone();
+            };
+            using (var stop = new ManualResetEventSlim(false))
+            {
+                var mainThread = new Thread(() => { while (!stop.IsSet) { disp.Drain(); Thread.Sleep(5); } });
+                mainThread.Start();
+                try
+                {
+                    long seq = 0;
+                    var native = new FakePartyMp { End = item.End };
+                    var world = new WorldActionExecutor(disp, () =>
+                    {
+                        seq++;
+                        return new WorldSnapshotDto { sessionId = "mp-sess", sequence = seq, stateHash = "valid" + seq, sceneMode = "char_stat" };
+                    }, null, partyMpPrimitives: native);
+                    var exec = new CommandExecutor(disp, null, null, null, hist, (ms, fr) => null, null, worldExecutor: world);
+
+                    var req = new CommandRequest
+                    {
+                        protocolVersion = BridgeProtocol.ProtocolVersion,
+                        commandId = item.Id,
+                        commandType = "char_stat_upgrade_mp",
+                        expectedStateHash = "valid1",
+                        payload = new CommandPayload()
+                    };
+
+                    int postHttp;
+                    CommandResultDto postRes = exec.Execute(req, CancellationToken.None, out postHttp);
+                    Assert(postHttp == item.ExpectedHttp && !postRes.ok
+                        && postRes.status == CommandStatus.OutcomeUnknown
+                        && postRes.errorCode == "SETTLEMENT_HISTORY_UNAVAILABLE"
+                        && postRes.executionStage == ExecutionStage.SideEffectPossible
+                        && native.Calls == 1,
+                        "POST must degrade to SETTLEMENT_HISTORY_UNAVAILABLE when partyMp evidence cannot be persisted: " + item.Id);
+
+                    int dupHttp;
+                    CommandResultDto dupRes = exec.Execute(req, CancellationToken.None, out dupHttp);
+                    Assert(dupHttp == 200 && dupRes.duplicate && !dupRes.ok
+                        && dupRes.status == CommandStatus.OutcomeUnknown
+                        && dupRes.errorCode == "SETTLEMENT_HISTORY_UNAVAILABLE"
+                        && dupRes.executionStage == ExecutionStage.SideEffectPossible
+                        && native.Calls == 1,
+                        "duplicate POST must preserve SETTLEMENT_HISTORY_UNAVAILABLE without re-execution: " + item.Id);
+
+                    CommandResultDto stored;
+                    int histHttp;
+                    ErrorResponseDto histErr;
+                    Assert(exec.TryGetCommandResult(item.Id, out stored, out histHttp, out histErr)
+                        && histHttp == 200 && !stored.ok
+                        && stored.status == CommandStatus.OutcomeUnknown
+                        && stored.errorCode == "SETTLEMENT_HISTORY_UNAVAILABLE"
+                        && stored.executionStage == ExecutionStage.SideEffectPossible,
+                        "GET /result must match POST and report SETTLEMENT_HISTORY_UNAVAILABLE: " + item.Id);
+                }
+                finally
+                {
+                    stop.Set();
+                    mainThread.Join(1000);
+                }
+            }
+        }
+
+        // 3. Pre-execution rejection with minimal fallback (e.g. worldSnapshot clone fault) MUST preserve REJECTED
+        //    and MUST NOT falsely degrade to SETTLEMENT_HISTORY_UNAVAILABLE.
+        {
+            var disp = new MainThreadDispatcher();
+            var hist = new CommandHistoryStore(null);
+            hist.CloneOverride = dto =>
+            {
+                if (dto.worldSnapshot != null) throw new InvalidOperationException("simulated worldSnapshot clone fault");
+                return dto.Clone();
+            };
+            using (var stop = new ManualResetEventSlim(false))
+            {
+                var mainThread = new Thread(() => { while (!stop.IsSet) { disp.Drain(); Thread.Sleep(5); } });
+                mainThread.Start();
+                try
+                {
+                    long seq = 0;
+                    var native = new FakePartyMp { End = new PartyMpStateDto { soulstones = 0, upgradeCount = 2, effectiveAp = 8 } };
+                    var world = new WorldActionExecutor(disp, () =>
+                    {
+                        seq++;
+                        return new WorldSnapshotDto { sessionId = "mp-sess", sequence = seq, stateHash = "valid" + seq, sceneMode = "char_stat" };
+                    }, null, partyMpPrimitives: native);
+                    var exec = new CommandExecutor(disp, null, null, null, hist, (ms, fr) => null, null, worldExecutor: world);
+
+                    var req = new CommandRequest
+                    {
+                        protocolVersion = BridgeProtocol.ProtocolVersion,
+                        commandId = "mp-fb-reject",
+                        commandType = "char_stat_upgrade_mp",
+                        expectedStateHash = "stale-hash",
+                        payload = new CommandPayload()
+                    };
+
+                    int postHttp;
+                    CommandResultDto postRes = exec.Execute(req, CancellationToken.None, out postHttp);
+                    Assert(postHttp == 409 && !postRes.ok
+                        && postRes.status == CommandStatus.Rejected
+                        && postRes.errorCode == "STALE_STATE"
+                        && postRes.executionStage == ExecutionStage.Validating
+                        && native.Calls == 0,
+                        "pre-execution rejection must preserve REJECTED/STALE_STATE and avoid native invocation");
+
+                    CommandResultDto stored;
+                    int histHttp;
+                    ErrorResponseDto histErr;
+                    Assert(exec.TryGetCommandResult("mp-fb-reject", out stored, out histHttp, out histErr)
+                        && histHttp == 200 && !stored.ok
+                        && stored.status == CommandStatus.Rejected
+                        && stored.errorCode == "STALE_STATE"
+                        && stored.executionStage == ExecutionStage.Validating,
+                        "GET /result must preserve pre-execution REJECTED/STALE_STATE");
+                }
+                finally
+                {
+                    stop.Set();
+                    mainThread.Join(1000);
+                }
+            }
+        }
+    }
+
     // ==================== Task NEON-E006: pre_run_toggle_char Postconditions & Counterexamples ====================
 
     private static FakeRoutePrimitives MakePreRunFake()
@@ -8115,7 +8767,7 @@ public static partial class CommandExecutorDynamicTests
             var rtNoOp = MakePreRunFake();
             rtNoOp.InjectUnrelatedHashDrift = true;
             rtNoOp.OnPreRunToggle = _ => { /* Click returns without changing any character! */ };
-            var execNoOp = new WorldActionExecutor(disp, () => rtNoOp.CaptureSnapshot(), null, routePrimitives: rtNoOp, settlePollMs: 15, settleMaxWaitMs: 80);
+            var execNoOp = new WorldActionExecutor(disp, () => rtNoOp.CaptureSnapshot(), null, routePrimitives: rtNoOp, settlePollMs: 15, settleMaxWaitMs: 250);
             int cNoOp;
             var rNoOp = RunWorldCmd(execNoOp, "pre_run_toggle_char", new CommandPayload { charIndex = 0, characterKey = "Hein" }, out cNoOp);
             Assert(cNoOp == 500 && !rNoOp.ok && rNoOp.status == CommandStatus.OutcomeUnknown && rNoOp.errorCode == "PRE_RUN_TOGGLE_UNVERIFIED",
@@ -8131,7 +8783,7 @@ public static partial class CommandExecutorDynamicTests
                 // Clicked Hein, but Joey got selected instead!
                 rtWrong.PreRunChars[1].Selected = true;
             };
-            var execWrong = new WorldActionExecutor(disp, () => rtWrong.CaptureSnapshot(), null, routePrimitives: rtWrong, settlePollMs: 10, settleMaxWaitMs: 80);
+            var execWrong = new WorldActionExecutor(disp, () => rtWrong.CaptureSnapshot(), null, routePrimitives: rtWrong, settlePollMs: 10, settleMaxWaitMs: 250);
             int cWrong;
             var rWrong = RunWorldCmd(execWrong, "pre_run_toggle_char", new CommandPayload { charIndex = 0, characterKey = "Hein" }, out cWrong);
             Assert(cWrong == 500 && !rWrong.ok && rWrong.status == CommandStatus.OutcomeUnknown && rWrong.errorCode == "PRE_RUN_TOGGLE_MISMATCH",
@@ -8145,7 +8797,7 @@ public static partial class CommandExecutorDynamicTests
                 rtDrift.PreRunChars[0].Selected = true;
                 rtDrift.PreRunChars[2].Selected = true; // unintended bystander toggle!
             };
-            var execDrift = new WorldActionExecutor(disp, () => rtDrift.CaptureSnapshot(), null, routePrimitives: rtDrift, settlePollMs: 10, settleMaxWaitMs: 80);
+            var execDrift = new WorldActionExecutor(disp, () => rtDrift.CaptureSnapshot(), null, routePrimitives: rtDrift, settlePollMs: 10, settleMaxWaitMs: 250);
             int cDrift;
             var rDrift = RunWorldCmd(execDrift, "pre_run_toggle_char", new CommandPayload { charIndex = 0, characterKey = "Hein" }, out cDrift);
             Assert(cDrift == 500 && !rDrift.ok && rDrift.status == CommandStatus.OutcomeUnknown && rDrift.errorCode == "PRE_RUN_TOGGLE_MISMATCH",
@@ -8425,5 +9077,164 @@ public static partial class CommandExecutorDynamicTests
         snapshot.activeUiType = "PassiveUnlock";
         Assert(!WorldActionExecutor.IsCampItemPanelObserved(snapshot, camp, priorPanel, newPanel, camp),
             "leaving camp for an unrelated modal must not verify opening");
+    }
+
+    private static void TestWriteProtectedPublication()
+    {
+        var native = Blank<Item_Equip>();
+        native.itemkey = "Equip_HpRing";
+        var character = Blank<Character>();
+        character.Equip = new List<ItemBase> { null };
+        var run = Blank<TempSaveData>();
+        run.Party = new List<Character> { character };
+        var member = new PartyMemberDto { index = 0, level = 1, levelUpSoulCost = 3, equipSlotCount = 1 };
+        var item = new WorldItemDto { index = 1, equipable = true, equipLocked = false };
+        var prior = PlayData.TSavedata;
+        try
+        {
+            PlayData.TSavedata = run;
+            foreach (bool equip in new[] { true, false })
+            foreach (bool upgrade in new[] { true, false })
+            {
+                var snap = new WorldSnapshotDto {
+                    sceneMode = "char_stat", party = { member }, economy = new EconomyDto { soulstones = 3 },
+                    writeProtection = new WorldWriteProtectionDto {
+                        equipWriteBlocked = equip, upgradeWriteBlocked = upgrade,
+                        upgradePendingPhase = upgrade ? "UPGRADE_READY" : null
+                    }
+                };
+                WorldStateReader.PublishPartyMemberActions(snap, member);
+                WorldStateReader.PublishEquipmentActions(snap, item, native, WorldActionExecutor.FieldInput.Inventory);
+                var eq = snap.availableWorldActions.Single(a => a.commandType == "equip_inventory_item");
+                var up = snap.availableWorldActions.Single(a => a.commandType == "char_stat_level_up");
+                Assert(eq.enabled == !equip && eq.blockedReason == (equip ? "EQUIP_RECONCILIATION_REQUIRED" : null),
+                    "equipment availability must follow only the equipment lock");
+                Assert(up.enabled == !upgrade && up.blockedReason == (upgrade ? "UPGRADE_ALREADY_PENDING" : null),
+                    "upgrade availability must follow only the upgrade lock");
+                Assert(snap.availableWorldActions.Single(a => a.commandType == "char_stat_select_char").enabled,
+                    "inspection must remain available under either lock");
+            }
+        }
+        finally { PlayData.TSavedata = prior; }
+    }
+
+    private static void TestUnknownUpgradePublication()
+    {
+        var snap = new WorldSnapshotDto {
+            economy = new EconomyDto { soulstones = 3 },
+            writeProtection = new WorldWriteProtectionDto {
+                upgradeWriteBlocked = true, upgradePendingPhase = "UPGRADE_UNKNOWN", upgradeCharIndex = 0
+            }
+        };
+        var other = new PartyMemberDto { index = 1, level = 1, levelUpSoulCost = 3 };
+        WorldStateReader.PublishPartyMemberActions(snap, other);
+        var up = snap.availableWorldActions.Single(a => a.commandType == "char_stat_level_up");
+        Assert(!up.enabled && up.blockedReason == "UPGRADE_RECONCILIATION_REQUIRED"
+            && (int)up.payload["charIndex"] == 1, "unknown charges block all characters");
+        snap.availableWorldActions.Clear();
+        snap.writeProtection = null;
+        WorldStateReader.PublishPartyMemberActions(snap, other);
+        Assert(snap.availableWorldActions.Single(a => a.commandType == "char_stat_level_up").enabled,
+            "legacy snapshots without protection still allow affordable upgrades");
+        snap.availableWorldActions.Clear();
+        snap.economy.soulstones = 2;
+        WorldStateReader.PublishPartyMemberActions(snap, other);
+        Assert(!snap.availableWorldActions.Any(a => a.commandType == "char_stat_level_up"),
+            "unaffordable upgrades remain absent");
+    }
+
+    private static void TestPanelEquipmentPublication()
+    {
+        // The native panel visibility checks require Unity. Verify both compiled dispatch sites offline.
+        using (var assembly = Mono.Cecil.AssemblyDefinition.ReadAssembly(typeof(WorldStateReader).Assembly.Location))
+        {
+            var windows = assembly.MainModule.GetType(typeof(WorldStateReader).FullName).NestedTypes.Single(t => t.Name == "WorldWindows");
+            var calls = windows.Methods.Single(m => m.Name == "TryPublishFieldWindow").Body.Instructions
+                .Where(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Call)
+                .Select(i => ((Mono.Cecil.MethodReference)i.Operand).Name).ToList();
+            var publishers = calls.Select((name, index) => index).Where(i => calls[i] == "PublishPanelEquipmentActions")
+                .Select(i => calls[i - 1]);
+            Assert(publishers.SequenceEqual(new[] { "PopulateCharStatActions", "PublishFacilities" }),
+                "exactly one equipment publication in each character sheet and camp branch");
+        }
+    }
+
+    private static void CheckEquipInput(string scene, string ui, bool allowed,
+        WorldActionExecutor.FieldInput input = WorldActionExecutor.FieldInput.Inventory)
+    {
+        var rt = new FakeEquipContainerPrimitives();
+        var ring = new FakeEquipContainerPrimitives.FakeItem { Key = "Equip_HpRing", IsEquip = true, BonusMaxHp = 10 };
+        var member = new FakeEquipContainerPrimitives.FakePartyChar();
+        rt.Party.Add(member);
+        rt.Inventory.Add(null);
+        rt.Inventory.Add(ring);
+        Func<WorldSnapshotDto> capture = () =>
+        {
+            var world = rt.CaptureSnapshot();
+            world.sceneMode = scene;
+            world.activeUiType = ui;
+            return world;
+        };
+        var snap = capture();
+        var item = new WorldItemDto { index = 1, name = "Ring", equipable = true, equipLocked = false };
+        snap.inventory.Add(item);
+        snap.party.Add(new PartyMemberDto { index = 0, name = "Hein", equipSlotCount = 2,
+            equips = { new WorldItemDto { index = 1, equipLocked = true } } });
+
+        // Exercise the real preview rules with only in-memory character data.
+        var native = Blank<Item_Equip>();
+        native.itemkey = ring.Key;
+        var character = Blank<Character>();
+        character.Equip = new List<ItemBase> { null, null };
+        var run = Blank<TempSaveData>();
+        run.Party = new List<Character> { character };
+        run.Inventory = new List<ItemBase> { null, native };
+        var prior = PlayData.TSavedata;
+        try
+        {
+            PlayData.TSavedata = run;
+            if ((scene == "camp" || scene == "char_stat") && input == WorldActionExecutor.FieldInput.Inventory)
+                WorldStateReader.PublishPanelEquipmentActions(snap);
+            else
+                WorldStateReader.PublishEquipmentActions(snap, item, native, input);
+        }
+        finally { PlayData.TSavedata = prior; }
+        var actions = snap.availableWorldActions.Where(a => a.commandType == "equip_inventory_item").ToList();
+        Assert(actions.Count == (allowed ? 1 : 0), "published equipment count");
+        if (allowed)
+            Assert(actions[0].enabled && (int)actions[0].payload["itemIndex"] == 1 &&
+                (int)actions[0].payload["charIndex"] == 0 && (int)actions[0].payload["equipSlot"] == 0,
+                "only the unlocked slot should be offered");
+
+        var disp = new MainThreadDispatcher();
+        var exec = new WorldActionExecutor(disp, capture, null, equipPrimitives: rt);
+        var payload = new CommandPayload { itemIndex = 1, charIndex = 0, equipSlot = 0 };
+        if (input == WorldActionExecutor.FieldInput.Inventory)
+        {
+            var stop = new ManualResetEventSlim(false);
+            var thread = new Thread(() => { while (!stop.IsSet) { disp.Drain(); Thread.Sleep(1); } });
+            thread.Start();
+            try
+            {
+                int code;
+                var result = RunWorldCmd(exec, "equip_inventory_item", payload, out code, expectedStateHash: snap.stateHash);
+                Assert(allowed ? code == 200 && result.ok && result.verification.lifecyclePhase == "EQUIP_EFFECT_CONFIRMED"
+                    : code == 409 && !result.ok && result.errorCode == "PAD_INPUT_OWNER", "current hash: " + result.errorCode);
+            }
+            finally { stop.Set(); thread.Join(1000); stop.Dispose(); }
+        }
+        else
+        {
+            // Unity's active-object scan is unavailable offline. Supply its classified result at the route boundary.
+            var result = exec.ExecEquipInventoryItem(snap, payload, input);
+            Assert(allowed ? result.triggered && result.actionEvidenceVerified
+                : !result.triggered && result.httpStatusCode == 409 && result.errorCode == "PAD_INPUT_OWNER", "selector route");
+        }
+        Assert(rt.RestoreEquipCalls == 0 && rt.RestoreInventoryCalls == 0 && !exec.IsEquipReconciliationRequired,
+            "no compensation or pending repair");
+        Assert(allowed
+            ? rt.AddNewItemCalls == 1 && ReferenceEquals(member.Equip[0], ring) && rt.Inventory[1] == null && member.Hp == 20
+            : rt.AddNewItemCalls == 0 && member.ForceGetStatCalls == 0 && ReferenceEquals(rt.Inventory[1], ring) &&
+                member.Equip[0] == null && member.Hp == 15, "native writes, slot identity and HP");
     }
 }

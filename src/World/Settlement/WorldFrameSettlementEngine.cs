@@ -20,7 +20,13 @@ namespace ChronoArkGameBridge
             internal Action Cleanup;
             internal long EnqueuedAt;
             internal long StartedAt;
-            internal long Deadline;
+            private long deadline;
+            internal long Deadline
+            {
+                get { return Interlocked.Read(ref deadline); }
+                set { Interlocked.Exchange(ref deadline, value); }
+            }
+            internal volatile bool WaitExpired;
             internal long TriggerMs;
             internal long TotalMs;
             internal int FrameCount;
@@ -73,6 +79,22 @@ namespace ChronoArkGameBridge
             }
             Complete(work, abort(Exit.QueueCancelled, null));
             return work;
+        }
+
+        // Wall clock only. Unity can stop advancing both frames and the injected
+        // frame clock. A trigger can extend its deadline once for a walk/load.
+        internal static bool WaitForCompletion(Work work, System.Diagnostics.Stopwatch elapsed, int graceMs)
+        {
+            var task = work.Completion.Task;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                long deadline = work.Deadline;
+                long remaining = deadline - work.EnqueuedAt + graceMs - elapsed.ElapsedMilliseconds;
+                if (task.Wait((int)Math.Max(0, Math.Min(int.MaxValue, remaining)))) return true;
+                if (work.Deadline <= deadline) break;
+            }
+            work.WaitExpired = true;
+            return task.IsCompleted;
         }
 
         internal void CancelQueued(Work work, bool timedOut)

@@ -5,16 +5,56 @@ namespace ChronoArkGameBridge
 {
     internal sealed partial class CommandExecutor
     {
+        private static TriggerOutcome CheckBattleWrite(CommandLease lease, DecisionSnapshotDto before)
+        {
+            string denial = lease.WriteDenial();
+            if (denial == null) return null;
+            return denial == "HUMAN_CONTROL"
+                ? TriggerOutcome.Reject(409, denial, "Player took control. Discard this intent.", false, before)
+                : TriggerOutcome.Reject(403, denial, "Player permission changed.", false, before);
+        }
+
+        // cardInstanceId identifies the source of a play/swap, but the target of an item.
+        // Only a play can use targetCardInstanceId. Item confirmation anchors are internal.
+        private static TriggerOutcome ValidateTargetFields(BattleCommand command, CommandPayload payload,
+            string mode, DecisionSnapshotDto before)
+        {
+            if (payload == null) return null;
+            bool play = command == BattleCommand.PlayCard;
+            bool fixedAbility = command == BattleCommand.FixedAbility;
+            bool item = command == BattleCommand.BattleItem;
+            bool actorTarget = mode == ActionEnumerator.TargetModeSingleChar ||
+                ((play || fixedAbility) && mode == ActionEnumerator.TargetModeNoTargetConfirm);
+            bool handTarget = mode == ActionEnumerator.TargetModeSingleHandCard;
+            if (payload.targetCardInstanceId.HasValue && !(play && handTarget))
+                return TriggerOutcome.Reject(400, item ? "UNEXPECTED_BATTLE_ITEM_TARGET" : "UNEXPECTED_TARGET_CARD",
+                    "This action does not accept targetCardInstanceId.", false, before);
+            if ((payload.targetActorId != null && !actorTarget) ||
+                (payload.actorId != null && !fixedAbility) ||
+                (payload.cardInstanceId.HasValue && !play && command != BattleCommand.ExchangeCard && !(item && handTarget)))
+                return TriggerOutcome.Reject(400, item ? "UNEXPECTED_BATTLE_ITEM_TARGET" : "UNEXPECTED_TARGET",
+                    "Actor or card fields do not match this command and targeting mode.", false, before);
+            return null;
+        }
+
+        // Keep the Unity Behaviour internal call out of the CLR's compilation of
+        // unrelated command preflight paths in the offline dispatcher.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static bool CanCancelBattleModal(SelectSkillList window)
+        {
+            return window != null && !window.Hide && !window.DisableBack && window.BackUI != null &&
+                window.BackUI.isActiveAndEnabled && window.BackUI.IsInteractable();
+        }
+
         private TriggerOutcome ValidateAndTriggerOnMainThread(
             CommandRequest request,
             BattleCommand command,
             int preStableMs,
             int preStableFrames,
-            ExecutionTracker tracker)
+            ExecutionTracker tracker, CommandLease lease)
         {
             tracker.SetStage(ExecutionStage.Validating);
-            if (request.CheckGrant != null && !request.CheckGrant())
-                return TriggerOutcome.Reject(403, "PLAYER_GRANT_REQUIRED", "Player permission changed.", false, null);
+            TriggerOutcome denied;
             DecisionSnapshotDto before = captureDecisionSnapshotOnMainThread(preStableMs, preStableFrames);
             tracker.SetBeforeSnapshot(before);
 
@@ -69,6 +109,12 @@ namespace ChronoArkGameBridge
                 return TriggerOutcome.Reject(409, BattleActionGate.BattleFinishingReason,
                     "The native battle outcome is already settling.", false, before);
 
+            if (command != BattleCommand.PlayCard && command != BattleCommand.FixedAbility && command != BattleCommand.BattleItem)
+            {
+                denied = ValidateTargetFields(command, request.payload, null, before);
+                if (denied != null) return denied;
+            }
+
             // P1-01: select_modal_skill requires verified modalSessionId + modalRevision + stable modalOptionId.
             if (command == BattleCommand.SelectModal)
             {
@@ -92,6 +138,8 @@ namespace ChronoArkGameBridge
                         return TriggerOutcome.Reject(409, "STALE_MODAL_STATE",
                             "The current battle interaction no longer matches the selected option.", false, before);
 
+                    denied = CheckBattleWrite(lease, before);
+                    if (denied != null) return denied;
                     actionGate.ResetStability();
                     tracker.SetStage(ExecutionStage.SideEffectPossible);
                     activate();
@@ -105,12 +153,13 @@ namespace ChronoArkGameBridge
                 SelectSkillList selectedWindow = WorldStateReader.FindActiveSelectSkillList();
                 if (request.payload != null && request.payload.modalCancel == true)
                 {
-                    if (selectedWindow == null || selectedWindow.DisableBack || selectedWindow.BackUI == null ||
-                        !selectedWindow.BackUI.isActiveAndEnabled || !selectedWindow.BackUI.IsInteractable())
+                    if (!CanCancelBattleModal(selectedWindow))
                     {
                         return TriggerOutcome.Reject(409, "MODAL_CANCEL_NOT_AVAILABLE",
                             "Current SelectSkillList modal cannot be cancelled.", false, before);
                     }
+                    denied = CheckBattleWrite(lease, before);
+                    if (denied != null) return denied;
                     actionGate.ResetStability();
                     tracker.SetStage(ExecutionStage.SideEffectPossible);
                     selectedWindow.CancelButton();
@@ -131,6 +180,8 @@ namespace ChronoArkGameBridge
                         "Modal optionId=" + matchedOption.optionId + " is not interactable.", false, before);
                 }
 
+                denied = CheckBattleWrite(lease, before);
+                if (denied != null) return denied;
                 actionGate.ResetStability();
                 tracker.SetStage(ExecutionStage.SideEffectPossible);
                 var selectedButton = chosen.MyButton;
@@ -158,10 +209,6 @@ namespace ChronoArkGameBridge
                 return TriggerOutcome.Reject(409, reason, msg, retryable, before);
             }
 
-            if (command == BattleCommand.EndTurn || command == BattleCommand.PlayCard ||
-                command == BattleCommand.BattleItem || command == BattleCommand.FixedAbility)
-                BattleTerminalSettlement.Begin(request, before.state, battle, registry);
-
             if (command == BattleCommand.EndTurn)
             {
                 if (before.availableActions == null || !before.availableActions.canEndTurn)
@@ -172,6 +219,9 @@ namespace ChronoArkGameBridge
                 }
 
                 // F-002: Mark SIDE_EFFECT_POSSIBLE immediately before invoking native TurnEnd().
+                BattleTerminalSettlement.Begin(request, before.state, battle, registry);
+                denied = CheckBattleWrite(lease, before);
+                if (denied != null) return denied;
                 actionGate.ResetStability();
                 tracker.SetStage(ExecutionStage.SideEffectPossible);
                 battle.TurnEnd();
@@ -187,7 +237,11 @@ namespace ChronoArkGameBridge
             if (command == BattleCommand.WaitTurn)
             {
                 if (before.availableActions == null || !before.availableActions.canWait
-                    || battle.AllyTeam == null || battle.AllyTeam.WaitCount <= 0
+                    || battle.AllyTeam == null || before.state.turnActions == null
+                    || before.state.turnActions.waitCount != battle.AllyTeam.WaitCount
+                    || before.state.turnActions.turnUseWaitNum != battle.AllyTeam.TurnUseWaitNum
+                    || (battle.AllyTeam.WaitCount <= 0 && (!BattleActionGate.CanPayForWait(battle.AllyTeam)
+                        || before.state.mana == null || before.state.mana.current != battle.AllyTeam.AP))
                     || battle.ActWindow == null || battle.ActWindow.Wait == null)
                 {
                     string reason = before.availableActions != null ? before.availableActions.waitBlockedReason : "WAIT_NOT_AVAILABLE";
@@ -195,6 +249,9 @@ namespace ChronoArkGameBridge
                         "Cannot wait right now: " + reason, false, before);
                 }
 
+                BattleTerminalSettlement.Begin(request, before.state, battle, registry);
+                denied = CheckBattleWrite(lease, before);
+                if (denied != null) return denied;
                 actionGate.ResetStability();
                 tracker.SetStage(ExecutionStage.SideEffectPossible);
                 battle.ActWindow.Wait.WaitAct();
@@ -208,16 +265,19 @@ namespace ChronoArkGameBridge
                 if (rejection != null) return rejection;
                 Skill exSkill;
                 if (!registry.TryResolveSkill(request.payload.cardInstanceId.Value, out exSkill) || battle.AllyTeam == null
-                    || battle.AllyTeam.Skills == null || !battle.AllyTeam.Skills.Contains(exSkill))
+                    || battle.AllyTeam.Skills == null || !battle.AllyTeam.Skills.Exists(row => ReferenceEquals(row, exSkill)))
                 {
                     return TriggerOutcome.Reject(409, "CARD_NOT_IN_HAND",
                         "Target cardInstanceId is not in current hand.", false, before);
                 }
+                denied = CheckBattleWrite(lease, before);
+                if (denied != null) return denied;
+                var outcome = TriggerOutcome.Success(before);
+                BindExchangeHand(outcome, battle, exSkill);
                 actionGate.ResetStability();
                 tracker.SetStage(ExecutionStage.SideEffectPossible);
                 var observation = BattleSwapObservation.Click(battle, exSkill.MyButton);
                 tracker.SetStage(ExecutionStage.Triggered);
-                var outcome = TriggerOutcome.Success(before);
                 if (observation != null)
                 {
                     outcome.readExchangeCantDraw = () => observation.CantDraw;
@@ -229,7 +289,7 @@ namespace ChronoArkGameBridge
 
             if (command == BattleCommand.BattleItem)
             {
-                return TriggerBattleItem(request.payload, before, battle, tracker);
+                return CheckBattleWrite(lease, before) ?? TriggerBattleItem(request.payload, before, battle, tracker, lease);
             }
 
             if (command == BattleCommand.FixedAbility)
@@ -251,6 +311,8 @@ namespace ChronoArkGameBridge
                     return TriggerOutcome.Reject(409, "UNSUPPORTED_FIXED_ABILITY",
                         "Fixed ability target mode not supported: " + fixedAction.blockedReason, false, before);
                 }
+                denied = ValidateTargetFields(command, request.payload, fixedAction.targetMode, before);
+                if (denied != null) return denied;
                 if (!fixedAction.valid || !fixedAction.feasible)
                 {
                     return TriggerOutcome.Reject(409, fixedAction.blockedReason ?? "FIXED_ABILITY_NOT_USABLE",
@@ -270,6 +332,8 @@ namespace ChronoArkGameBridge
                 }
 
                 Skill fixedSkill = ally.MyBasicSkill.buttonData ?? ally.BasicSkill;
+                if (fixedSkill == null || fixedSkill.TargetTypeKey != fixedAction.targetTypeKey)
+                    return TriggerOutcome.Reject(409, "STALE_STATE", "Fixed ability targeting changed.", false, before);
                 BattleChar fixedTarget = null;
                 if (fixedAction.targetMode == ActionEnumerator.TargetModeSingleChar)
                 {
@@ -302,36 +366,23 @@ namespace ChronoArkGameBridge
                     }
                 }
 
+                BattleTerminalSettlement.Begin(request, before.state, battle, registry);
+                if (!BattleTerminalSettlement.CanObserveRefusal(ally, request))
+                    return TriggerOutcome.Reject(409, ActionEnumerator.ObserverDegraded,
+                        "Cannot distinguish Phoenix refusal from a fixed ability charge.", false, before);
+                denied = CheckBattleWrite(lease, before);
+                if (denied != null) return denied;
                 actionGate.ResetStability();
                 tracker.SetStage(ExecutionStage.SideEffectPossible);
                 BattleTerminalSettlement.BindSkill(fixedSkill, fixedTarget, fixedAction.targetTypeKey);
-                ally.MyBasicSkill.Click();
-
                 if (fixedAction.targetMode == ActionEnumerator.TargetModeNoTargetImmediate)
+                    ally.MyBasicSkill.Click();
+                else
                 {
-                    tracker.SetStage(ExecutionStage.Triggered);
-                    return TriggerOutcome.Success(before);
-                }
-
-                if (!battle.TargetSelecting || !ReferenceEquals(battle.SelectedSkill, fixedSkill))
-                {
-                    if (battle.TargetSelecting) battle.TargetSelectCancel();
-                    return TriggerOutcome.Unknown(504, "TARGET_SELECT_DID_NOT_START",
-                        "BasicSkill.Click() did not enter expected TargetSelecting state; reconcile via /decision-snapshot.", before);
-                }
-                if (fixedTarget == null || !ActionEnumerator.CanSelectTarget(fixedTarget, fixedSkill))
-                {
-                    battle.TargetSelectCancel();
-                    return TriggerOutcome.Unknown(504, "TARGET_INVALID_AFTER_SELECT",
-                        "Target became invalid after BasicSkill.Click(); reconcile via /decision-snapshot.", before);
-                }
-
-                fixedTarget.Click();
-                if (battle.TargetSelecting && ReferenceEquals(battle.SelectedSkill, fixedSkill))
-                {
-                    battle.TargetSelectCancel();
-                    return TriggerOutcome.Unknown(504, "TARGET_CLICK_REJECTED",
-                        "Target click did not consume TargetSelecting for fixed ability; reconcile via /decision-snapshot.", before);
+                    var failure = RunTargetSelection(lease, before, battle, fixedSkill, null, ally.MyBasicSkill.Click,
+                        () => fixedTarget != null && ActionEnumerator.CanSelectTarget(fixedTarget, fixedSkill),
+                        () => fixedTarget.Click());
+                    if (failure != null) return failure;
                 }
 
                 tracker.SetStage(ExecutionStage.Triggered);
@@ -358,6 +409,8 @@ namespace ChronoArkGameBridge
                     "Card is not supported in v1: " + cardAction.unsupportedReason, false, before);
             }
 
+            denied = ValidateTargetFields(command, request.payload, cardAction.targetMode, before);
+            if (denied != null) return denied;
             if (!cardAction.valid || !cardAction.feasible)
             {
                 return TriggerOutcome.Reject(409, cardAction.blockedReason ?? "CARD_NOT_PLAYABLE",
@@ -373,6 +426,9 @@ namespace ChronoArkGameBridge
                 return TriggerOutcome.Reject(409, "CARD_INSTANCE_STALE",
                     "Card instance could not be resolved in AllyTeam.Skills.", false, before);
             }
+
+            if (skill.TargetTypeKey != cardAction.targetTypeKey)
+                return TriggerOutcome.Reject(409, "STALE_STATE", "Card targeting changed.", false, before);
 
             SkillButton button = skill.MyButton;
             if (button == null || !ReferenceEquals(skill, button.Myskill) || !button.interactable)
@@ -391,8 +447,6 @@ namespace ChronoArkGameBridge
                     !ActionEnumerator.CanAccelerate(battle, skill, targetCard))
                     return TriggerOutcome.Reject(409, "INVALID_TARGET_CARD", "Choose an eligible visible hand card.", false, before);
             }
-            else if (targetCardId.HasValue)
-                return TriggerOutcome.Reject(400, "UNEXPECTED_TARGET_CARD", "This skill cannot target a hand card.", false, before);
             else if (cardAction.targetMode == ActionEnumerator.TargetModeSingleChar)
             {
                 string targetId = request.payload.targetActorId;
@@ -424,8 +478,20 @@ namespace ChronoArkGameBridge
                 }
             }
 
+            // Recheck live capability even when the published action was feasible.
+            if (!ActionEnumerator.CanObservePlay(battle, before.state, skill, cardAction.targetMode,
+                BattleTerminalSettlement.Health().ready))
+                return TriggerOutcome.Reject(409, ActionEnumerator.ObserverDegraded,
+                    "The native skill observer required to verify this play is unavailable.", false, before);
+
             // F-002 & A2-02: Mark SIDE_EFFECT_POSSIBLE before native button.Click().
             // Any failure from this point onward MUST report OUTCOME_UNKNOWN, never plain REJECTED.
+            BattleTerminalSettlement.Begin(request, before.state, battle, registry);
+            if (!BattleTerminalSettlement.CanObserveRefusal(skill.Master, request))
+                return TriggerOutcome.Reject(409, ActionEnumerator.ObserverDegraded,
+                    "Cannot distinguish Phoenix refusal from a skill charge.", false, before);
+            denied = CheckBattleWrite(lease, before);
+            if (denied != null) return denied;
             actionGate.ResetStability();
             tracker.SetStage(ExecutionStage.SideEffectPossible);
             BattleTerminalSettlement.BindSkill(skill, targetChar, cardAction.targetTypeKey, targetCard);
@@ -437,43 +503,15 @@ namespace ChronoArkGameBridge
                     cardAction.targetMode == ActionEnumerator.TargetModeNoTargetImmediate ? skill : null);
                 return result;
             };
-            button.Click();
-
             if (cardAction.targetMode == ActionEnumerator.TargetModeNoTargetImmediate)
+                button.Click();
+            else
             {
-                tracker.SetStage(ExecutionStage.Triggered);
-                return played();
-            }
-
-            if (!battle.TargetSelecting || !ReferenceEquals(battle.SelectedSkill, skill))
-            {
-                if (battle.TargetSelecting)
-                {
-                    battle.TargetSelectCancel();
-                }
-                return TriggerOutcome.Unknown(504, "TARGET_SELECT_DID_NOT_START",
-                    "SkillButton.Click() did not enter expected TargetSelecting state; side effects may have occurred. Reconcile via /decision-snapshot.",
-                    before);
-            }
-
-            if (targetCard != null ? !ActionEnumerator.CanAccelerate(battle, skill, targetCard)
-                : targetChar == null || !ActionEnumerator.CanSelectTarget(targetChar, skill))
-            {
-                battle.TargetSelectCancel();
-                return TriggerOutcome.Unknown(504, "TARGET_INVALID_AFTER_SELECT",
-                    "Target became invalid after SkillButton.Click() entered TargetSelecting; selection cancelled, but side effects may have occurred. Reconcile via /decision-snapshot.",
-                    before);
-            }
-
-            if (targetCard != null) targetCard.MyButton.Click();
-            else targetChar.Click();
-
-            if (battle.TargetSelecting && ReferenceEquals(battle.SelectedSkill, skill))
-            {
-                battle.TargetSelectCancel();
-                return TriggerOutcome.Unknown(504, "TARGET_CLICK_REJECTED",
-                    "Target click did not consume TargetSelecting state; selection cancelled, but side effects may have occurred. Reconcile via /decision-snapshot.",
-                    before);
+                var failure = RunTargetSelection(lease, before, battle, skill, null, button.Click,
+                    () => targetCard != null ? ActionEnumerator.CanAccelerate(battle, skill, targetCard)
+                        : targetChar != null && ActionEnumerator.CanSelectTarget(targetChar, skill),
+                    () => { if (targetCard != null) targetCard.MyButton.Click(); else targetChar.Click(); });
+                if (failure != null) return failure;
             }
 
             tracker.SetStage(ExecutionStage.Triggered);
@@ -491,7 +529,7 @@ namespace ChronoArkGameBridge
         internal static string ConfirmationAnchor(System.Collections.Generic.IList<string> selectable, string requested)
         {
             if (selectable == null || selectable.Count == 0) return null;
-            if (string.IsNullOrEmpty(requested)) return selectable[0];
+            if (requested == null) return selectable[0];
             return selectable.Contains(requested) ? requested : null;
         }
 

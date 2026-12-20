@@ -34,6 +34,24 @@ namespace ChronoArkGameBridge
             catch (Exception) { return null; }
         }
 
+        internal static NewSaveData CurrentSaveData()
+        {
+            var manager = SaveManager.savemanager;
+            return manager == null ? null : manager._NowData;
+        }
+
+        internal static int ObservedDifficulty(NewSaveData save)
+        {
+            return save == null ? -1 : save.GameOptions.Difficulty;
+        }
+
+        internal static T[] OrderedSlots<T>(T[] slots, Predicate<T> present, Func<T, int> index)
+        {
+            var valid = Array.FindAll(slots, present);
+            Array.Sort(valid, (a, b) => index(a).CompareTo(index(b)));
+            return valid;
+        }
+
         private static SaveSelectDto ReadSaveSelect(SaveLoadUI ui)
         {
             var dto = new SaveSelectDto
@@ -47,7 +65,7 @@ namespace ChronoArkGameBridge
                     : UnityEngine.Object.FindObjectsOfType<SaveSlot>();
                 if (slots != null)
                 {
-                    Array.Sort(slots, (a, b) => a.Index.CompareTo(b.Index));
+                    slots = OrderedSlots(slots, slot => slot != null, slot => slot.Index);
                     for (int i = 0; i < slots.Length; i++)
                     {
                         SaveSlot s = slots[i];
@@ -124,15 +142,19 @@ namespace ChronoArkGameBridge
                 for (int i = 0; i < ui.CharButtons.Count; i++)
                 {
                     CharSelectButtonV2 btn = ui.CharButtons[i];
-                    if (btn == null || btn.data == null) continue;
-                    dto.characters.Add(ReadPreRunCharacter(btn.Index, btn.data, btn.Lock, btn.Selected));
+                    if (btn == null) continue;
+                    bool masked = btn.AzarGlitch != null && btn.IsGlich;
+                    if (!masked && btn.data == null) continue;
+                    dto.characters.Add(ReadPreRunCharacter(btn.Index, btn.data, btn.Lock, btn.Selected, masked));
                 }
             }
             return dto;
         }
 
-        internal static PreRunCharacterDto ReadPreRunCharacter(int index, GDECharacterData data, bool locked, bool selected)
+        internal static PreRunCharacterDto ReadPreRunCharacter(int index, GDECharacterData data, bool locked, bool selected,
+            bool masked = false)
         {
+            if (masked) return new PreRunCharacterDto { index = index, locked = true };
             var dto = new PreRunCharacterDto
             {
                 index = index, key = data.Key, name = Clean(data.name), locked = locked, selected = selected
@@ -174,6 +196,7 @@ namespace ChronoArkGameBridge
             // and read an open tooltip only if it belongs to that row.
             var dto = new StarterSkillSelectDto { characterName = "Lucy" };
             if (ui._allSkills == null) return dto;
+            int difficulty = ObservedDifficulty(CurrentSaveData());
             foreach (var row in ui._allSkills)
             {
                 if (!IsStarterSkillCard(ui, row)) continue;
@@ -185,8 +208,8 @@ namespace ChronoArkGameBridge
                 // The native hover also uses this localized description from the displayed card.
                 // Read it directly when the player has no tooltip open.
                 string description = boundTip ? ReadRenderedText(tip.Desc) : null;
-                if (string.IsNullOrWhiteSpace(description))
-                    description = ReadStarterSkillDescription(row._data.Description, SaveManager.Difficalty == 2);
+                if (string.IsNullOrWhiteSpace(description) && (difficulty == 0 || difficulty == 2))
+                    description = ReadStarterSkillDescription(row._data.Description, difficulty == 2);
                 var option = ReadStarterSkillOption(ReadRenderedText(row.TMP_SkillName), row == ui._nowSelectSkill,
                     description,
                     boundTip ? ReadRenderedText(tip.MP) ?? ReadRenderedText(tip.MP2) : null);
@@ -239,10 +262,10 @@ namespace ChronoArkGameBridge
 
         internal static PreRunDifficultyDto ReadDifficulty(CharSelectMainUIV2 ui)
         {
-            var save = SaveManager.NowData;
+            var save = CurrentSaveData();
             var obj = ui.DifficultyObj;
             var button = obj != null ? obj.GetComponentInParent<Button>() : null;
-            return DescribeDifficulty(save == null ? -1 : save.GameOptions.Difficulty,
+            return DescribeDifficulty(ObservedDifficulty(save),
                 SelectCount == null ? 4 : (int)SelectCount.GetValue(ui),
                 ui.isActiveAndEnabled && !ui.Destoryed && obj != null && obj.activeInHierarchy &&
                 ui.DifficultyIcon != null && ui.DifficultyDesc != null && obj.GetComponent<SimpleTooltip>() != null &&
@@ -288,7 +311,8 @@ namespace ChronoArkGameBridge
                 snap.availableWorldActions.Add(MakeAction(
                     "save_slot_select",
                     "Load Slot " + slot.index + " (" + (slot.slotName ?? "slot") + ")",
-                    slot.hasData ? ("Existing save " + (slot.loopText ?? "")) : "Empty save slot",
+                    (slot.hasData ? ("Existing save " + (slot.loopText ?? "")) : "Empty save slot")
+                        + ". Load manually before granting control. Direct tests only.",
                     new Dictionary<string, object> { { "slotIndex", slot.index } },
                     !slot.isError));
             }
@@ -299,13 +323,15 @@ namespace ChronoArkGameBridge
 
         internal static AnyKey ReadIntroContinue(string sceneName)
         {
-            if (sceneName != "IntroScene" || SaveManager.savemanager == null || LoadManager.Ins == null ||
+            if (sceneName != "IntroScene") return null;
+            var save = CurrentSaveData();
+            if (save == null || LoadManager.Ins == null ||
                 LoadManager.Ins.ScreenFade == null || IntroTransitionStarted == null) return null;
             AnyKey prompt = FindActive<AnyKey>();
             if (prompt == null || !prompt.isActiveAndEnabled || prompt.Ani == null ||
                 (bool)IntroTransitionStarted.GetValue(prompt)) return null;
             if (!prompt.Ani.GetBool("FirstEnd")) return prompt;
-            var story = SaveManager.NowData.storydata;
+            var story = save.storydata;
             return prompt.es != null && story != null && story.MainStoryProgress != 2 ? prompt : null;
         }
 

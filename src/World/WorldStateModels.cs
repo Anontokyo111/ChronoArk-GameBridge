@@ -1,4 +1,8 @@
+using System;
+using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Reflection;
 
 namespace ChronoArkGameBridge
 {
@@ -93,6 +97,55 @@ namespace ChronoArkGameBridge
 
         public WorldWriteProtectionDto writeProtection;
         public List<WorldActionDto> availableWorldActions = new List<WorldActionDto>();
+
+        // History contains only the public receipt. Internal execution bindings (campApproach,
+        // nativeTarget, skill, button, etc.) stay on the live DTO and are never traversed.
+        internal WorldSnapshotDto CloneForHistory()
+        {
+            return (WorldSnapshotDto)CopyPublicData(this, 0);
+        }
+
+        private static readonly ConcurrentDictionary<Type, FieldInfo[]> PublicFields =
+            new ConcurrentDictionary<Type, FieldInfo[]>();
+
+        // Preserve boxed payload types (e.g. Int32 tile coordinates) and nested containers
+        // without a JSON round trip. World receipts are trees, including action payloads.
+        private static object CopyPublicData(object value, int depth)
+        {
+            if (value == null || value is UnityEngine.Object) return null;
+            if (depth > 64) throw new InvalidOperationException("World receipt nesting limit exceeded.");
+            Type type = value.GetType();
+            if (type.IsPrimitive || type.IsEnum || value is string || value is decimal) return value;
+
+            if (type.IsArray)
+            {
+                var source = (Array)value;
+                var array = Array.CreateInstance(type.GetElementType(), source.Length);
+                for (int i = 0; i < source.Length; i++)
+                    array.SetValue(CopyPublicData(source.GetValue(i), depth + 1), i);
+                return array;
+            }
+            if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(List<>))
+            {
+                var list = (IList)Activator.CreateInstance(type);
+                foreach (object item in (IList)value) list.Add(CopyPublicData(item, depth + 1));
+                return list;
+            }
+            if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Dictionary<,>))
+            {
+                var map = (IDictionary)Activator.CreateInstance(type);
+                foreach (DictionaryEntry entry in (IDictionary)value)
+                    map.Add(CopyPublicData(entry.Key, depth + 1), CopyPublicData(entry.Value, depth + 1));
+                return map;
+            }
+            if (type.Assembly != typeof(WorldSnapshotDto).Assembly || !type.Name.EndsWith("Dto", StringComparison.Ordinal))
+                throw new InvalidOperationException("Unsupported world receipt type: " + type.Name);
+
+            object copy = Activator.CreateInstance(type);
+            foreach (var field in PublicFields.GetOrAdd(type, t => t.GetFields(BindingFlags.Instance | BindingFlags.Public)))
+                field.SetValue(copy, CopyPublicData(field.GetValue(value), depth + 1));
+            return copy;
+        }
     }
 
     internal sealed class EndingCreditsDto
@@ -156,8 +209,8 @@ namespace ChronoArkGameBridge
         public string stageKey;
         public string storyGoalDesc;
         public int bloodMistLevel;
-        public int bloodMistLevel3Option;
-        public bool bloodMistLevel4DoubleBoss;
+        public int? bloodMistLevel3Option;
+        public bool? bloodMistLevel4DoubleBoss;
         public bool crimsonOpen;
         public bool goRedWild;
         public bool isShiranuiStory;

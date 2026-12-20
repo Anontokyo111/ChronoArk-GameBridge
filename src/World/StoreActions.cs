@@ -8,7 +8,7 @@ namespace ChronoArkGameBridge
     {
         private WorldTriggerResult ExecStoreOpenBuy(WorldSnapshotDto before)
         {
-            StoreUIMain ui = WorldStateReader.FindActive<StoreUIMain>();
+            StoreUIMain ui = WorldStateReader.ForegroundWindow<StoreUIMain>(UIManager.NowActiveUI);
             if (ui == null) return WorldTriggerResult.Reject(409, "STORE_NOT_ACTIVE", "StoreUIMain is not active.", before);
             ui.BuyBtn();
             return VerifyTransition(before, "StoreUIMain.BuyBtn", "STORE_BUY_OPENED", "STORE_OPEN_BUY_UNVERIFIED",
@@ -19,7 +19,7 @@ namespace ChronoArkGameBridge
 
         private WorldTriggerResult ExecStoreShowTab(WorldSnapshotDto before, bool identify)
         {
-            BuyWindow buyUi = WorldStateReader.FindActive<BuyWindow>();
+            BuyWindow buyUi = WorldStateReader.ForegroundWindow<BuyWindow>(UIManager.NowActiveUI);
             string from = identify ? "buy" : "identify";
             string to = identify ? "identify" : "buy";
             if (before.sceneMode != "store" || before.storeDetail == null || before.storeDetail.subMode != from ||
@@ -30,13 +30,41 @@ namespace ChronoArkGameBridge
                 "STORE_TAB_CHANGED", "STORE_TAB_UNVERIFIED",
                 "REVERSIBLE", "REOBSERVE_AND_DECIDE",
                 latest => latest.sceneMode == "store" && latest.storeDetail != null && latest.storeDetail.subMode == to &&
-                    ReferenceEquals(WorldStateReader.FindActive<BuyWindow>(), buyUi),
+                    ReferenceEquals(WorldStateReader.ForegroundWindow<BuyWindow>(UIManager.NowActiveUI), buyUi),
                 new List<string> { "store_tab:" + to });
+        }
+
+        private static bool CompleteStoreShelf(StoreStateDto detail)
+        {
+            if (detail == null || detail.subMode != "buy" || detail.items == null || detail.items.Count == 0)
+                return false;
+            return WorldStateReader.ReadShelfRows(detail.items.Count, i =>
+            {
+                var row = detail.items[i];
+                return row != null && row.index == i && row.price.HasValue && row.price.Value >= 0 &&
+                    row.stackCount > 0 && (!row.identified || !string.IsNullOrEmpty(row.key));
+            });
+        }
+
+        private bool TryBindStoreItem(StoreStateDto detail, int index, out StoreItemSnapshot item)
+        {
+            item = null;
+            try
+            {
+                string error;
+                if (storePrimitives.GetActiveStoreItemCount() != detail.items.Count ||
+                    !storePrimitives.TryReadStoreItem(index, out item, out error) || item == null) return false;
+                var row = detail.items[index];
+                return item.optionIndex == index && item.nativeBuyWindow != null && item.nativeItemButton != null &&
+                    item.nativeItemRef != null && item.unitPrice == row.price && item.soldOut == row.soldOut &&
+                    item.stackCount == row.stackCount && (row.key == null || row.key == item.itemKey);
+            }
+            catch (Exception) { return false; } // Still strictly before ToCashDesk.
         }
 
         private WorldTriggerResult ExecStoreBuyItem(WorldSnapshotDto before, CommandPayload p)
         {
-            if (!storePrimitives.IsStoreBuyActive())
+            if (before.sceneMode != "store" || !storePrimitives.IsStoreBuyActive())
             {
                 return WorldTriggerResult.Reject(409, "BUY_WINDOW_NOT_ACTIVE", "BuyWindow is not active; call store_open_buy first.", before);
             }
@@ -44,15 +72,18 @@ namespace ChronoArkGameBridge
             {
                 return WorldTriggerResult.Reject(400, "MISSING_OPTION_INDEX", "payload.optionIndex is required.", before);
             }
-            int activeCount = storePrimitives.GetActiveStoreItemCount();
-            if (p.optionIndex.Value < 0 || p.optionIndex.Value >= activeCount)
+            int index = p.optionIndex.Value;
+            var detail = before.storeDetail;
+            if (!CompleteStoreShelf(detail))
+                return WorldTriggerResult.Reject(409, "STORE_SHELF_INCOMPLETE",
+                    "The public purchase list is incomplete. Refresh the store.", before);
+            if (index < 0 || index >= detail.items.Count)
             {
                 return WorldTriggerResult.Reject(400, "INVALID_OPTION_INDEX", "Store item index out of range.", before);
             }
 
             StoreItemSnapshot target;
-            string itemErr;
-            if (!storePrimitives.TryReadStoreItem(p.optionIndex.Value, out target, out itemErr) || target == null)
+            if (!TryBindStoreItem(detail, index, out target))
             {
                 return WorldTriggerResult.Reject(409, "STORE_ITEM_UNREADABLE",
                     "Failed to read store item at optionIndex=" + p.optionIndex.Value + ".", before);
@@ -93,6 +124,21 @@ namespace ChronoArkGameBridge
                 string.IsNullOrEmpty(target.itemKey) || expectedCost < 0)
                 return WorldTriggerResult.Reject(409, "STORE_ITEM_UNREADABLE",
                     "Cannot verify the selected shelf item before purchase.", before);
+            if (target.inventoryFull)
+                return WorldTriggerResult.Reject(409, "INVENTORY_FULL",
+                    "There is no room for one unit of the selected item.", before);
+
+            // Baseline reads can outlive the original binding. Recheck the same
+            // window, button and item even for indistinguishable sealed goods.
+            StoreItemSnapshot current;
+            if (!TryBindStoreItem(detail, index, out current) ||
+                !ReferenceEquals(current.nativeBuyWindow, target.nativeBuyWindow) ||
+                !ReferenceEquals(current.nativeItemButton, target.nativeItemButton) ||
+                !ReferenceEquals(current.nativeItemRef, target.nativeItemRef) ||
+                current.itemKey != target.itemKey || current.unitPrice != expectedCost ||
+                current.stackCount != target.stackCount || current.soldOut || current.inventoryFull)
+                return WorldTriggerResult.Reject(409, "STORE_ITEM_UNREADABLE",
+                    "The selected shelf item or its quote changed before checkout.", before);
 
             try
             {
@@ -190,7 +236,7 @@ namespace ChronoArkGameBridge
 
         private WorldTriggerResult ExecStoreClose(WorldSnapshotDto before)
         {
-            BuyWindow buyUi = WorldStateReader.FindActive<BuyWindow>();
+            BuyWindow buyUi = WorldStateReader.ForegroundWindow<BuyWindow>(UIManager.NowActiveUI);
             if (buyUi != null)
             {
                 buyUi.Delete();
@@ -199,7 +245,7 @@ namespace ChronoArkGameBridge
                     latest => !WindowActive(buyUi),
                     new List<string> { "ui_closed:BuyWindow" });
             }
-            StoreUIMain storeUi = WorldStateReader.FindActive<StoreUIMain>();
+            StoreUIMain storeUi = WorldStateReader.ForegroundWindow<StoreUIMain>(UIManager.NowActiveUI);
             if (storeUi != null)
             {
                 storeUi.Delete();

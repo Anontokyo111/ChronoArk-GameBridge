@@ -13,16 +13,8 @@ namespace ChronoArkGameBridge
             var meta = new RunMetaDto();
             var econ = new EconomyDto();
 
-            try { meta.difficulty = SaveManager.Difficalty; } catch (Exception) { }
-            try { meta.loopNum = SaveManager.LoopNum; } catch (Exception) { }
-            try
-            {
-                if (SaveManager.NowData != null)
-                {
-                    econ.timeMoney = SaveManager.NowData.TimeMoney;
-                }
-            }
-            catch (Exception) { }
+            var manager = SaveManager.savemanager;
+            if (manager != null) ReadSaveMeta(manager._NowData, meta, econ);
 
             try
             {
@@ -48,12 +40,7 @@ namespace ChronoArkGameBridge
                 meta.bossClear = ts.BossClear;
                 meta.gameStarted = ts.GameStarted;
 
-                if (ts.bMist != null)
-                {
-                    meta.bloodMistLevel = ts.bMist.Level;
-                    meta.bloodMistLevel3Option = ts.bMist.Level3_Option;
-                    meta.bloodMistLevel4DoubleBoss = ts.bMist.Level4DoubleBoss;
-                }
+                ReadPublicMist(meta, ts.bMist);
 
                 econ.gold = ts._Gold;
                 econ.soulstones = ts._Soul;
@@ -81,6 +68,26 @@ namespace ChronoArkGameBridge
 
             snap.runMeta = meta;
             snap.economy = econ;
+        }
+
+        internal static void ReadPublicMist(RunMetaDto meta, BloodyMist mist)
+        {
+            if (mist == null) return;
+            meta.bloodMistLevel = mist.Level;
+            // BloodyMist3Option commits 0 or 1. The initial -1 is not a choice.
+            meta.bloodMistLevel3Option = mist.Level >= 3 && (mist.Level3_Option == 0 || mist.Level3_Option == 1)
+                ? (int?)mist.Level3_Option : null;
+            // DoubleBattle sets this flag when the second encounter begins.
+            meta.bloodMistLevel4DoubleBoss = mist.Level >= 4 && mist.Level4DoubleBoss ? (bool?)true : null;
+        }
+
+        internal static void ReadSaveMeta(NewSaveData data, RunMetaDto meta, EconomyDto econ)
+        {
+            if (data == null) return;
+            meta.difficulty = data.GameOptions.Difficulty;
+            // The native getter persists this floor even when called by a snapshot.
+            meta.loopNum = Math.Max(499, data.LoopNum);
+            econ.timeMoney = data.TimeMoney;
         }
 
         // CharStatV4.ManaAlignShow uses PlayData.AP. Its Passive getter clears and
@@ -259,17 +266,44 @@ namespace ChronoArkGameBridge
             dto.index = index;
             if (equip != null)
             {
+                if (!dto.identified)
+                {
+                    // Inventory restrictions can reveal the hidden key. Only a worn slot
+                    // exposes an inability to remove the item.
+                    if (defaultType == "equip")
+                    {
+                        try { dto.equipLocked = EquipmentLock.Read(equip, run); }
+                        catch (Exception) { }
+                    }
+                    return dto;
+                }
                 try { dto.equipable = equip.GetisEquip; dto.equipLocked = EquipmentLock.Read(equip, run); } catch (Exception) { }
             }
             try { dto.usable = item is Item_Skill || consume != null || scroll != null || item.Consume; }
             catch (Exception) { dto.usable = item is Item_Skill || consume != null || scroll != null; }
             if (dto.identified)
             {
-                try { dto.description = Clean(item.GetDescription); } catch (Exception) { }
+                try { dto.description = Clean(StaticItemDescription(item)); } catch (Exception) { }
                 if (equip != null && string.IsNullOrWhiteSpace(dto.description))
                     dto.description = ReadVisibleEquipmentStats(equip);
             }
             return dto;
+        }
+
+        // ItemBase reads this dictionary, but virtual overrides instantiate use scripts
+        // or call DescExtended. Accept only existing strings, never arbitrary ToString.
+        private static readonly System.Reflection.FieldInfo ItemFields = typeof(ItemBase).GetField(
+            "KeyDictionary", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+        internal static string StaticItemDescription(ItemBase item)
+        {
+            var consume = item as Item_Consume;
+            if (consume != null && consume.Data != null) return consume.Data.Description;
+            var active = item as Item_Active;
+            if (active != null && active.Data != null) return active.Data.Description;
+            var fields = ItemFields == null ? null : ItemFields.GetValue(item) as Dictionary<string, object>;
+            object value;
+            return fields != null && fields.TryGetValue("Description", out value) ? value as string : null;
         }
 
         private static bool ReadEquipmentIdentification(Item_Equip equip, TempSaveData run)
@@ -322,33 +356,18 @@ namespace ChronoArkGameBridge
             int? chargeMax,
             Action<string> diagnosticLog)
         {
-            bool identified = false;
-            bool readFailed = false;
+            bool identified;
             try
             {
                 identified = readIsIdentify != null && readIsIdentify();
             }
             catch (Exception ex)
             {
-                identified = false;
-                readFailed = true;
                 if (diagnosticLog != null)
                 {
                     diagnosticLog("IDENTIFICATION_READ_FAILED itemType=" + (itemType ?? "unknown") + " ex=" + ex.GetType().Name);
                 }
-            }
-
-            if (readFailed)
-            {
-                return new WorldItemDto
-                {
-                    key = null,
-                    name = RedactedItemName(itemType),
-                    itemType = itemType,
-                    stackCount = Math.Max(1, stackCount),
-                    identified = false,
-                    identificationStatus = "IDENTIFICATION_READ_FAILED"
-                };
+                return UnreadableItem(itemType, stackCount);
             }
 
             if (!identified)
@@ -380,6 +399,19 @@ namespace ChronoArkGameBridge
                 identificationStatus = "IDENTIFIED",
                 chargeNow = chargeNow,
                 chargeMax = chargeMax
+            };
+        }
+
+        private static WorldItemDto UnreadableItem(string itemType, int stackCount)
+        {
+            return new WorldItemDto
+            {
+                key = null,
+                name = RedactedItemName(itemType),
+                itemType = itemType,
+                stackCount = Math.Max(1, stackCount),
+                identified = false,
+                identificationStatus = "IDENTIFICATION_READ_FAILED"
             };
         }
 

@@ -2,8 +2,6 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.MemoryMappedFiles;
-using System.Text;
-using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -23,9 +21,10 @@ internal sealed class AvatarLayer : IDisposable {
     MemoryMappedFile map;
     MemoryMappedViewAccessor memory;
     Process worker;
+    JsonPipe commands;
     string reported="gemini",selected="auto",running;
     int sequence;
-    DateTime updated;
+    readonly Stopwatch sinceFrame=new Stopwatch();
     readonly string defaultName;
     public string Displayed { get { return Ready?"live2d:"+running:defaultName; } }
     public AvatarLayer(Grid grid, Actor actor,TextBlock title,ContextMenu menu,string name){
@@ -90,9 +89,11 @@ internal sealed class AvatarLayer : IDisposable {
             };
             info.EnvironmentVariables["PYTHONIOENCODING"]="utf-8";
             info.EnvironmentVariables["PYTHONUTF8"]="1";
-            worker=Process.Start(info);
+            var child=worker=Process.Start(info);
             worker.BeginOutputReadLine();worker.BeginErrorReadLine();
-            sequence=0;updated=DateTime.UtcNow;
+            // Capture the child, never a later model's pipe after a switch.
+            commands=new JsonPipe(16,()=>child.StandardInput,true);
+            sequence=0;sinceFrame.Restart();
             Send(fallback.current);
         }catch(Exception){Failed();}
     }
@@ -105,17 +106,11 @@ internal sealed class AvatarLayer : IDisposable {
         if(window!=null)window.Notice("模型未载入，已使用"+defaultName+"。请检查运行库和素材。");
     }
     public void Send(Cue c){
-        if(worker==null)return;
-        try{
-            var line=new JavaScriptSerializer().Serialize(c);
-            worker.StandardInput.WriteLine(System.Text.RegularExpressions.Regex.Replace(
-                line,@"[^\x00-\x7f]",x=>"\\u"+((int)x.Value[0]).ToString("x4")));
-            worker.StandardInput.Flush();
-        }catch(Exception){Failed();}
+        if(commands!=null && !commands.Post(c))Failed();
     }
     public void Tick(){
         if(worker==null)return;
-        if(worker.HasExited || (DateTime.UtcNow-updated).TotalSeconds>12){Failed();return;}
+        if(commands.Failed || worker.HasExited || sinceFrame.Elapsed.TotalSeconds>12){Failed();return;}
         int next=memory.ReadInt32(0);
         if((next&1)!=0 || next==sequence)return;
         memory.ReadArray<byte>(8,frame,0,Size);
@@ -124,15 +119,16 @@ internal sealed class AvatarLayer : IDisposable {
         image.Height=fallback.Height;image.Width=fallback.Height*.75;image.Margin=fallback.Margin;
         image.Visibility=Visibility.Visible;fallback.Visibility=Visibility.Hidden;
         caption.Text="✦  "+labels[Array.IndexOf(roles,running)];
-        sequence=next;updated=DateTime.UtcNow;
+        sequence=next;sinceFrame.Restart();
     }
     public bool Ready {get{return sequence!=0 && worker!=null;}}
     public void Dispose(){
+        if(commands!=null){commands.Stop();commands=null;}
         if(worker!=null){
             var old=worker;worker=null;
-            try{old.StandardInput.Close();}catch(Exception){}
+            // A blocked writer cannot close stdin. Kill independently of that thread.
             System.Threading.ThreadPool.QueueUserWorkItem(_=>{
-                try{if(!old.WaitForExit(3000))old.Kill();}catch(Exception){}finally{old.Dispose();}
+                try{using(old){if(!old.WaitForExit(3000))old.Kill();}}catch(Exception){}
             });
         }
         if(memory!=null){memory.Dispose();memory=null;}

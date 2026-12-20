@@ -24,7 +24,7 @@ def action_payloads(view, command):
     actions = view.get("actions") or {}
     if view["kind"] == "world":
         for action in actions.get("world") or []:
-            if (action.get("commandType") == command and action.get("enabled") is True
+            if (isinstance(action, dict) and action.get("commandType") == command and action.get("enabled") is True
                     and not action.get("blockedReason") and isinstance(action.get("payload"), dict)):
                 yield action["payload"]
         moves = actions.get("moves") or {}
@@ -102,10 +102,18 @@ class RunConditions:
                 and slot.get("slotName") == f"Save{self.allowed_save_slot + 1}")
 
     def guard(self, command, payload, view):
-        if (command == "equip_reconcile_verify" or "operatorReason" in payload
-                or ("mode" in payload and (command != "mode_select" or payload["mode"] not in ("normal", "hope")))):
-            return "OPERATOR_ACTION_FORBIDDEN"
         scene = (view.get("world") or {}).get("sceneMode")
+        if command == "equip_reconcile_verify" or "operatorReason" in payload:
+            return "OPERATOR_ACTION_FORBIDDEN"
+        if "mode" in payload:
+            reward = (view.get("modal") or {}).get("rewardDetail") or {}
+            # The exact enabled payload must also match the advertisement below.
+            abandon = (command == "reward_close" and payload == {"mode": "abandon_remaining"}
+                       and view["kind"] == "world" and scene == "reward"
+                       and reward.get("cancelConfirmOpen") is True and reward.get("confirmOnly") is not True
+                       and type(reward.get("itemCount")) is int and reward["itemCount"] > 0)
+            if not abandon and (command != "mode_select" or payload["mode"] not in ("normal", "hope")):
+                return "OPERATOR_ACTION_FORBIDDEN"
         if command == "save_slot_select":
             panel = (view.get("modal") or {}).get("saveSelect") or {}
             slots = panel.get("slots") or []

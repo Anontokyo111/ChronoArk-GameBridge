@@ -14,6 +14,15 @@ namespace ChronoArkGameBridge
             Func<DecisionSnapshotDto> readBattle, BattleEntityRegistry registry, BattleEntityRegistry worldOptions = null,
             Func<WorldSnapshotDto> rereadWorld = null, bool actionInFlight = false)
         {
+            try { return InspectCore(q, world, readBattle, registry, worldOptions, rereadWorld, actionInFlight); }
+            catch (MissingReferenceException) { return Unavailable(); }
+            catch (NullReferenceException) { return Unavailable(); }
+        }
+
+        private static object InspectCore(NameValueCollection q, WorldSnapshotDto world,
+            Func<DecisionSnapshotDto> readBattle, BattleEntityRegistry registry, BattleEntityRegistry worldOptions = null,
+            Func<WorldSnapshotDto> rereadWorld = null, bool actionInFlight = false)
+        {
             if (q == null || world == null || string.IsNullOrWhiteSpace(world.sessionId) ||
                 q["sessionId"] != world.sessionId || !WorldStateReader.IsValidStateHash(q["stateHash"]))
                 return Unavailable();
@@ -120,8 +129,17 @@ namespace ChronoArkGameBridge
         {
             // Explicit previews use the native hover. Passive inspection only reads an existing panel.
             if (!SkillPreviewSafety.SafeToRender(skill)) return UnsafePreview();
+            var definition = skill.MySkill;
+            var label = button.Name;
+            var anchor = button.TooltipTr;
+            Func<bool> bound = () => SameDefinition(skill, definition) && button != null &&
+                ReferenceEquals(button, VisibleSkillButton(skill)) && label != null && ReferenceEquals(button.Name, label) &&
+                ReferenceEquals(anchor, button.TooltipTr) && (ReferenceEquals(anchor, null) ||
+                    (anchor != null && anchor.gameObject.activeInHierarchy));
             button.OnPointerEnter();
+            if (!bound()) return Unavailable();
             var updated = rereadWorld();
+            if (!bound()) return Unavailable();
             if (updated == null || updated.stateHash != world.stateHash || updated.sessionId != world.sessionId ||
                 (option != null && !SameWorldOption(world.selectSkill, updated.selectSkill, option)))
                 return new ErrorResponseDto
@@ -130,7 +148,9 @@ namespace ChronoArkGameBridge
                     message = "The world observation changed during preview. Refresh before choosing."
                 };
             var native = MatchingSkillPanel(skill);
-            return native != null ? ReadPanel(name, native) : Unavailable();
+            if (native == null) return Unavailable();
+            var result = ReadPanel(name, native);
+            return bound() ? result : Unavailable();
         }
 
         internal static bool SameWorldOption(ModalSelectionDto before, ModalSelectionDto after, ModalOptionDto option)
@@ -144,17 +164,49 @@ namespace ChronoArkGameBridge
                 ReferenceEquals(current.worldLearner, option.worldLearner) && ReferenceEquals(current.worldSkill, option.worldSkill);
         }
 
+        internal static bool Rendered(float alpha, float inheritedAlpha, bool culled)
+        {
+            return alpha > 0f && inheritedAlpha > 0f && !culled;
+        }
+
+        private static bool VisibleGraphic(UnityEngine.UI.Graphic graphic)
+        {
+            if (graphic == null || !graphic.isActiveAndEnabled) return false;
+            var renderer = graphic.canvasRenderer;
+            return renderer != null && Rendered(graphic.color.a, renderer.GetInheritedAlpha(), renderer.cull);
+        }
+
+        internal static bool SameBuffDefinition(GameDataEditor.GDEBuffData data, GameDataEditor.GDEBuffData buff)
+        {
+            if (data == null || buff == null || data.Hide || data.ClassName != buff.ClassName) return false;
+            return ReferenceEquals(data, buff);
+        }
+
+        private static bool VisibleIcon(BuffObject icon, Buff buff)
+        {
+            return icon != null && icon.isActiveAndEnabled && !icon.fieldobject && icon.SkillEx == null &&
+                ReferenceEquals(icon.MyBuff, buff) && VisibleGraphic(icon.Icon);
+        }
+
         private static object BuffText(Buff buff, string actorId, string name, bool requireNative = false)
         {
+            if (!GameStateReader.StatusVisible(buff) || buff.DestroyBuff) return Unavailable();
+            var definition = buff.BuffData;
             // The game keeps the originating icon in TooltipParant after reparenting the panel to its canvas.
             var panel = ToolTipWindow.ToolTip;
             var owner = ToolTipWindow.TooltipParant;
             var icon = owner != null ? owner.GetComponent<BuffObject>() : null;
             var tip = panel != null ? panel.GetComponent<BuffTooltip>() : null;
-            bool open = icon != null && icon.isActiveAndEnabled && ReferenceEquals(icon.MyBuff, buff) &&
+            bool open = VisibleIcon(icon, buff) &&
                 tip != null && tip.isActiveAndEnabled &&
-                tip.Desc != null && tip.Desc.isActiveAndEnabled;
+                VisibleGraphic(tip.Desc);
             if (requireNative && !open) return Unavailable();
+            var description = open ? tip.Desc : null;
+            var visibleIcon = open ? icon : buff.BuffIconScript;
+            if (!VisibleIcon(visibleIcon, buff))
+                visibleIcon = UnityEngine.Object.FindObjectsOfType<BuffObject>().FirstOrDefault(candidate => VisibleIcon(candidate, buff));
+            if (visibleIcon == null) return Unavailable();
+            var image = visibleIcon.Icon;
             int? durationTurns = null;
             bool? infiniteDuration = null;
             if (open && tip.Time != null && tip.Time.activeInHierarchy)
@@ -166,14 +218,19 @@ namespace ChronoArkGameBridge
                 else
                 {
                     int turns;
-                    string rendered = tip.TimeNum != null && tip.TimeNum.isActiveAndEnabled ? tip.TimeNum.text :
-                        tip.TimeNum2 != null && tip.TimeNum2.isActiveAndEnabled ? tip.TimeNum2.text : null;
+                    string rendered = VisibleGraphic(tip.TimeNum) ? tip.TimeNum.text :
+                        VisibleGraphic(tip.TimeNum2) ? tip.TimeNum2.text : null;
                     if (int.TryParse(rendered, out turns) && turns >= 0) durationTurns = turns;
                 }
             }
             var visible = GameStateReader.ReadVisibleStatus(buff);
             if (visible == null) return Unavailable();
             string text = Plain(open ? tip.Desc.text : buff.BuffData.Description);
+            if (!VisibleIcon(visibleIcon, buff) || image == null || !ReferenceEquals(image, visibleIcon.Icon) ||
+                !GameStateReader.StatusVisible(buff) || buff.DestroyBuff || !SameBuffDefinition(buff.BuffData, definition) ||
+                (open && (tip == null || !tip.isActiveAndEnabled || !ReferenceEquals(description, tip.Desc) || !VisibleGraphic(description) ||
+                    panel == null || panel != ToolTipWindow.ToolTip ||
+                    owner == null || owner != ToolTipWindow.TooltipParant))) return Unavailable();
             if (!open) text = PassiveBody(text);
             return new { scope = "buff", name, actorId, stacks = visible.stacks, category = visible.category,
                 source = open ? "native_buff_body" : "base_description",
@@ -191,26 +248,31 @@ namespace ChronoArkGameBridge
 
         internal static bool HasTemplate(string text)
         {
-            return text != null && Regex.IsMatch(text, @"(?<![A-Za-z0-9_])&[A-Za-z][A-Za-z0-9_]*(?![A-Za-z0-9_;=])");
+            // S_Leryn_7 and B_SilverStein_T_2 also use suffix tokens.
+            return text != null && Regex.IsMatch(text, @"(?<![A-Za-z0-9_])(?:&[A-Za-z][A-Za-z0-9_]*|[ab]&)(?![A-Za-z0-9_;=])");
         }
 
         private static object PreviewBuff(Buff buff, string actorId, string name, GameStateSnapshot before,
             Func<DecisionSnapshotDto> readBattle)
         {
-            // A caution tooltip consumes the game's one-time caution flag during rendering.
-            if (buff.CautionView) return BuffPreviewUnavailable("Native preview could consume a one-time notice.");
+            if (!SkillPreviewSafety.SafeLiveBuff(buff, Time.frameCount))
+                return BuffPreviewUnavailable("Native preview could change the status, its items or a one-time notice.");
             // Buff.Set owns the status icon. SkillButton.Update can copy the same
             // MyBuff onto several cards. Prefer the original only if it passes the
             // same visibility and instance checks as every other candidate.
             var matched = SelectBuffIcon(buff.BuffIconScript, UnityEngine.Object.FindObjectsOfType<BuffObject>()
-                .Where(icon => icon != null && icon.isActiveAndEnabled && !icon.fieldobject && icon.SkillEx == null &&
-                    ReferenceEquals(icon.MyBuff, buff) && icon.Icon != null && icon.Icon.isActiveAndEnabled &&
-                    icon.Icon.raycastTarget && icon.Icon.color.a > 0f && !icon.Icon.canvasRenderer.cull &&
-                    icon.Icon.canvasRenderer.GetInheritedAlpha() > 0f));
+                .Where(icon => VisibleIcon(icon, buff) && icon.Icon.raycastTarget));
             if (matched == null) return BuffPreviewUnavailable("No unambiguous visible icon matches the status.");
 
+            var definition = buff.BuffData;
+            var image = matched.Icon;
+            Func<bool> bound = () => GameStateReader.StatusVisible(buff) && !buff.DestroyBuff &&
+                SameBuffDefinition(buff.BuffData, definition) && VisibleIcon(matched, buff) &&
+                image != null && ReferenceEquals(image, matched.Icon) && image.raycastTarget;
             matched.OnPointerEnter();
+            if (!bound()) return Unavailable();
             var latest = readBattle();
+            if (!bound()) return Unavailable();
             if (latest == null || latest.state == null || latest.state.sessionId != before.sessionId ||
                 latest.state.battleId != before.battleId || latest.state.stateHash != before.stateHash)
                 return new ErrorResponseDto
@@ -404,19 +466,53 @@ namespace ChronoArkGameBridge
                 return Unavailable();
             if (ReferenceEquals(freezeOption, null) ? !SkillPreviewSafety.SafeToRender(skill) :
                 !SkillPreviewSafety.SafeFreezeOption(skill, freezeOption, caster)) return UnsafePreview();
+            var definition = skill.MySkill;
+            var source = mode == 1 ? VisibleSkillButton(skill) : null;
+            var label = source != null ? source.Name : null;
+            var ally = actor as BattleAlly;
+            var fixedButton = mode == 0 && ally != null ? ally.MyBasicSkill : null;
+            var master = skill.Master;
+            Func<bool> bound = () => SameDefinition(skill, definition) && anchor != null &&
+                anchor.gameObject.activeInHierarchy && actor != null && actor.isActiveAndEnabled &&
+                master != null && ReferenceEquals(master, skill.Master) &&
+                (mode == 0 ? fixedButton != null && fixedButton.isActiveAndEnabled && ally.MyBasicSkill == fixedButton &&
+                    fixedButton.tooltiptrnas == anchor && ReferenceEquals(fixedButton.buttonData, skill) :
+                    source != null && ReferenceEquals(source, VisibleSkillButton(skill)) &&
+                    label != null && ReferenceEquals(label, source.Name) &&
+                    (source.transform == anchor || source.TooltipTr == anchor));
+            if (!bound()) return Unavailable();
+            var fallback = BoundSkillFallback(skill, name, actor, hand, Time.frameCount);
+            if (fallback != null) return fallback;
             ToolTipWindow.SkillToolTip(anchor, skill, actor, 0, mode, true, false, false);
-            if (!stillBound())
+            if (!bound()) return Unavailable();
+            bool current = stillBound();
+            if (!bound()) return Unavailable();
+            if (!current)
                 return new ErrorResponseDto { errorCode = "TOOLTIP_STATE_CHANGED",
                     message = "The battle selection changed during preview. Refresh before choosing." };
             var tip = MatchingSkillPanel(skill);
-            return tip != null && anchor != null && ToolTipWindow.TooltipParant == anchor.gameObject ? ReadPanel(name, tip, hand) : Unavailable();
+            if (tip == null || ToolTipWindow.TooltipParant != anchor.gameObject) return Unavailable();
+            var result = ReadPanel(name, tip, hand);
+            return bound() && ToolTipWindow.TooltipParant == anchor.gameObject ? result : Unavailable();
+        }
+
+        internal static object BoundSkillFallback(Skill skill, string name, BattleChar actor, HandCardDto hand, int frame)
+        {
+            if (SkillPreviewSafety.FreshSkillStats(actor.Info, skill.Master.Info, frame)) return null;
+            return PassiveSkill(skill, name, hand, "NATIVE_PREVIEW_REQUIRES_FRESH_STATS");
+        }
+
+        internal static bool SameDefinition(Skill skill, GameDataEditor.GDESkillData definition)
+        {
+            return skill != null && definition != null && ReferenceEquals(skill.MySkill, definition);
         }
 
         internal static SkillButton VisibleSkillButton(Skill skill)
         {
+            if (skill == null || skill.MySkill == null) return null;
             SkillButton button = skill.MyButton;
             if (button == null || !button.isActiveAndEnabled || !ReferenceEquals(button.Myskill, skill) ||
-                button.Name == null || !button.Name.isActiveAndEnabled) return null;
+                !VisibleGraphic(button.Name)) return null;
             string visibleName = Plain(button.Name.text);
             string definitionName = Plain(skill.MySkill.Name);
             if (string.IsNullOrEmpty(definitionName) || string.IsNullOrEmpty(visibleName) ||
@@ -453,12 +549,12 @@ namespace ChronoArkGameBridge
         {
             if (ext == null || ExtensionBody == null ||
                 (ext.Data != null && !string.IsNullOrEmpty(ext.Data.IsIcon_Path))) return null;
-            var method = ext.GetType().GetMethod("ExtendedDes", Type.EmptyTypes);
-            if (method == null) return null;
             var type = ext.GetType();
-            if (method.DeclaringType != typeof(Skill_Extended) &&
-                (type.Assembly != typeof(Skill_Extended).Assembly ||
-                 !LocalBuffInitializers.HasStatTemplate(type.Module.ModuleVersionId, type.FullName))) return null;
+            if (type.Assembly != typeof(Skill_Extended).Assembly ||
+                !LocalBuffInitializers.IsReviewedModule(type.Module.ModuleVersionId)) return null;
+            var method = type.GetMethod("ExtendedDes", Type.EmptyTypes);
+            if (method == null || (method.DeclaringType != typeof(Skill_Extended) &&
+                !LocalBuffInitializers.HasStatTemplate(type.Module.ModuleVersionId, type.FullName))) return null;
             return PassiveBody(Plain(ExtensionBody.GetValue(ext) as string));
         }
 
@@ -469,10 +565,38 @@ namespace ChronoArkGameBridge
             return Regex.Replace(text, @"<Hard>.*?(?:</Hard>|\z)", "", RegexOptions.Singleline).Trim();
         }
 
-        private static object PassiveSkill(Skill skill, string name, HandCardDto hand)
+        // SkillToolTip.Input applies DescExtended to the main body before appending
+        // ExtendedDes. In both reviewed builds these exact overrides only replace
+        // &a with a literal or an integer on this extension. Never dispatch them.
+        internal static string PassiveDescription(Guid module, Skill skill, string text)
+        {
+            if (string.IsNullOrEmpty(text) || !text.Contains("&a") ||
+                !SkillPreviewSafety.ReviewedDefinition(module, skill) || skill.AllExtendeds.Count != 1) return text;
+            var ext = skill.AllExtendeds[0];
+            if (ext == null || !ReferenceEquals(ext.MySkill, skill) ||
+                (ext.Data != null && !string.IsNullOrEmpty(ext.Data.IsIcon_Path))) return text;
+
+            var type = ext.GetType();
+            string value;
+            if (type == typeof(Extended_Priest_5)) value = "20%";
+            else if (type == typeof(S_ShadowPriest_3)) value = "8";
+            else if (type == typeof(Extended_Prime_S_0) || type == typeof(Extended_Prime_S_2))
+                value = ext.SkillBasePlus.Target_BaseDMG.ToString();
+            else if (type == typeof(S_Prime_11)) value = ((S_Prime_11)ext).LeftNum.ToString();
+            else if (type == typeof(SkillExtended_ShadowPriest_Thurible)) value = ((SkillExtended_ShadowPriest_Thurible)ext).HealNum.ToString();
+            else if (type == typeof(S_S4_King_P2Start_1)) value = ((S_S4_King_P2Start_1)ext).Per.ToString();
+            else if (type == typeof(S_LBossFirst_LucySwordremove)) value = ((S_LBossFirst_LucySwordremove)ext).Num.ToString();
+            else if (type == typeof(S_ProgramMaster_0_1)) value = ((S_ProgramMaster_0_1)ext).Damage.ToString();
+            else if (type == typeof(Extended_S2_MainBoss_1_Lucy_0)) value = ((Extended_S2_MainBoss_1_Lucy_0)ext).Num.ToString();
+            else if (type == typeof(S_Gunman_0_1)) value = ((S_Gunman_0_1)ext).Damage.ToString();
+            else return text;
+            return Regex.Replace(text, @"(?<![A-Za-z0-9_])&a(?![A-Za-z0-9_;=])", value);
+        }
+
+        private static object PassiveSkill(Skill skill, string name, HandCardDto hand, string fallbackHint = null)
         {
             var text = Plain(skill.MySkill.Description);
-            text = PassiveBody(text);
+            text = PassiveDescription(typeof(Skill).Module.ModuleVersionId, skill, PassiveBody(text));
             var lines = new List<string>();
             if (skill.AllExtendeds != null)
                 foreach (var ext in skill.AllExtendeds)
@@ -505,19 +629,17 @@ namespace ChronoArkGameBridge
             }
             if (!string.IsNullOrWhiteSpace(text))
             {
-                if (lines.Count == 0) return DescribeSkill(name, text, null, hand);
+                if (lines.Count == 0) return DescribeSkill(name, text, null, hand, fallbackHint);
                 lines.Insert(0, text);
             }
-            return EffectSummary(name, lines, hand);
+            return EffectSummary(name, lines, hand, fallbackHint);
         }
 
-        private static void AddStatus(Skill skill, List<string> lines, bool self, GameDataEditor.GDEBuffData buff)
+        internal static void AddStatus(Skill skill, List<string> lines, bool self, GameDataEditor.GDEBuffData buff)
         {
             if (buff == null || buff.Hide || string.IsNullOrEmpty(buff.Key)) return;
-            var data = new GameDataEditor.GDEBuffData(buff.Key);
-            if (data.Hide || data.ClassName != buff.ClassName) return;
-            var description = PassiveBody(Plain(data.Description));
-            AddStatusLine(lines, self, Plain(data.Name), PassiveStatusText.Format(description, data.ClassName, skill));
+            var description = PassiveBody(Plain(buff.Description));
+            AddStatusLine(lines, self, Plain(buff.Name), PassiveStatusText.Format(description, buff.ClassName, skill));
         }
 
         internal static void AddStatusLine(List<string> lines, bool self, string title, string description)
@@ -528,7 +650,7 @@ namespace ChronoArkGameBridge
             if (!lines.Contains(line)) lines.Add(line);
         }
 
-        internal static object EffectSummary(string name, List<string> lines, HandCardDto hand)
+        internal static object EffectSummary(string name, List<string> lines, HandCardDto hand, string fallbackHint = null)
         {
             if (hand != null && hand.masked) return Unavailable();
             var copy = hand != null ? hand.Clone() : null;
@@ -540,8 +662,9 @@ namespace ChronoArkGameBridge
                 if (lines.Count > 0 && source == "unavailable") source = "hand_preview";
             }
             string text = lines.Count > 0 ? string.Join("\n", lines) : null;
-            if (copy == null) return new { name, source, text, lines, partial = true, nativeViewHint = NativeBuffHint(text) };
-            return new { name, source, text, lines, partial = true, nativeViewHint = NativeBuffHint(text),
+            var nativeViewHint = fallbackHint ?? NativeBuffHint(text);
+            if (copy == null) return new { name, source, text, lines, partial = true, nativeViewHint };
+            return new { name, source, text, lines, partial = true, nativeViewHint,
                 copy.instanceId, copy.keywords, copy.icons };
         }
 
@@ -554,36 +677,55 @@ namespace ChronoArkGameBridge
 
         private static object ReadPanel(string name, SkillToolTip tip, HandCardDto hand = null)
         {
+            if (tip == null || !tip.isActiveAndEnabled || tip.Desc == null) return Unavailable();
+            var skill = tip.Values.SkillData;
+            if (skill == null || skill.MySkill == null) return Unavailable();
+            var definition = skill.MySkill;
+            var description = tip.Desc;
             var lines = new List<string>();
             foreach (var graphic in tip.GetComponentsInChildren<UnityEngine.UI.Graphic>(false))
             {
-                if (!graphic.isActiveAndEnabled) continue;
+                if (graphic == null) return Unavailable();
+                if (!VisibleGraphic(graphic)) continue;
                 var tmp = graphic as TMP_Text;
                 var legacy = graphic as UnityEngine.UI.Text;
                 string line = Plain(tmp != null ? tmp.text : legacy != null ? legacy.text : null);
                 if (!string.IsNullOrEmpty(line)) lines.Add(line);
             }
-            var main = tip.Desc != null && tip.Desc.isActiveAndEnabled ? Plain(tip.Desc.text) : null;
-            var text = PanelBody(main, tip.GetComponentsInChildren<BuffTooltip>(false)
-                .Where(b => b.isActiveAndEnabled && b.Desc != null && b.Desc.isActiveAndEnabled)
-                .Select(b => Plain(b.Desc.text)));
+            var main = VisibleGraphic(description) ? Plain(description.text) : null;
+            if (tip == null || !tip.isActiveAndEnabled) return Unavailable();
+            var statuses = new List<string>();
+            foreach (var status in tip.GetComponentsInChildren<BuffTooltip>(false))
+            {
+                if (status == null) return Unavailable();
+                if (!status.isActiveAndEnabled) continue;
+                var body = status.Desc;
+                if (body == null) return Unavailable();
+                if (!VisibleGraphic(body)) continue;
+                statuses.Add(Plain(body.text));
+                if (status == null || !status.isActiveAndEnabled || !ReferenceEquals(body, status.Desc) ||
+                    !VisibleGraphic(body)) return Unavailable();
+            }
+            var text = PanelBody(main, statuses);
+            if (!SameDefinition(skill, definition) || tip == null || !ReferenceEquals(tip, MatchingSkillPanel(skill)) ||
+                description == null || !ReferenceEquals(description, tip.Desc)) return Unavailable();
             return DescribeSkill(name, text, lines, hand);
         }
 
-        internal static object DescribeSkill(string name, string text, List<string> lines, HandCardDto hand)
+        internal static object DescribeSkill(string name, string text, List<string> lines, HandCardDto hand, string fallbackHint = null)
         {
             bool partial = HasTemplate(text) || (lines != null && lines.Any(HasTemplate));
             var source = lines == null ? "base_description" : "native_skill_tooltip";
             if (hand == null)
             {
-                if (lines == null) return new { name, source, partial, text, nativeViewHint = NativeBuffHint(text) };
+                if (lines == null) return new { name, source, partial, text, nativeViewHint = fallbackHint ?? NativeBuffHint(text) };
                 return new { name, source, partial, text, lines };
             }
             if (hand.masked) return Unavailable();
             // Badges are separate hover surfaces, not lines from the main panel.
             var copy = hand.Clone();
             if (lines == null) return new { name, source, partial, text, lines, copy.instanceId, copy.keywords, copy.icons,
-                nativeViewHint = NativeBuffHint(text) };
+                nativeViewHint = fallbackHint ?? NativeBuffHint(text) };
             return new { name, source, partial, text, lines, copy.instanceId, copy.keywords, copy.icons };
         }
 

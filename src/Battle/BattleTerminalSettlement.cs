@@ -38,28 +38,38 @@ namespace ChronoArkGameBridge
         {
             internal BattleSystem battle;
             internal Skill skill, handTarget;
-            internal BattleChar anchor;
+            internal BattleChar anchor, caster;
+            internal TargetResolution pendingTargets;
             internal string targetType;
             internal SaveBinding save;
             internal CommandRequest request;
             internal GameStateSnapshot before;
             internal BattleEntityRegistry registry;
             internal int generation;
-            internal string fingerprint, accepted;
+            internal string commandId, fingerprint, accepted;
             internal long trigger;
             internal int candidate;
-            internal bool won;
+            internal bool won, phoenixRefused;
             internal object coroutine;
             internal IEnumerator queuedForce;
             internal BattleTerminalDto terminal;
             internal long publishedAt;
             internal ScriptedVictory scripted;
+            internal StageBossVictory stageBoss;
             internal FinalDuel duel;
         }
         private static Lease active;
         private static Lease lastCommitted;
         [ThreadStatic] private static bool invoking;
         [ThreadStatic] private static object executingForce;
+        private struct AllyUseScope
+        {
+            internal TargetResolution targets;
+            internal Lease owner;
+            internal bool enteredAfter;
+        }
+        [ThreadStatic] private static AllyUseScope useScope;
+        private static TargetResolution allyUse { get { return useScope.targets; } }
         internal static T Invoke<T>(Func<T> trigger)
         {
             invoking = true;
@@ -115,6 +125,8 @@ namespace ChronoArkGameBridge
                 observe(battle.GetMethod("DelayInput", Methods), "QueuedForce", "postfix");
                 observe(battle.GetMethod("EnemyTurn", Methods), "EnemyTurn", "prefix");
                 RegisterSkillObservers(observe);
+                observe(typeof(P_Phoenix).GetMethod("PhoenixPassiveDontAct", Methods, null,
+                    new[] { typeof(Skill) }, null), "PhoenixDecision", "postfix");
                 observe(battle.GetMethod("StepStartEndBattle", Methods), "Candidate", "prefix");
                 foreach (var pair in new[] { new[] { "LoseBattle", "<LoseBattle>d__224" },
                     new[] { "Co_CanDefeatBattleEnd", "<Co_CanDefeatBattleEnd>d__260" } })
@@ -147,6 +159,14 @@ namespace ChronoArkGameBridge
 
         internal static void RegisterSkillObservers(Action<MethodInfo,string,string> observe)
         {
+            observe(typeof(BattleSystem).GetMethod("SkillTargetReturn", Methods, null,
+                new[] { typeof(Skill), typeof(BattleChar), typeof(BattleChar) }, null), "ResolvedTargets", "postfix");
+            var ally = typeof(BattleAlly).GetMethod("UseSkill", Methods, null,
+                new[] { typeof(Skill), typeof(List<BattleChar>) }, null);
+            observe(ally, "EnterAllyUse", "prefix");
+            observe(ally, "LeaveAllyUse", "finalizer");
+            observe(typeof(BattleAlly).GetMethod("UseSkillAfter", Methods, null,
+                new[] { typeof(Skill) }, null), "FinishTargetSelection", "prefix");
             observe(typeof(BattleChar).GetMethod("SkillUseEffect", Methods), "UsedSkill", "prefix");
             // SkillTargetAdd(Skill), including Misc cards, runs this overload through SelfEffect.
             observe(typeof(BattleAlly).GetMethod("UseSkill", Methods, null,
@@ -187,10 +207,22 @@ namespace ChronoArkGameBridge
                 var save = SaveBinding.Capture();
                 if (save == null || before == null || !before.turn.HasValue || string.IsNullOrEmpty(before.sessionId) ||
                     string.IsNullOrEmpty(before.battleId) || !ReferenceEquals(battle, BattleSystem.instance)) return;
-                active = new Lease { request = request, before = before, battle = battle, registry = registry,
+                active = new Lease { request = request, commandId = request.commandId, before = before, battle = battle, registry = registry,
                     generation = registry.Generation, save = save, fingerprint = BridgeProtocol.ComputeRequestFingerprint(request),
+                    stageBoss = StageBossVictory.Bind(request.commandType, before, battle, save),
                     scripted = ScriptedVictory.Bind(before, battle) };
             }
+        }
+
+        internal static bool RequiresRefusalObserver(BattleChar caster)
+        {
+            return caster != null && caster.Info != null && caster.Info.KeyData == GDEItemKeys.Character_Phoenix;
+        }
+
+        internal static bool CanObserveRefusal(BattleChar caster, CommandRequest request)
+        {
+            if (!RequiresRefusalObserver(caster)) return true;
+            lock (gate) return installed && Bound(active) && ReferenceEquals(active.request, request);
         }
 
         internal static bool UsesScriptedVictory(string queue)
@@ -436,12 +468,66 @@ namespace ChronoArkGameBridge
             }
         }
 
+        // ClearBattle starts the field coroutine before the battle singleton goes away.
+        // Capture both witnesses here, even if no command poll sees the ended battle.
+        private sealed class StageBossVictory
+        {
+            private FieldSystem field;
+            private StageSystem stage;
+            private GDEStageData stageData;
+            private string stageKey, sessionId, battleId, witness;
+
+            internal static StageBossVictory Bind(string command, GameStateSnapshot before, BattleSystem battle, SaveBinding save)
+            {
+                if ((command != "wait_turn" && command != "play_card" && command != "use_fixed_ability") ||
+                    !before.inBattle || before.battleEnded || battle == null || !battle.BossBattle ||
+                    save.run.BossClear || UsesScriptedVictory(before.victoryQueue)) return null;
+                var stage = StageSystem.instance;
+                var field = FieldSystem.instance;
+                if (field == null || stage == null || stage.StageData == null || string.IsNullOrEmpty(stage.StageData.Key))
+                    return null;
+                return new StageBossVictory { field = field, stage = stage, stageData = stage.StageData,
+                    stageKey = stage.StageData.Key, sessionId = before.sessionId, battleId = before.battleId };
+            }
+
+            private bool SameStage(Lease lease)
+            {
+                return lease.before.sessionId == sessionId && lease.before.battleId == battleId &&
+                    field != null && ReferenceEquals(field, FieldSystem.instance) &&
+                    stage != null && ReferenceEquals(stage, StageSystem.instance) &&
+                    ReferenceEquals(stageData, stage.StageData) && stageData.Key == stageKey && lease.save.run.BossClear;
+            }
+
+            internal void ObserveEnd(Lease lease, bool defeat)
+            {
+                witness = !defeat && lease.won && lease.candidate == 0 && !lease.phoenixRefused &&
+                    lease.accepted == RequiredActionWitness(lease.request.commandType) && Bound(lease) && SameStage(lease)
+                    ? lease.accepted : null;
+            }
+
+            internal ScriptedBattleProgress Read(Lease lease, CommandRequest request, GameStateSnapshot after)
+            {
+                // GameStateReader publishes "field" only in the active Field scene on a cleared ordinary stage.
+                if (witness == null || !ReferenceEquals(request, lease.request) || string.IsNullOrEmpty(lease.commandId) ||
+                    witness != RequiredActionWitness(request.commandType) || lease.candidate != 0 || !lease.won ||
+                    lease.terminal != null || lease.phoenixRefused || !ReferenceEquals(BattleSystem.instance, null) ||
+                    lease.generation != lease.registry.Generation || !lease.save.Matches() || !SameStage(lease) ||
+                    field.BattleAfterDelegate != null || !SameEncounterLater(lease.before, after) ||
+                    after.inBattle || !after.battleEnded || after.stageBossVictoryPending ||
+                    after.victoryRewardReady == true || after.waveRewardReady == true || after.battleTerminal != null)
+                    return null;
+                return new ScriptedBattleProgress { ActionWitness = witness, NativeVictory = true };
+            }
+        }
+
         private static void ScriptedBattleEnd(BattleSystem __instance, bool __1)
         {
             lock (gate)
             {
-                var scripted = active != null ? active.scripted : null;
-                if (scripted == null || !ReferenceEquals(__instance, active.battle) || active.candidate < 0) return;
+                if (active == null || !ReferenceEquals(__instance, active.battle) || active.candidate < 0) return;
+                if (active.stageBoss != null) active.stageBoss.ObserveEnd(active, __1);
+                var scripted = active.scripted;
+                if (scripted == null) return;
                 bool programMaster = EndgameTrueEndingActions.IsProgramMasterQueue(active.before.victoryQueue);
                 if (programMaster ? !__1 && active.candidate == 0 && active.won && Bound(active) :
                     scripted.NativeHandoff != null && CalledFrom(scripted.NativeHandoff.GetType(), "MoveNext"))
@@ -453,6 +539,8 @@ namespace ChronoArkGameBridge
         {
             internal WorldActionExecutor.CustomSettleDecision Scene;
             internal string ActionWitness;
+            internal bool NativeVictory, PhoenixRefused;
+            internal bool ProgramMasterFieldHandoff;
             internal bool AzarFinalAttack;
         }
 
@@ -460,19 +548,25 @@ namespace ChronoArkGameBridge
             GameStateSnapshot before, DecisionSnapshotDto after)
         {
             if ((request.commandType != "play_card" && request.commandType != "use_fixed_ability" &&
-                request.commandType != "end_turn" && !TracksScriptedHandoff(before.victoryQueue)) || after == null || after.state == null) return null;
+                request.commandType != "end_turn" && request.commandType != "wait_turn" && !TracksScriptedHandoff(before.victoryQueue)) || after == null || after.state == null) return null;
             lock (gate)
             {
                 var l = active;
-                if (l == null || !ReferenceEquals(l.before, before) || l.request.commandId != request.commandId ||
+                if (l == null || !ReferenceEquals(l.before, before) || l.commandId != request.commandId ||
                     l.fingerprint != BridgeProtocol.ComputeRequestFingerprint(request) || l.candidate < 0) return null;
 
+                if (after.state.stageBossVictorySurface == "field" && !UsesScriptedVictory(before.victoryQueue))
+                    return l.stageBoss != null ? l.stageBoss.Read(l, request, after.state) : null;
+
+                if (l.phoenixRefused && Bound(l))
+                    return new ScriptedBattleProgress { PhoenixRefused = true };
                 bool programMaster = EndgameTrueEndingActions.IsProgramMasterQueue(before.victoryQueue);
                 bool actionBound = (request.commandType == "play_card" || request.commandType == "use_fixed_ability")
                     && l.accepted == "BOUND_SKILL_USED" ||
-                    request.commandType == "end_turn" && l.accepted == "TURN_END_ENTERED_ENEMY_TURN";
+                    request.commandType == "end_turn" && l.accepted == "TURN_END_ENTERED_ENEMY_TURN" ||
+                    request.commandType == "wait_turn" && l.accepted == "WAIT_TURN_USED";
                 var action = actionBound && l.candidate == 0 && Bound(l)
-                    ? new ScriptedBattleProgress { ActionWitness = l.accepted } : null;
+                    ? new ScriptedBattleProgress { ActionWitness = l.accepted, NativeVictory = l.won } : null;
                 if (action != null && before.victoryQueue == EndgameTrueEndingActions.AzarQueue &&
                     request.commandType == "play_card" && l.skill != null && l.skill.MySkill != null)
                     action.AzarFinalAttack = l.skill.MySkill.KeyID == GDEItemKeys.Skill_S_LBossFirst_Phase3_LastAttack;
@@ -531,6 +625,7 @@ namespace ChronoArkGameBridge
                 if (request.commandType == "use_battle_item" && witness == "BOUND_SKILL_USED" && ItemSpent(l))
                     witness = "BOUND_ITEM_CONSUMED";
                 return new ScriptedBattleProgress { Scene = scene,
+                    NativeVictory = l.won || scripted.NativeHandoff != null,
                     ActionWitness = witness == RequiredActionWitness(request.commandType) ? witness : null };
             }
         }
@@ -574,7 +669,8 @@ namespace ChronoArkGameBridge
             {
                 Scene = EndgameFrameBinding.Verified("PROGRAM_MASTER_BATTLE_VICTORY",
                     "The bound Program Master battle reached its victory handoff."),
-                ActionWitness = witness == RequiredActionWitness(command) ? witness : null
+                ProgramMasterFieldHandoff = fieldHandoff,
+                NativeVictory = nativeWin, ActionWitness = witness == RequiredActionWitness(command) ? witness : null
             };
         }
 
@@ -584,6 +680,8 @@ namespace ChronoArkGameBridge
             {
                 if (active == null) return;
                 active.skill = skill;
+                active.caster = skill != null ? skill.Master : null;
+                active.pendingTargets = null;
                 active.anchor = anchor;
                 active.handTarget = handTarget;
                 active.targetType = targetType;
@@ -643,19 +741,136 @@ namespace ChronoArkGameBridge
         }
 
         private static void LeaveForce(object __state) { executingForce = __state; }
+        // WaitAct calls EnemyTurn(false) after charging the team and before starting the coroutine.
+        internal static bool WaitCommitted(GameStateSnapshot before, int turn, int wait, int used, int ap)
+        {
+            var counters = before.turnActions;
+            if (before.turn != turn || counters == null || used != counters.turnUseWaitNum + 1) return false;
+            return counters.waitCount > 0 ? wait == counters.waitCount - 1 :
+                wait == counters.waitCount && before.mana != null && before.mana.current >= 1 &&
+                ap == before.mana.current - 1;
+        }
+
+        private static void PhoenixDecision(P_Phoenix __instance, Skill __0, bool __result)
+        {
+            // UseSkillAfter has already charged costs. Never invoke the native random check again.
+            if (!__result || __0 == null || !useScope.enteredAfter) return;
+            lock (gate)
+            {
+                if (!BoundActorSkill(__0.Master, __0) || active.accepted != null ||
+                    active.caster.Info == null || !ReferenceEquals(active.caster.Info.Passive, __instance) ||
+                    !ReferenceEquals(useScope.owner, active)) return;
+                active.phoenixRefused = true;
+            }
+        }
+
         private static void EnemyTurn(BattleSystem __instance, bool __0)
         {
             lock (gate)
-                if (invoking && Bound(active) && active.candidate == 0 && ReferenceEquals(__instance, active.battle) && __0 &&
-                    active.request.commandType == "end_turn" && CalledFrom(typeof(BattleSystem), "TurnEnd"))
+            {
+                if (!invoking || !Bound(active) || active.candidate != 0 || active.won ||
+                    !ReferenceEquals(__instance, active.battle)) return;
+                if (__0 && active.request.commandType == "end_turn" && CalledFrom(typeof(BattleSystem), "TurnEnd"))
                     active.accepted = "TURN_END_ENTERED_ENEMY_TURN";
+                var team = __instance.AllyTeam;
+                if (!__0 && active.request.commandType == "wait_turn" && team != null &&
+                    CalledFrom(typeof(WaitButton), "WaitAct") && WaitCommitted(active.before, __instance.TurnNum,
+                        team.WaitCount, team.TurnUseWaitNum, team.AP))
+                    active.accepted = "WAIT_TURN_USED";
+            }
         }
-        private static void UsedSkill(BattleChar __instance, Skill __0, System.Collections.Generic.List<BattleChar> __1)
+        // Native SkillTargetAdd resolves the clicked actor, then passes that exact list to
+        // BattleAlly.UseSkill. Only its successful Curse_confusion branch reassigns Target
+        // from a second SkillTargetReturn. Observe both lists without re-running selection.
+        private sealed class TargetResolution
+        {
+            internal Lease owner;
+            internal object force;
+            internal List<BattleChar> targets;
+            internal BattleChar hit;
+            internal bool selectionFinished;
+
+            internal bool IsCurrent(Lease lease)
+            {
+                return ReferenceEquals(owner, lease) && ReferenceEquals(force, executingForce);
+            }
+
+            internal bool Matches(Lease lease, List<BattleChar> actual)
+            {
+                return IsCurrent(lease) && ReferenceEquals(targets, actual) &&
+                    actual.Count == 1 && ReferenceEquals(actual[0], hit);
+            }
+        }
+
+        private static bool BoundActorSkill(BattleChar caster, Skill skill)
+        {
+            return Bound(active) && active.candidate == 0 && active.handTarget == null &&
+                ReferenceEquals(active.caster, caster) &&
+                MatchesSkillExecution(active.skill, skill, caster, invoking, active.queuedForce, executingForce);
+        }
+
+        private static void ResolvedTargets(BattleSystem __instance, Skill __0, BattleChar __1,
+            BattleChar __2, List<BattleChar> __result)
+        {
+            if ((!invoking && executingForce == null) || __0 == null || !ReferenceEquals(__2, null)) return;
+            lock (gate)
+            {
+                if (allyUse != null && (allyUse.selectionFinished || !allyUse.IsCurrent(active))) return;
+                // SkillTargetReturn branches on the base key. A ChangedTarget override
+                // alone cannot establish which native resolution branch ran.
+                if (!BoundActorSkill(__0.Master, __0) || !ReferenceEquals(active.battle, __instance) ||
+                    ReferenceEquals(active.anchor, null) || active.targetType != __0.TargetTypeKey ||
+                    active.targetType != __0.MySkill.Target.Key ||
+                    !CommandExecutor.IsResolvedSingleTarget(__instance, active.targetType, __1, __result)) return;
+                if (allyUse != null)
+                {
+                    allyUse.targets = __result;
+                    allyUse.hit = __result[0];
+                }
+                else if (ReferenceEquals(__1, active.anchor) && ReferenceEquals(__instance.SelectedSkill, __0) &&
+                    ReferenceEquals(__instance.ActionAlly, active.caster))
+                {
+                    active.pendingTargets = new TargetResolution { owner = active, force = executingForce,
+                        targets = __result, hit = __result[0] };
+                }
+            }
+        }
+
+        private static void EnterAllyUse(BattleAlly __instance, Skill __0, List<BattleChar> __1, out AllyUseScope __state)
+        {
+            __state = useScope;
+            useScope = new AllyUseScope();
+            lock (gate)
+            {
+                if (!BoundActorSkill(__instance, __0)) return;
+                useScope.owner = active;
+                if (active.pendingTargets == null) return;
+                if (active.pendingTargets.Matches(active, __1)) useScope.targets = active.pendingTargets;
+                active.pendingTargets = null;
+            }
+        }
+
+        // UseSkillAfter runs extension callbacks that can query targets again.
+        // It ends selection but does not prove execution (Phoenix can still skip).
+        private static void FinishTargetSelection(BattleAlly __instance, Skill __0)
+        {
+            if (useScope.owner == null) return;
+            lock (gate)
+            {
+                if (!ReferenceEquals(useScope.owner, active) || !BoundActorSkill(__instance, __0)) return;
+                useScope.enteredAfter = true;
+                if (allyUse != null && allyUse.IsCurrent(active)) allyUse.selectionFinished = true;
+            }
+        }
+
+        // Nested calls and exceptions must never lend their resolution to another invocation.
+        private static void LeaveAllyUse(AllyUseScope __state) { useScope = __state; }
+
+        private static void UsedSkill(BattleChar __instance, Skill __0, List<BattleChar> __1)
         {
             lock (gate)
             {
-                if (!Bound(active) || active.handTarget != null || active.candidate != 0 ||
-                    !MatchesSkillExecution(active.skill, __0, __instance, invoking, active.queuedForce, executingForce)) return;
+                if (!BoundActorSkill(__instance, __0)) return;
                 string id = active.request.payload != null ? active.request.payload.targetActorId : null;
                 BattleChar target;
                 if (!string.IsNullOrEmpty(id))
@@ -663,7 +878,8 @@ namespace ChronoArkGameBridge
                     if (!active.registry.TryResolveActor(id, out target)) return;
                     if (active.targetType != null && (!ReferenceEquals(active.anchor, target) ||
                         active.targetType != __0.TargetTypeKey)) return;
-                    if (!MatchesPrimaryTarget(__1, target, active.targetType)) return;
+                    if (!MatchesPrimaryTarget(__1, target, active.targetType) &&
+                        (allyUse == null || !allyUse.selectionFinished || !allyUse.Matches(active, __1))) return;
                 }
                 active.accepted = "BOUND_SKILL_USED";
             }
@@ -916,6 +1132,7 @@ namespace ChronoArkGameBridge
         {
             switch (commandType)
             {
+                case "wait_turn": return "WAIT_TURN_USED";
                 case "end_turn": return "TURN_END_ENTERED_ENEMY_TURN";
                 case "play_card":
                 case "use_fixed_ability": return "BOUND_SKILL_USED";

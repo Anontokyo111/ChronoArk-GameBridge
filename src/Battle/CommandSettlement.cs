@@ -6,6 +6,43 @@ namespace ChronoArkGameBridge
 {
     internal sealed partial class CommandExecutor
     {
+        // Implemented only by the offline DTO fixtures. The packaged bridge has no ID-based fallback.
+        partial void ReadSimulatedExchange(CommandRequest request, GameStateSnapshot before,
+            DecisionSnapshotDto snapshot, ref ExchangeChange change);
+
+        // Native defeat can commit before the Battle scene unloads. Only this
+        // command's receipt may override the still-active poll or an outside poll.
+        private static DecisionSnapshotDto TerminalExitReceipt(DecisionSnapshotDto poll, bool fieldVictory)
+        {
+            var receipt = poll.Clone();
+            var state = receipt.state;
+            state.battleEnded = true;
+            if (fieldVictory)
+            {
+                state.stageBossVictorySurface = "field";
+                if (receipt.actionReadiness != null) receipt.actionReadiness.battleEnded = true;
+            }
+            else
+            {
+                if (state.inBattle) state.status = "ended";
+                state.inBattle = false;
+                if (state.phase != null) state.phase.actionWindow = false;
+                if (state.turnActions != null) state.turnActions.canEndTurn = state.turnActions.canWait = false;
+                state.swapCandidates = null;
+                receipt.modalSelection = null;
+                const string reason = "BATTLE_ENDED";
+                receipt.actionReadiness = new ActionReadinessDto { battleEnded = true, actionWindow = false, reason = reason };
+                receipt.availableActions = new AvailableActionsDto
+                {
+                    battleId = state.battleId, sequence = state.sequence, readinessReason = reason,
+                    endTurnBlockedReason = reason, waitBlockedReason = reason
+                };
+            }
+            state.stateHash = GameStateReader.ComputeStateHash(state);
+            if (receipt.availableActions != null) receipt.availableActions.stateHash = state.stateHash;
+            return receipt;
+        }
+
         private CommandResultDto SettleBattleCommand(CommandRequest request, BattleCommand command,
             TriggerOutcome trigger, ExecutionTracker tracker, long receivedAt, int timeoutMs,
             CancellationToken shutdownToken, out int httpStatusCode)
@@ -40,7 +77,8 @@ namespace ChronoArkGameBridge
             bool shutdownCancelled = false;
             string modalType = null;
             BattleTerminalDto defeat = null;
-            EffectObservation confirmedInSameBattle = null;
+            EffectObservation cachedConfirmation = null;
+            long confirmedSequence = 0;
             EffectObservation finalObservation = new EffectObservation { Kind = EffectObservationKind.NotObserved };
             Exception settleException = null;
             bool awaitingPlayCardVictory = false;
@@ -66,6 +104,7 @@ namespace ChronoArkGameBridge
                 committedWhileClosed = false;
                 DecisionSnapshotDto polled;
                 bool selectedWindowClosed = false;
+                ExchangeChange exchangeChange = new ExchangeChange();
                 bool exchangeCantDraw = false;
                 bool exchangeOracleWindow = false;
                 bool exchangeCrimsonWindow = false;
@@ -76,6 +115,14 @@ namespace ChronoArkGameBridge
                         () =>
                         {
                             var snapshot = captureDecisionSnapshotOnMainThread(postStableMs, postStableFrames);
+                            if (isExchangeCard)
+                            {
+                                Func<ExchangeChange> hand;
+                                if (exchangeHands.TryGetValue(trigger, out hand))
+                                    exchangeChange = hand();
+                                else
+                                    ReadSimulatedExchange(request, trigger.beforeSnapshot.state, snapshot, ref exchangeChange);
+                            }
                             scriptedProgress = readScriptedProgress(request, trigger.beforeSnapshot.state, snapshot);
                             selectedWindowClosed = trigger.selectedWindowClosed != null && trigger.selectedWindowClosed();
                             exchangeCantDraw = trigger.readExchangeCantDraw != null && trigger.readExchangeCantDraw();
@@ -116,6 +163,10 @@ namespace ChronoArkGameBridge
 
                 GameStateSnapshot beforeState = trigger.beforeSnapshot.state;
                 GameStateSnapshot afterState = latestSnapshot.state;
+                // A cached witness belongs to its encounter and cannot prove an earlier frame.
+                bool validConfirmationFrame = BattleTerminalSettlement.SameEncounterLater(beforeState, afterState)
+                    && (cachedConfirmation == null || afterState.sequence >= confirmedSequence);
+                EffectObservation confirmedInSameBattle = validConfirmationFrame ? cachedConfirmation : null;
 
                 bool battleIdChanged = !string.IsNullOrEmpty(afterState.battleId)
                     && !string.Equals(afterState.battleId, beforeState.battleId, StringComparison.Ordinal);
@@ -126,8 +177,19 @@ namespace ChronoArkGameBridge
                 bool newPlayModal = isPlayCard && sameActiveBattle && afterState.sequence > beforeState.sequence &&
                     trigger.beforeSnapshot.modalSelection == null && HasActionableBattleModal(latestSnapshot) &&
                     !latestSnapshot.actionReadiness.ready;
-                bool boundPlay = isPlayCard && scriptedProgress != null &&
-                    scriptedProgress.ActionWitness == "BOUND_SKILL_USED";
+                bool boundSkillUsed = scriptedProgress != null && scriptedProgress.ActionWitness == "BOUND_SKILL_USED";
+                bool boundPlay = isPlayCard && boundSkillUsed;
+                bool boundWait = isWaitTurn && scriptedProgress != null &&
+                    scriptedProgress.ActionWitness == "WAIT_TURN_USED";
+                if ((isPlayCard || isFixedAbility) && validConfirmationFrame &&
+                    scriptedProgress != null && scriptedProgress.PhoenixRefused)
+                {
+                    settled = true;
+                    finalObservation = new EffectObservation { Kind = EffectObservationKind.NotObserved,
+                        ErrorCode = "PHOENIX_DONT_ACT", EvidenceType = "PHOENIX_DONT_ACT",
+                        Summary = "Phoenix refused the skill after UseSkillAfter. Costs may have been applied." };
+                    break;
+                }
 
                 if (!battleIdChanged && scriptedProgress != null && scriptedProgress.Scene != null &&
                     !(newPlayModal && boundPlay))
@@ -143,7 +205,16 @@ namespace ChronoArkGameBridge
                         witness = scriptedProgress.ActionWitness == boundSkill || priorWitness == boundSkill
                             ? boundSkill : null;
                     }
+                    if (isWaitTurn)
+                    {
+                        // Counter drift or a cached normal wait cannot prove a scripted victory.
+                        if (!boundWait || afterState.sessionId != beforeState.sessionId ||
+                            afterState.sequence <= beforeState.sequence) witness = null;
+                        else if (!scriptedProgress.NativeVictory) continue;
+                    }
                     settled = witness != null;
+                    if (settled && scriptedProgress.ProgramMasterFieldHandoff)
+                        latestSnapshot = TerminalExitReceipt(latestSnapshot, fieldVictory: true);
                     modalType = scene.modalType;
                     modalAwaitingChoice = settled && modalType != null;
                     finalObservation = new EffectObservation
@@ -190,7 +261,8 @@ namespace ChronoArkGameBridge
                 // Wave two reuses the encounter ID, but its actors and cards are a new battle.
                 if (BattleTerminalSettlement.IsFirstWaveProgress(beforeState, afterState))
                 {
-                    string witness = confirmedInSameBattle != null ? confirmedInSameBattle.EvidenceType :
+                    string witness = isWaitTurn ? BattleTerminalSettlement.FirstWaveActionWitness(request, beforeState) :
+                        confirmedInSameBattle != null ? confirmedInSameBattle.EvidenceType :
                         BattleTerminalSettlement.FirstWaveActionWitness(request, beforeState);
                     if ((afterState.battleWave == 2 || afterState.waveRewardReady == true) && witness != null)
                     {
@@ -198,7 +270,7 @@ namespace ChronoArkGameBridge
                         finalObservation = new EffectObservation
                         {
                             Kind = EffectObservationKind.Confirmed,
-                            EvidenceType = confirmedInSameBattle != null ? witness : "FIRST_WAVE_ACTION_OBSERVED",
+                            EvidenceType = isWaitTurn || confirmedInSameBattle != null ? witness : "FIRST_WAVE_ACTION_OBSERVED",
                             Summary = witness + (afterState.battleWave == 2
                                 ? " second_wave_started" : " first_wave_reward_ready")
                         };
@@ -216,6 +288,7 @@ namespace ChronoArkGameBridge
                 defeat = BattleTerminalSettlement.Consume(request, beforeState, afterState);
                 if (defeat != null)
                 {
+                    latestSnapshot = TerminalExitReceipt(latestSnapshot, fieldVictory: false);
                     settled = true;
                     finalObservation = new EffectObservation { Kind = EffectObservationKind.Confirmed,
                         EvidenceType = "BATTLE_DEFEAT_SETTLED", Summary = defeat.outcome };
@@ -227,6 +300,8 @@ namespace ChronoArkGameBridge
                         ErrorCode = "BATTLE_ENDED_BEFORE_CONFIRMATION", IndeterminateReason = "BATTLE_ENDED_BEFORE_CONFIRMATION" };
                     continue;
                 }
+                if (boundWait && scriptedProgress.NativeVictory && !battleEndedOrExited)
+                    continue;
                 if (battleEndedOrExited)
                 {
                     if (BattleTerminalSettlement.TracksScriptedHandoff(beforeState.victoryQueue))
@@ -236,11 +311,53 @@ namespace ChronoArkGameBridge
                             IndeterminateReason = "SCRIPTED_BATTLE_HANDOFF_UNVERIFIED" };
                         continue;
                     }
-                    bool sameEndedBattle = afterState.battleEnded &&
-                        !string.IsNullOrEmpty(beforeState.battleId) &&
-                        string.Equals(afterState.battleId, beforeState.battleId, StringComparison.Ordinal) &&
-                        string.Equals(afterState.sessionId, beforeState.sessionId, StringComparison.Ordinal) &&
-                        afterState.sequence > beforeState.sequence;
+                    bool sameEndedBattle = afterState.battleEnded && validConfirmationFrame;
+                    // The field coroutine can clear BattleSystem.instance before its final callback.
+                    // No live Bound() proof is available in that gap, even on the first poll.
+                    if (sameEndedBattle && afterState.stageBossVictoryPending &&
+                        (isWaitTurn || isPlayCard || isFixedAbility))
+                    {
+                        finalObservation = new EffectObservation { Kind = EffectObservationKind.Indeterminate,
+                            ErrorCode = "BATTLE_ENDED_BEFORE_CONFIRMATION", IndeterminateReason = "BATTLE_ENDED_BEFORE_CONFIRMATION" };
+                        continue;
+                    }
+                    if (isWaitTurn)
+                    {
+                        bool victory = sameEndedBattle && !afterState.inBattle && beforeState.inBattle &&
+                            !beforeState.battleEnded && boundWait && scriptedProgress.NativeVictory &&
+                            !BattleTerminalSettlement.UsesScriptedVictory(beforeState.victoryQueue);
+                        if (victory && (afterState.victoryRewardReady == true || afterState.stageBossVictorySurface != null))
+                        {
+                            settled = true;
+                            finalObservation = new EffectObservation { Kind = EffectObservationKind.Confirmed,
+                                EvidenceType = afterState.victoryRewardReady == true ? "WAIT_TURN_USED" : "STAGE_BOSS_VICTORY_HANDOFF",
+                                Summary = "WAIT_TURN_USED nativeVictory=True surface=" + afterState.stageBossVictorySurface };
+                            break;
+                        }
+                        finalObservation = new EffectObservation { Kind = EffectObservationKind.Indeterminate,
+                            ErrorCode = "BATTLE_ENDED_BEFORE_CONFIRMATION", IndeterminateReason = "BATTLE_ENDED_BEFORE_CONFIRMATION" };
+                        if (sameEndedBattle) continue;
+                        break;
+                    }
+                    // A lethal skill can reach WinCheck before the first poll. Ended snapshots
+                    // omit the hand and fixed buttons. Never cache a win while its own reward
+                    // or stage handoff is still absent: a later exit cannot substitute for it.
+                    if (confirmedInSameBattle == null && (isPlayCard || isFixedAbility) && sameEndedBattle &&
+                        beforeState.inBattle && !beforeState.battleEnded && !afterState.inBattle &&
+                        boundSkillUsed && scriptedProgress.NativeVictory &&
+                        !BattleTerminalSettlement.UsesScriptedVictory(beforeState.victoryQueue))
+                    {
+                        if (afterState.victoryRewardReady != true && afterState.stageBossVictorySurface == null)
+                        {
+                            finalObservation = new EffectObservation { Kind = EffectObservationKind.Indeterminate,
+                                ErrorCode = "BATTLE_ENDED_BEFORE_CONFIRMATION",
+                                IndeterminateReason = "BATTLE_ENDED_BEFORE_CONFIRMATION" };
+                            continue;
+                        }
+                        confirmedInSameBattle = new EffectObservation { Kind = EffectObservationKind.Confirmed,
+                            EvidenceType = isPlayCard ? "BOUND_SKILL_USED" : "FIXED_ABILITY_USED",
+                            Summary = request.commandType + " nativeWitness=BOUND_SKILL_USED nativeVictory=True" };
+                    }
                     if (isEndTurn && sameEndedBattle && beforeState.inBattle && !beforeState.battleEnded &&
                         BattleTerminalSettlement.CanSettleGenericVictory(beforeState, afterState))
                     {
@@ -256,7 +373,11 @@ namespace ChronoArkGameBridge
                     if (confirmedInSameBattle == null && isBattleItem && sameEndedBattle)
                     {
                         EffectObservation terminalItem = CheckBattleItemObserved(request.payload, beforeState, afterState);
-                        if (terminalItem.Kind == EffectObservationKind.Confirmed) confirmedInSameBattle = terminalItem;
+                        if (terminalItem.Kind == EffectObservationKind.Confirmed)
+                        {
+                            cachedConfirmation = confirmedInSameBattle = terminalItem;
+                            confirmedSequence = afterState.sequence;
+                        }
                     }
                     if ((afterState.stageBossVictorySurface != null || afterState.stageBossVictoryPending) &&
                         !sameEndedBattle)
@@ -281,7 +402,7 @@ namespace ChronoArkGameBridge
                         };
                         break;
                     }
-                    if (isPlayCard && sameEndedBattle && confirmedInSameBattle != null)
+                    if ((isPlayCard || isFixedAbility) && sameEndedBattle && confirmedInSameBattle != null)
                     {
                         if (BattleTerminalSettlement.CanSettleGenericVictory(beforeState, afterState))
                         {
@@ -289,16 +410,20 @@ namespace ChronoArkGameBridge
                             finalObservation = new EffectObservation
                             {
                                 Kind = EffectObservationKind.Confirmed,
-                                EvidenceType = "PLAY_CARD_VICTORY_REWARD_READY",
+                                EvidenceType = isPlayCard ? "PLAY_CARD_VICTORY_REWARD_READY" : "FIXED_ABILITY_USED",
                                 Summary = confirmedInSameBattle.Summary + " victory_reward_ready battle=" + afterState.battleId
                             };
                             break;
                         }
                         if (awaitingPlayCardVictory) continue;
                     }
-                    if (sameEndedBattle && afterState.stageBossVictoryPending &&
-                        (isPlayCard || isFixedAbility || isBattleItem) && confirmedInSameBattle != null)
+                    if (sameEndedBattle && afterState.stageBossVictoryPending && isBattleItem && confirmedInSameBattle != null)
                         continue;
+                    // Normal exits can clear the battle ID after a witnessed card action.
+                    // Ordinary item receipts still require the original ID.
+                    if (!isBattleItem && cachedConfirmation != null && string.IsNullOrEmpty(afterState.battleId)
+                        && beforeState.sessionId == afterState.sessionId && afterState.sequence >= confirmedSequence)
+                        confirmedInSameBattle = cachedConfirmation;
                     if (confirmedInSameBattle != null)
                     {
                         settled = true;
@@ -356,22 +481,34 @@ namespace ChronoArkGameBridge
                 else if (isWaitTurn)
                 {
                     obs = CheckWaitTurnObserved(beforeState, afterState);
+                    if (boundWait && validConfirmationFrame && beforeState.turn == afterState.turn)
+                        obs = new EffectObservation { Kind = EffectObservationKind.Confirmed,
+                            EvidenceType = "WAIT_TURN_USED", Summary = beforeState.turnActions != null &&
+                                beforeState.turnActions.waitCount <= 0 ? "WaitAct entered EnemyTurn(false), AP -1" :
+                                "WaitAct entered EnemyTurn(false), free wait consumed" };
                 }
                 else if (isFixedAbility)
                 {
-                    obs = CheckFixedAbilityObserved(request, beforeState, afterState,
-                        scriptedProgress != null && scriptedProgress.ActionWitness == "BOUND_SKILL_USED");
+                    obs = CheckFixedAbilityObserved(request, beforeState, afterState, boundSkillUsed);
                 }
                 else if (isExchangeCard)
                 {
-                    obs = CheckExchangeCardObserved(request, beforeState, afterState,
+                    obs = CheckExchangeCardObserved(request, beforeState, afterState, exchangeChange,
                         sameActiveBattle && exchangeCantDraw, exchangeModalAwaitingChoice, exchangeChoice);
                     if (exchangeCrimsonWindow && exchangeModalAwaitingChoice && obs.Kind == EffectObservationKind.Confirmed)
                         obs.EvidenceType = "EXCHANGE_CARD_CRIMSON_CHOICE";
                 }
                 else if (isBattleItem)
                 {
-                    obs = confirmedInSameBattle ?? CheckBattleItemObserved(request.payload, beforeState, afterState);
+                    obs = !validConfirmationFrame
+                        ? new EffectObservation
+                        {
+                            Kind = EffectObservationKind.Indeterminate,
+                            IndeterminateReason = "BATTLE_ITEM_BINDING_CHANGED",
+                            ErrorCode = "EFFECT_INDETERMINATE",
+                            Summary = "battle_item_binding_mismatch"
+                        }
+                        : confirmedInSameBattle ?? CheckBattleItemObserved(request.payload, beforeState, afterState);
                 }
                 else if (isPlayCard && BattleTerminalSettlement.UsesScriptedVictory(beforeState.victoryQueue))
                 {
@@ -396,16 +533,25 @@ namespace ChronoArkGameBridge
                 else
                 {
                     obs = CheckEffectObserved(isPlayCard, request, beforeState, afterState,
-                        trigger.cardCastQueued || (scriptedProgress != null && scriptedProgress.ActionWitness == "BOUND_SKILL_USED"));
+                        trigger.cardCastQueued || boundPlay);
                     if (isPlayCard && obs.Kind == EffectObservationKind.Confirmed)
                         obs.Summary += trigger.cardCastQueued ? " nativeWitness=CAST_ENQUEUED" : " nativeWitness=BOUND_SKILL_USED";
                     committedWhileClosed = isPlayCard && obs.Kind == EffectObservationKind.Confirmed &&
                         CanReportPlayWithClosedWindow(beforeState, latestSnapshot);
                 }
                 finalObservation = obs;
-                if (sameActiveBattle && obs.Kind == EffectObservationKind.Confirmed)
+                // A gap between pages is not a cached confirmation for a later
+                // battle exit. Only preserve proven closure at the deadline.
+                if (isSelectModal && obs.Kind == EffectObservationKind.Confirmed && latestSnapshot.modalSelection == null &&
+                    AwaitSkillChoiceHandoff(trigger.beforeSnapshot.modalSelection, readiness))
                 {
-                    confirmedInSameBattle = obs;
+                    committedWhileClosed = selectedWindowClosed && validConfirmationFrame;
+                    continue;
+                }
+                if (sameActiveBattle && validConfirmationFrame && obs.Kind == EffectObservationKind.Confirmed)
+                {
+                    cachedConfirmation = confirmedInSameBattle = obs;
+                    confirmedSequence = afterState.sequence;
                 }
                 if (isPlayCard && !request.timeoutMs.HasValue && !awaitingPlayCardVictory &&
                     confirmedInSameBattle != null && !BattleTerminalSettlement.UsesScriptedVictory(beforeState.victoryQueue) &&
@@ -431,19 +577,11 @@ namespace ChronoArkGameBridge
 
                 if (isSelectModal)
                 {
+                    if (!validConfirmationFrame) continue;
                     bool stillOpen = readiness != null && (readiness.modalState == "OPEN" ||
                         readiness.selectSkillModalOpen || latestSnapshot.modalSelection != null);
-                    if (obs.Kind == EffectObservationKind.Confirmed && !stillOpen && (readyNow ||
-                        selectedWindowClosed && BattleTerminalSettlement.SameEncounterLater(beforeState, afterState)))
+                    if (obs.Kind == EffectObservationKind.Confirmed && !stillOpen && (readyNow || selectedWindowClosed))
                     {
-                        // A chained chooser can spend one frame with neither page
-                        // attached. Preserve proven closure at the deadline, but let
-                        // queued effects publish a successor before returning.
-                        if (AwaitSkillChoiceHandoff(trigger.beforeSnapshot.modalSelection, readiness))
-                        {
-                            committedWhileClosed = true;
-                            continue;
-                        }
                         settled = true;
                         break;
                     }
@@ -588,10 +726,11 @@ namespace ChronoArkGameBridge
                     commandType = request.commandType,
                     status = CommandStatus.Failed,
                     ok = false,
-                    errorCode = "ACTION_NO_EFFECT",
+                    errorCode = finalObservation.ErrorCode == "PHOENIX_DONT_ACT" ? "PHOENIX_DONT_ACT" : "ACTION_NO_EFFECT",
                     executionStage = ExecutionStage.Completed,
                     lastObservedSequence = lastObservedSeq,
-                    message = "Native action was triggered and game settled, but no direct action effect was observed.",
+                    message = finalObservation.ErrorCode == "PHOENIX_DONT_ACT" ? finalObservation.Summary :
+                        "Native action was triggered and game settled, but no direct action effect was observed.",
                     retryable = false,
                     retryRequiresNewCommandId = false,
                     receivedAt = receivedAt,

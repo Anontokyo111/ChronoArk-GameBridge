@@ -27,11 +27,16 @@ namespace ChronoArkGameBridge
         private readonly Dictionary<string, CommandResultDto> byId =
             new Dictionary<string, CommandResultDto>(StringComparer.Ordinal);
         private readonly Queue<string> order = new Queue<string>();
-        // D-01: Session-wide lightweight ID set (~30B/ID) ensures evicted IDs are never re-executed.
+        // D-01: Bound each new key, never evict the session's replay protection.
         private readonly HashSet<string> seenCommandIds =
             new HashSet<string>(StringComparer.Ordinal);
         private readonly string commandsLogPath;
         private readonly Encoding utf8NoBom = new UTF8Encoding(false);
+        private long diskWriteFailureCount;
+        private string lastDiskWriteError;
+
+        internal long DiskWriteFailureCount { get { lock (gate) return diskWriteFailureCount; } }
+        internal string LastDiskWriteError { get { lock (gate) return lastDiskWriteError; } }
 
         // Optional test seams for deterministic fault injection (null in production).
         internal Func<CommandResultDto, CommandResultDto> CloneOverride { get; set; }
@@ -182,6 +187,10 @@ namespace ChronoArkGameBridge
 
         private void StoreInMemoryUnderLock(CommandResultDto storedCopy)
         {
+            // Both regular writes and minimal fallbacks enter the session set here.
+            if (!BridgeProtocol.IsValidNewCommandId(storedCopy.commandId))
+                throw new ArgumentException("Invalid commandId for history registration.");
+
             lock (gate)
             {
                 seenCommandIds.Add(storedCopy.commandId);
@@ -210,9 +219,15 @@ namespace ChronoArkGameBridge
                 if (string.IsNullOrEmpty(commandsLogPath)) return;
                 AppendJsonLine(result);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // Best-effort disk audit I/O must never alter command outcome or in-memory idempotency.
+                // Keep a bounded diagnostic without retaining exceptions or filesystem paths.
+                string summary = ex.GetType().Name + " (0x" + ex.HResult.ToString("X8") + ")";
+                lock (gate)
+                {
+                    diskWriteFailureCount++;
+                    lastDiskWriteError = summary;
+                }
             }
         }
 

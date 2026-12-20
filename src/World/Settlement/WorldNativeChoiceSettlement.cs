@@ -369,12 +369,13 @@ namespace ChronoArkGameBridge
                 case "RE_BlackMarket.LucySkillAdd":
                 case "RE_BlackMarket.CharSkillAdd":
                     bool lucy = native == "RE_BlackMarket.LucySkillAdd";
+                    int soul = PlayData.Soul;
+                    if (BlackMarketBlockedReason(lucy ? 1 : 0, soul) != null) return null;
                     evidence = lucy ? evidence : "PARTY_SKILL_LEARNED";
                     var bought = lucy ? LucyChoice(run, null, key) : PartySkillAdded(run, owner, skill, true);
-                    int soul = PlayData.Soul;
                     var marketFinished = EventFinished((RE_BlackMarket)target);
-                    return bought == null || soul < 3 ? null :
-                        (Func<bool>)(() => bought() && PlayData.Soul == soul - 3 && marketFinished());
+                    return bought == null ? null :
+                        (Func<bool>)(() => bought() && PlayData.Soul == soul - BlackMarketSkillCost && marketFinished());
                 case "RE_EatingKnowledge.SkillAdd":
                     evidence = "PARTY_SKILL_LEARNED";
                     var eating = (RE_EatingKnowledge)target;

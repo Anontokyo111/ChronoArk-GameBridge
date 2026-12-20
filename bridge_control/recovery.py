@@ -1,10 +1,10 @@
 from typing import Any, Dict, Optional
 from draw_results import PURCHASE as DRAW_PURCHASE
-from draw_results import draw_purchase_is_current
+from draw_results import draw_fields, draw_purchase_is_current, learning_window_closed
 from bridge_control.requests import make_state_version, _world_version_sequence
-from bridge_control.outcomes import ResultClassification, STAT_UPGRADE_TYPES
+from bridge_control.outcomes import PHOENIX_STOP, ResultClassification, STAT_UPGRADE_TYPES
 from bridge_control.results import (
-    classify_recorded_command_result, _factored_verification, is_later_outside_defeat_snapshot,
+    classify_recorded_command_result, _factored_verification, requires_outside_snapshot, is_later_outside_snapshot,
 )
 from bridge_control.reconciliation import CommandOutcomeEvidence, ReconciliationReport
 from bridge_control.policy import EquipWriteCapabilityStatus, BATTLE_ACTION_TYPES
@@ -31,11 +31,18 @@ class RecoveryWorkflow:
                 if not isinstance(report, ReconciliationReport) or not report.is_valid():
                     return False
                 pending = self.pending_unknown_commands.get(report.command_id)
-                if pending is None:
+                if pending is None or pending.reason == PHOENIX_STOP:
                     return False
-                if report.recorded_result is not None and self.journal and self.journal.ambiguous(report.command_id):
-                    # Legacy collisions cannot be attributed using session-wide history.
-                    return False
+                if self.journal:
+                    # Local reports cannot attest a shared outcome. Operator disposition
+                    # has its own journal transaction, separate from server history.
+                    result = report.recorded_result
+                    if (not from_history or report.recorded_http_status != 200 or not isinstance(result, dict)
+                            or not pending.request_fingerprint
+                            or result.get("sessionId", pending.session_id) != pending.session_id
+                            or result.get("writeSlot", pending.grant_slot) != pending.grant_slot
+                            or self.journal.ambiguous(report.command_id)):
+                        return False
                 if report.reconciliation_epoch != pending.reconciliation_epoch:
                     return False
                 sv_battle_id = report.observed_state_version.split(":", 1)[0]
@@ -44,10 +51,11 @@ class RecoveryWorkflow:
                         snap = report.observed_snapshot
                         classified = classify_recorded_command_result(report.recorded_result, report.recorded_http_status, pending)
                         if (not from_history or report.battle_id is not None
-                                or not is_later_outside_defeat_snapshot(report.recorded_result, classified, snap)
+                                or not is_later_outside_snapshot(report.recorded_result, classified, snap)
                                 or report.observed_state_version != make_state_version(None, snap["sequence"], snap["stateHash"])):
                             return False
-                    elif sv_battle_id != pending.expected_battle_id or report.battle_id not in (None, pending.expected_battle_id):
+                    elif (requires_outside_snapshot(report.recorded_result) or sv_battle_id != pending.expected_battle_id
+                          or report.battle_id not in (None, pending.expected_battle_id)):
                         return False
                 elif report.battle_id is not None and report.battle_id != sv_battle_id:
                     return False
@@ -80,6 +88,9 @@ class RecoveryWorkflow:
                 )
                 if classified.kind == ResultClassification.UNKNOWN:
                     return False
+                if self.journal and classified.reason == PHOENIX_STOP:
+                    self._hold_phoenix(report.command_id, report.recorded_result)
+                    return False
                 # A local SAFE_STOP cannot protect another adapter. Preserve the
                 # shared reservation until the operator resolves an unknown receipt.
                 if self.journal and report.recorded_result.get("status") == "OUTCOME_UNKNOWN":
@@ -97,16 +108,16 @@ class RecoveryWorkflow:
                     or not draw_purchase_is_current(report.recorded_result, report.draw_world)
                 ):
                     return False
+                if self.journal and pending.draw_binding and classified.kind == ResultClassification.TERMINAL_OK:
+                    snap = report.observed_snapshot
+                    fields = draw_fields(report.recorded_result)
+                    if (not isinstance(snap, dict) or not self._world_in_scope(snap)
+                            or not learning_window_closed(fields, snap)
+                            or type(snap.get("sequence")) is not int
+                            or snap["sequence"] <= fields["evidenceSequence"]):
+                        return False
                 if not self._draw_continuation_matches(classified, report.recorded_result, pending.draw_binding):
                     return False
-                if classified.kind == ResultClassification.SAFE_STOP:
-                    if classified.error_code == "GIFT_CLAIM_UNVERIFIED" and pending.modal_session_id:
-                        self._partial_gift_modals.add(pending.modal_session_id)
-                    self._clear_pending(report.command_id)
-                    self._invalidate_pending_approval()
-                    self._safe_stop_reason = classified.reason
-                    self.last_reconciliation = report
-                    return True
             else:
                 # 2) Without a known terminal recorded_result from /result/{commandId}, an unrelated
                 #    valid world snapshot or generic summary MUST NOT clear a world command or
@@ -124,10 +135,19 @@ class RecoveryWorkflow:
                     ):
                         return False
 
-            if is_draw and report.recorded_result is not None:
-                self._record_draw_stage(classified, report.recorded_result, from_history=True)
-            self._clear_pending(report.command_id)
+            if self.journal and not self._finish_receipt(report.command_id, classified, report.recorded_result):
+                return False
+            del self.pending_unknown_commands[report.command_id]
             self.last_reconciliation = report
+            if report.recorded_result is not None:
+                if classified.kind == ResultClassification.SAFE_STOP:
+                    if classified.error_code == "GIFT_CLAIM_UNVERIFIED" and pending.modal_session_id:
+                        self._partial_gift_modals.add(pending.modal_session_id)
+                    self._invalidate_pending_approval()
+                    self._safe_stop_reason = classified.reason
+                    return True
+                if is_draw:
+                    self._record_draw_stage(classified, report.recorded_result, from_history=True)
 
             # E004-HF2 P0-1: A confirmed partial effect (e.g. gold deducted without item delivery)
             # resolves the "unknown" status by recording the verified loss, while ATOMICALLY entering

@@ -248,7 +248,7 @@ namespace ChronoArkGameBridge
                         interactionPosition = fs.Player != null ? (Vector2?)fs.Player.transform.position : null;
                         invoked = true;
                     }));
-                BindWalkStop(job, fs, pc, walk);
+                BindWalkStop(job, fs, walk);
                 result.locomotionJob = job;
             }
             else

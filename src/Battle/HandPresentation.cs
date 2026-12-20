@@ -33,7 +33,7 @@ namespace ChronoArkGameBridge
         {
             if (card.masked || skill == null || skill.MyButton == null || skill.MyButton.SkillBuffList == null ||
                 skill.MyButton.SkillBuffList.Count == 0 || skill.AllExtendeds == null ||
-                battle.ActWindow == null || !battle.ActWindow.On || battle.TargetSelecting ||
+                BattleActionGate.ReadActionWindow(battle) != true || battle.TargetSelecting ||
                 battle.isPause || battle.PauseManual || UIManager.inst == null ||
                 (UIManager.inst.CharstatUI != null && UIManager.inst.CharstatUI.activeInHierarchy) ||
                 UIManager.NowActiveUI != null || !VisibleHandRow(card, skill)) return;

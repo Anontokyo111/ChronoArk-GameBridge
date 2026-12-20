@@ -171,6 +171,14 @@ namespace ChronoArkGameBridge
             CommandVerificationDto verification,
             string detail)
         {
+            // Direct and frame validation can both observe a takeover after capturing
+            // the world. Only a rejection before the first write proves non-execution.
+            if (status == CommandStatus.Rejected && stage == ExecutionStage.Validating && errorCode == "HUMAN_CONTROL")
+            {
+                stage = ExecutionStage.NotStarted;
+                worldSnap = null;
+                verification = null;
+            }
             return new CommandResultDto
             {
                 protocolVersion = BridgeProtocol.ProtocolVersion,

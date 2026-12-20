@@ -228,6 +228,54 @@ namespace ChronoArkGameBridge
                 ReferenceEquals(foregroundWindow, snapshotWindow);
         }
 
+        // A target-specific signal (notably a BuyWindow) may never exist if the walk
+        // stopped before dispatch. Sample the interruption until its UI is observable.
+        internal static void BindPathInterruption(WorldTriggerResult result, LocomotionJob job,
+            bool interact, int x, int y, Func<bool> sameField, Func<bool> sameRun,
+            object previousBattle, Func<object> activeBattle, bool bossIntro = false)
+        {
+            var before = result.beforeSnapshot;
+            var targetSignal = result.frameSignal;
+            var target = result.customSettleEvaluator;
+            Func<bool> dispatched = () => !ReferenceEquals(job.TriggeredEvent, null) ||
+                job.PathStopReason == "BOSS_ENTER" || job.RedWildernessTouched;
+            result.frameSignal = () => !dispatched() && (interact || IsPathInterruption(job.PathStopReason))
+                ? new object() : targetSignal();
+            result.customSettleEvaluator = (latest, deadline) =>
+            {
+                if (dispatched()) return target(latest, deadline);
+                string reason = job.PathStopReason;
+                bool battle = latest != null && IsBattleScene(latest.sceneMode);
+                bool menu = latest != null && (latest.sceneMode == "char_stat" ||
+                    (latest.sceneMode == "overworld" && latest.overworld != null && latest.overworld.fullMapOpen));
+                bool bossDialogue = bossIntro && reason == "MODAL_OPENED" &&
+                    latest != null && latest.sceneMode == "dialogue";
+                if (bossDialogue || (!interact && !battle && !menu && reason != "ENCOUNTER_TRIGGERED"))
+                    return target(latest, deadline);
+
+                bool fresh = latest != null && !string.IsNullOrEmpty(before.sessionId) &&
+                    latest.sessionId == before.sessionId && latest.sequence > before.sequence &&
+                    WorldStateReader.IsValidStateHash(latest.stateHash) && sameRun();
+                if (fresh && battle)
+                {
+                    var current = activeBattle();
+                    if (latest.sceneMode == "battle" && current != null && !ReferenceEquals(previousBattle, current) &&
+                        before.runMeta != null && latest.runMeta != null && !string.IsNullOrEmpty(before.runMeta.stageKey) &&
+                        latest.runMeta.stageKey == before.runMeta.stageKey && latest.runMeta.stageNum == before.runMeta.stageNum)
+                        return EvaluatePathMove(latest, deadline, true, x, y, reason, job.PathDistance, job.Detail);
+                }
+                else if (fresh && menu && sameField())
+                    return EvaluatePathMove(latest, deadline, true, x, y, "MODAL_OPENED", job.PathDistance, job.Detail);
+                else if (fresh && reason == "MODAL_OPENED" && latest.sceneMode != "store" && sameField())
+                    return EvaluatePathMove(latest, deadline, true, x, y, reason, job.PathDistance, job.Detail);
+
+                return deadline || (interact && !IsPathInterruption(reason) && !battle)
+                    ? CustomSettleDecision.Unknown(500, "LOCOMOTION_UNVERIFIED",
+                        "Could not verify the interruption before target dispatch.", "LOCOMOTION_UNVERIFIED", job.Detail)
+                    : CustomSettleDecision.Continue();
+            };
+        }
+
         internal static void BindStoreOpening(WorldTriggerResult result, Func<object> boundBuyWindow, Func<string> detail)
         {
             result.frameSignal = boundBuyWindow;

@@ -22,17 +22,146 @@ namespace ChronoArkGameBridge
                 ext is S_ShadowPriest_12 || ext is S_ShadowPriest_3);
         }
 
+        internal static bool TryReadTargetTypeKey(Skill skill, out string key)
+        {
+            key = null;
+            if (!GameStateReader.CompleteExtensions(skill) || skill.MySkill == null ||
+                skill.MySkill.Target == null || ReferenceEquals(skill.Master, null)) return false;
+            key = skill.TargetTypeKey;
+            return !string.IsNullOrEmpty(key);
+        }
+
         internal static bool CanSelectTarget(BattleChar candidate, Skill skill)
         {
-            if (!BattleSystem.IsSelect(candidate, skill)) return false;
+            Stat stats = GameStateReader.CachedStat(candidate);
+            if (stats == null || stats.Vanish || skill == null || skill.MySkill == null ||
+                ReferenceEquals(skill.Master, null) || skill.Master.Info == null || skill.AllExtendeds == null) return false;
+            string type;
+            if (!TryReadTargetTypeKey(skill, out type)) return false;
+            bool same = skill.Master.Info.Ally == candidate.Info.Ally;
+            bool other = !ReferenceEquals(candidate, skill.Master);
+            bool allowed;
+            if (type == GDEItemKeys.s_targettype_deathally)
+                allowed = other && candidate.Info.Incapacitated;
+            else if (candidate.IsDead) return false;
+            else if (type == GDEItemKeys.s_targettype_self) allowed = ReferenceEquals(skill.Master.Info, candidate.Info);
+            else if (type == GDEItemKeys.s_targettype_all) allowed = true;
+            else if (type == GDEItemKeys.s_targettype_all_ally || type == GDEItemKeys.s_targettype_ally) allowed = same;
+            else if (type == GDEItemKeys.s_targettype_otherally) allowed = same && other;
+            else if (type == GDEItemKeys.s_targettype_all_enemy || type == GDEItemKeys.s_targettype_random_enemy) allowed = !same;
+            else if (type == GDEItemKeys.s_targettype_all_onetarget) allowed = same || EnemyTarget(candidate, skill, stats);
+            else allowed = !same && (type == GDEItemKeys.s_targettype_enemy ||
+                type == GDEItemKeys.s_targettype_enemy_PlusRandom) && EnemyTarget(candidate, skill, stats);
+            if (!allowed) return false;
+            foreach (Skill_Extended ext in skill.AllExtendeds)
+                if (!ExtensionAllows(ext, candidate)) return false;
             bool phoenix = candidate.Info != null && candidate.Info.KeyData == GDEItemKeys.Character_Phoenix;
             return AllowsTargetClick(phoenix, phoenix ? candidate.HP : 0, skill.AllExtendeds);
         }
+
+        // Mirror TargetSelectCheck without native interface dispatch or team cache refresh.
+        private static bool EnemyTarget(BattleChar candidate, Skill skill, Stat stats)
+        {
+            if (skill.ForceAction) return true;
+            var enemy = candidate as BattleEnemy;
+            if (ReferenceEquals(enemy, null)) return false;
+            var team = enemy.MyTeam ?? (ReferenceEquals(BattleSystem.instance, null) ? null : BattleSystem.instance.EnemyTeam);
+            var enemies = GameStateReader.LivingEnemies(team);
+            bool taunt = GameStateReader.HasTaunt(enemy);
+            foreach (Skill_Extended ext in skill.AllExtendeds)
+            {
+                if (ext is Extended_SilverStein_0)
+                    return !taunt || !enemies.Exists(e => !GameStateReader.HasTaunt(e));
+                if (ext is IP_ForceEnemyTargetSelect) return false;
+            }
+            if (taunt || stats.IgnoreTaunt_EnemySelf || GameStateReader.IgnoresTaunt(skill)) return true;
+            if (team == null || team.Chars == null) return false;
+            if (!enemies.Exists(GameStateReader.HasTaunt)) return true;
+            // GetBuffs dereferences each entry and the tag of each debuff.
+            if (enemy.Buffs == null || enemy.Buffs.Exists(b => !GameStateReader.CompleteBuff(b) ||
+                (b.BuffData.Debuff && b.BuffData.BuffTag == null))) return false;
+            if (skill.AllExtendeds.Exists(e => e is S_Hein_9) &&
+                (enemy.GetBuffs(BattleChar.GETBUFFTYPE.DEBUFF, false, false).Count > 0 ||
+                (stats.maxhp > 0 && enemy.Info.Hp <= stats.maxhp * 0.5f))) return true;
+            return skill.Master.Buffs != null && skill.Master.Buffs.Exists(b => b is B_Control_11_T && !b.DestroyBuff)
+                && (enemy.Buffs.Exists(b => b != null && !b.DestroyBuff && b.BuffData != null &&
+                    b.BuffData.Key == GDEItemKeys.Buff_B_Control_P) ||
+                    enemy.GetBuffs(BattleChar.GETBUFFTYPE.CC, false, false).Count > 0);
+        }
+
+        internal static bool ExtensionAllows(Skill_Extended ext, BattleChar target)
+        {
+            if (ext == null) return false;
+            var method = ext.GetType().GetMethod("TargetSelectExcept", new[] { typeof(BattleChar) });
+            if (method == null) return false;
+            Type rule = method.DeclaringType;
+            if (rule == typeof(Skill_Extended)) return true;
+            if (rule == typeof(S_Shiranui_0)) return target.Info.KeyData != GDEItemKeys.Character_AllyDoll;
+            if (rule == typeof(S_Shiranui_BonusBase))
+            {
+                if (((S_Shiranui_BonusBase)ext).isRelicSkill || target.Info.KeyData != GDEItemKeys.Character_AllyDoll)
+                    return true;
+                var difficulty = GameStateReader.ReadDifficulty(SaveManager.savemanager);
+                return difficulty.HasValue && difficulty.Value != 2;
+            }
+            if (rule == typeof(S_Story_Witch_P_0))
+            {
+                var battle = BattleSystem.instance;
+                bool? open = BattleActionGate.ReadActionWindow(battle);
+                return open == false || (open == true && battle.TurnNum < 3 && target.Info.KeyData == GDEItemKeys.Character_Lian);
+            }
+            if (rule == typeof(TutorialFastheal)) return TutorialAllows(BattleSystem.instance, target);
+            if (rule == typeof(S_Momori_1)) return !(target is BattleEnemy) || GameStateReader.HasTaunt((BattleEnemy)target);
+            if (rule == typeof(S_Queen_11)) return target.GetBuffs(BattleChar.GETBUFFTYPE.DEBUFF, false, false).Count != 0;
+            if (rule == typeof(S_LBossFirst_LucySwordremove)) return target.Info.KeyData == GDEItemKeys.Enemy_LBossFirst_Summons_0;
+            if (rule == typeof(S_LbossFirst_NextPhase_Lucy) || rule == typeof(S_LBossFirst_Phase3_LastAttack))
+                return target.Info.KeyData == GDEItemKeys.Enemy_LBossFirst;
+            string role = rule == typeof(S_Potion_Battle) ? GDEItemKeys.CharRole_Role_DPS :
+                rule == typeof(S_Potion_Healer) ? GDEItemKeys.CharRole_Role_Support :
+                rule == typeof(S_Potion_Tanker) ? GDEItemKeys.CharRole_Role_Tank : null;
+            return role != null && target.Info.GetData != null && target.Info.GetData.Role != null &&
+                target.Info.GetData.Role.Key == role;
+        }
+
+        private static bool TutorialAllows(BattleSystem battle, BattleChar target)
+        {
+            if (battle == null || battle.BattleExtended == null || battle.BattleExtended.Count == 0 ||
+                battle.AllyTeam == null || battle.AllyTeam.Chars == null) return false;
+            var tutorial = battle.BattleExtended[0] as Queue_TutorialBattle1;
+            if (tutorial == null) return false;
+            int index = 0;
+            foreach (var ally in battle.AllyTeam.Chars)
+            {
+                if (ally == null || ally.Info == null) return false;
+                if (ally.IsDead) continue;
+                var stats = GameStateReader.CachedStat(ally);
+                if (stats == null) return false;
+                if (stats.Vanish) continue;
+                if (ReferenceEquals(ally, target))
+                    return tutorial.Fasthealflag == 0 ? index != 1 && index != 2 :
+                        tutorial.Fasthealflag != 1 || (index != 0 && index != 2);
+                index++;
+            }
+            return false;
+        }
+
         internal const string TargetModeNoTargetImmediate = "no_target_immediate";
         internal const string TargetModeNoTargetConfirm = "no_target_confirm";
         internal const string TargetModeSingleHandCard = "single_hand_card";
         internal const string TargetModeAllHandCards = "all_hand_cards";
         internal const string TargetModeUnsupported = "unsupported";
+        internal const string ObserverDegraded = "BATTLE_OBSERVER_DEGRADED";
+
+        // Only ordinary counting plays have an independent, synchronous HasNewCardCast
+        // witness. Scripted victories and hand-target plays require BOUND_SKILL_USED.
+        internal static bool CanObservePlay(BattleSystem battle, GameStateSnapshot state, Skill skill,
+            string targetMode, bool observerReady)
+        {
+            return observerReady || (targetMode != TargetModeSingleHandCard && battle.CastSkills != null &&
+                !BattleTerminalSettlement.UsesScriptedVictory(state.victoryQueue) &&
+                GameStateReader.CompleteExtensions(skill) && !BattleTerminalSettlement.RequiresRefusalObserver(skill.Master) &&
+                skill.Counting > 0);
+        }
 
         private readonly BattleEntityRegistry registry;
 
@@ -127,13 +256,7 @@ namespace ChronoArkGameBridge
             }
 
             List<BattleChar> allCandidates = CollectTargetCandidates(battle);
-
-            for (int i = 0; i < allyTeam.Skills.Count; i++)
-            {
-                Skill skill = allyTeam.Skills[i];
-                HandCardDto cardDto = (snapshot.hand != null && i < snapshot.hand.Count) ? snapshot.hand[i] : null;
-                result.cards.Add(EvaluateCard(battle, snapshot.hand, skill, cardDto, i, result.ready, result.readinessReason, allCandidates));
-            }
+            AddCardActions(result, battle, snapshot, allCandidates, BattleTerminalSettlement.Health().ready);
 
             // Enumerate Fixed Abilities (Phase 1)
             if (allyTeam.Chars != null)
@@ -141,7 +264,7 @@ namespace ChronoArkGameBridge
                 for (int i = 0; i < allyTeam.Chars.Count; i++)
                 {
                     BattleAlly ally = allyTeam.Chars[i] as BattleAlly;
-                    if (ally == null || ally.Dummy || ally.IsDead) continue;
+                    if (ally == null || ally.Info == null || ally.Dummy || ally.IsDead) continue;
                     AvailableFixedAbilityDto fixedAction = EvaluateFixedAbility(snapshot, ally, result.ready, result.readinessReason, allCandidates);
                     if (fixedAction != null)
                     {
@@ -150,7 +273,7 @@ namespace ChronoArkGameBridge
                 }
             }
 
-            if (modal != null && modal.optionsComplete && modal.options != null)
+            if (modal != null && modal.optionsComplete && modal.unreadableOptionCount == 0 && modal.options != null)
             {
                 for (int i = 0; i < modal.options.Count; i++)
                 {
@@ -165,14 +288,14 @@ namespace ChronoArkGameBridge
         {
             SkillButton button = skill != null ? skill.MyButton : null;
             BattleChar owner = skill != null ? skill.Master : null;
-            Stat ownerStat = owner != null ? owner.GetStat : null;
+            Stat ownerStat = GameStateReader.CachedStat(owner);
             string blockedReason = null;
             if (team.DiscardCount <= 0)
                 blockedReason = "EXCHANGE_COUNT_EXHAUSTED";
-            else if (button == null || !ReferenceEquals(button.Myskill, skill) || !button.isActiveAndEnabled ||
-                !button.CanWaste || button.AlreadyWasted || button.CharStatView || button.IsNowCasting ||
-                button.MainAni == null || button.WasteButton == null || button.transform.parent == null ||
-                !ReferenceEquals(skill.MyTeam, team) || skill.BasicSkill || skill.NoExchange ||
+            // SkillButton.Update already folds BasicSkill and NoExchange into CanWaste.
+            // For a masked row only the public control may supply that restriction.
+            else if (!GameStateReader.CompleteHandSkill(skill) || button == null || !ReferenceEquals(button.Myskill, skill) || !SwapButtonReady(button) ||
+                !ReferenceEquals(skill.MyTeam, team) || (!card.masked && (skill.BasicSkill || skill.NoExchange)) ||
                 owner == null || owner.IsDead || ownerStat == null)
                 blockedReason = "CARD_CANNOT_BE_EXCHANGED";
 
@@ -182,10 +305,37 @@ namespace ChronoArkGameBridge
             {
                 cardInstanceId = card.instanceId,
                 enabled = blockedReason == null,
-                blockedReason = blockedReason,
+                blockedReason = card.masked && blockedReason != null && team.DiscardCount > 0
+                    ? "CARD_MASKED_OR_BUTTON_NOT_READY" : blockedReason,
                 discardOnly = !card.masked && ownerStat != null ? (bool?)skipsReplacement : null,
                 skipsReplacement = skipsReplacement
             };
+        }
+
+        internal void AddCardActions(AvailableActionsDto actions, BattleSystem battle, GameStateSnapshot snapshot,
+            List<BattleChar> candidates, bool observerReady)
+        {
+            var skills = battle.AllyTeam.Skills;
+            for (int i = 0; i < skills.Count; i++)
+            {
+                Skill skill = skills[i];
+                HandCardDto card = snapshot.hand != null && i < snapshot.hand.Count ? snapshot.hand[i] : null;
+                var action = EvaluateCard(battle, snapshot.hand, skill, card, i,
+                    actions.ready, actions.readinessReason, candidates);
+                if (action.feasible && !CanObservePlay(battle, snapshot, skill, action.targetMode, observerReady))
+                {
+                    action.feasible = false;
+                    action.blockedReason = ObserverDegraded;
+                }
+                actions.cards.Add(action);
+            }
+        }
+
+        private static bool SwapButtonReady(SkillButton button)
+        {
+            return button.isActiveAndEnabled && button.CanWaste && !button.AlreadyWasted &&
+                !button.CharStatView && !button.IsNowCasting && button.MainAni != null &&
+                button.WasteButton != null && button.transform.parent != null;
         }
 
         internal static bool IsModalSkillOptionSelectable(Skill skill, bool allowNullButton)
@@ -348,23 +498,24 @@ namespace ChronoArkGameBridge
             return "FIXED_ABILITY_NOT_INTERACTABLE";
         }
 
-        private AvailableFixedAbilityDto EvaluateFixedAbility(
+        internal AvailableFixedAbilityDto EvaluateFixedAbility(
             GameStateSnapshot snapshot,
             BattleAlly ally,
             bool gateReady,
             string gateReason,
-            List<BattleChar> allCandidates)
+            List<BattleChar> allCandidates, Func<BasicSkill, bool> buttonActive = null)
         {
             BasicSkill btn = ally.MyBasicSkill;
-            Skill sk = (btn != null && btn.buttonData != null) ? btn.buttonData : ally.BasicSkill;
-            if (sk == null || sk.MySkill == null) return null;
+            Skill sk = GameStateReader.VisibleFixedSkill(btn, buttonActive);
+            if (sk == null) return null;
 
             string actorId;
             if (!registry.TryGetActorId(ally, out actorId)) return null;
             var actor = snapshot.allies.Find(a => a.id == actorId);
 
-            string targetTypeKey = sk.TargetTypeKey;
-            string targetMode = ClassifyTargetMode(targetTypeKey);
+            string targetTypeKey;
+            string targetMode = TryReadTargetTypeKey(sk, out targetTypeKey) && sk.Master.Info != null
+                ? ClassifyTargetMode(targetTypeKey) : TargetModeUnsupported;
 
             var dto = new AvailableFixedAbilityDto
             {
@@ -373,7 +524,7 @@ namespace ChronoArkGameBridge
                 skillKey = sk.MySkill.Key,
                 name = sk.MySkill.Name,
                 cost = actor != null && actor.fixedAbility != null ? actor.fixedAbility.cost : null,
-                cooldown = btn != null ? btn.CoolDownNum : 0,
+                cooldown = btn.CoolDownNum,
                 targetTypeKey = targetTypeKey,
                 targetMode = targetMode,
                 supported = targetMode != TargetModeUnsupported,
@@ -417,7 +568,7 @@ namespace ChronoArkGameBridge
                 return dto;
             }
 
-            if (btn == null || btn.InActive || !btn.interactable)
+            if (btn.InActive || !btn.interactable)
             {
                 dto.valid = false;
                 dto.feasible = false;
@@ -430,6 +581,13 @@ namespace ChronoArkGameBridge
             {
                 dto.feasible = false;
                 dto.blockedReason = gateReason;
+                return dto;
+            }
+
+            if (BattleTerminalSettlement.RequiresRefusalObserver(ally) && !BattleTerminalSettlement.Health().ready)
+            {
+                dto.feasible = false;
+                dto.blockedReason = ObserverDegraded;
                 return dto;
             }
 
@@ -447,27 +605,17 @@ namespace ChronoArkGameBridge
             string gateReason,
             List<BattleChar> allCandidates, Func<SkillButton, bool> buttonActive = null)
         {
+            bool visible = cardDto != null && !cardDto.masked;
             var action = new AvailableCardActionDto
             {
-                cardInstanceId = cardDto != null ? cardDto.instanceId : registry.GetOrAssignSkillId(skill),
+                cardInstanceId = cardDto != null ? cardDto.instanceId : 0,
                 handIndex = handIndex,
-                key = cardDto != null ? cardDto.key : null,
-                name = cardDto != null ? cardDto.name : null,
-                owner = cardDto != null ? cardDto.owner : null,
-                displayedCost = cardDto != null ? cardDto.displayedCost : null,
-                masked = cardDto == null || cardDto.masked
+                key = visible ? cardDto.key : null,
+                name = visible ? cardDto.name : null,
+                owner = visible ? cardDto.owner : null,
+                displayedCost = visible ? cardDto.displayedCost : null,
+                masked = !visible
             };
-
-            if (skill == null || skill.MySkill == null)
-            {
-                action.valid = false;
-                action.feasible = false;
-                action.supported = false;
-                action.targetMode = TargetModeUnsupported;
-                action.blockedReason = "SKILL_NULL";
-                action.unsupportedReason = "SKILL_NULL";
-                return action;
-            }
 
             if (action.masked)
             {
@@ -477,6 +625,17 @@ namespace ChronoArkGameBridge
                 action.targetMode = TargetModeUnsupported;
                 action.blockedReason = "CARD_MASKED_OR_BUTTON_NOT_READY";
                 action.unsupportedReason = "CARD_MASKED";
+                return action;
+            }
+
+            if (skill == null || skill.MySkill == null)
+            {
+                action.valid = false;
+                action.feasible = false;
+                action.supported = false;
+                action.targetMode = TargetModeUnsupported;
+                action.blockedReason = "SKILL_NULL";
+                action.unsupportedReason = "SKILL_NULL";
                 return action;
             }
 
@@ -503,9 +662,10 @@ namespace ChronoArkGameBridge
                 return action;
             }
 
-            string targetTypeKey = skill.TargetTypeKey;
+            string targetTypeKey;
+            action.targetMode = TryReadTargetTypeKey(skill, out targetTypeKey)
+                ? CardTargetMode(skill.MySkill, targetTypeKey) : TargetModeUnsupported;
             action.targetTypeKey = targetTypeKey;
-            action.targetMode = CardTargetMode(skill.MySkill, targetTypeKey);
 
             if (action.targetMode == TargetModeUnsupported)
             {
@@ -706,7 +866,7 @@ namespace ChronoArkGameBridge
 
         internal static bool IsBattleItemActorCandidate(BattleChar actor, string targetKey, string requiredRole)
         {
-            if (actor.Info == null || actor.GetStat == null || actor.GetStat.Vanish) return false;
+            if (GameStateReader.CachedStat(actor) == null || actor.Info.G_get_stat.Vanish) return false;
             if (requiredRole != null && (actor.Info.GetData == null || actor.Info.GetData.Role == null
                 || actor.Info.GetData.Role.Key != requiredRole)) return false;
             if (targetKey == GDEItemKeys.s_targettype_deathally) return actor.Info.Ally && actor.Info.Incapacitated;
@@ -740,8 +900,9 @@ namespace ChronoArkGameBridge
         internal static bool CanAccelerate(BattleSystem battle, Skill source, Skill target,
             Func<SkillButton, bool> buttonActive = null)
         {
-            return source != null && source.MySkill != null && source.Master != null && source.Master.IsLucy
-                && CardTargetMode(source.MySkill, source.TargetTypeKey) == TargetModeSingleHandCard
+            string key;
+            return TryReadTargetTypeKey(source, out key) && source.Master.IsLucy
+                && CardTargetMode(source.MySkill, key) == TargetModeSingleHandCard
                 && source.MySkill.Target != null && source.MySkill.Target.Key == GDEItemKeys.s_targettype_skill
                 && source.Counting == 0 && target != null && !ReferenceEquals(source, target)
                 && battle.AllyTeam.Skills.Contains(target) && IsHandTargetButton(target, buttonActive)
@@ -779,8 +940,8 @@ namespace ChronoArkGameBridge
             bool armor = source != null && source.HP <= 0 && !source.Dummy && !source.IsLucyNoC &&
                 tank.Ai is AI_MBoss2_0_0 && target.Buffs.Exists(buff => buff is B_S2_Tank_P && !buff.DestroyBuff);
             if (!armor && !target.Buffs.Exists(VisibleKingImmunity)) return;
-            try { if (skill.TargetDamageView <= 0) return; }
-            catch (Exception) { return; }
+            // IsDamage reads the declared effect and extension flags only.
+            if (skill.MySkill.Effect_Target == null || !skill.IsDamage) return;
             if (immuneTargets == null) immuneTargets = new List<string>();
             immuneTargets.Add(id);
         }
@@ -824,7 +985,7 @@ namespace ChronoArkGameBridge
         private static string DiagnoseUnplayableReason(BattleSystem battle, Skill skill, int? displayedCost)
         {
             if (skill.NotAvailable) return "SKILL_NOT_AVAILABLE";
-            if (skill.Master != null && skill.Master.GetStat != null && skill.Master.GetStat.Stun && !skill.CanUseStun)
+            if (GameStateReader.CachedStat(skill.Master) != null && skill.Master.Info.G_get_stat.Stun && !skill.CanUseStun)
             {
                 return "CASTER_STUNNED";
             }
@@ -835,7 +996,7 @@ namespace ChronoArkGameBridge
             return "BUTTON_NOT_INTERACTABLE";
         }
 
-        private static List<BattleChar> CollectTargetCandidates(BattleSystem battle)
+        internal static List<BattleChar> CollectTargetCandidates(BattleSystem battle)
         {
             var list = new List<BattleChar>();
             if (battle.AllyTeam != null && battle.AllyTeam.Chars != null)
@@ -843,11 +1004,11 @@ namespace ChronoArkGameBridge
                 for (int i = 0; i < battle.AllyTeam.Chars.Count; i++)
                 {
                     BattleChar ally = battle.AllyTeam.Chars[i];
-                    if (ally != null && !ally.Dummy) list.Add(ally);
+                    if (ally != null && ally.Info != null && !ally.Dummy) list.Add(ally);
                 }
             }
 
-            List<BattleEnemy> enemies = battle.EnemyList;
+            List<BattleEnemy> enemies = GameStateReader.LivingEnemies(battle.EnemyTeam);
             if (enemies != null)
             {
                 for (int i = 0; i < enemies.Count; i++)

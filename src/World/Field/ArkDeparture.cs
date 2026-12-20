@@ -114,27 +114,37 @@ namespace ChronoArkGameBridge
                 current.hall == walk.hall && current.transport == walk.transport && current.continuation == walk.continuation;
         }
 
-        private bool TryTriggerHopeDoor(HopeDoorWalk walk, PlayerController player, Collider2D collider)
+        private bool TryTriggerHopeDoor(LocomotionJob job, HopeDoorWalk walk, PlayerController player, Collider2D collider)
         {
             var trigger = ArkTriggerCollider(walk.target);
             var contact = collider.Distance(trigger);
             if (!HopeDoorReached(contact.isValid && contact.isOverlapped, player.Coll == trigger, PlayerController.ObjectSelected))
                 return false;
 
-            StopWalkingMotion(player);
-            walk.triggered = true;
-            if (walk.transport != null)
+            return InvokeHopeDoor(job, () =>
             {
-                // GoArk already opened the confirmed HopeModeUI. Its second invocation resets
-                // the run and opens that panel again. Use the bound door's native map callback.
-                walk.transport.GoMapBlack(1f);
-            }
-            else
-            {
-                hopeContinuation = null;
-                walk.target.EventTrigger();
-                AwaitPartyRefresh(walk.continuation.resume, walk.continuation.resume.NowStageMapKey);
-            }
+                walk.triggered = true;
+                if (walk.transport != null)
+                {
+                    // GoArk already opened the confirmed HopeModeUI. Its second invocation resets
+                    // the run and opens that panel again. Use the bound door's native map callback.
+                    walk.transport.GoMapBlack(1f);
+                }
+                else
+                {
+                    hopeContinuation = null;
+                    walk.target.EventTrigger();
+                    AwaitPartyRefresh(walk.continuation.resume, walk.continuation.resume.NowStageMapKey);
+                }
+            });
+        }
+
+        internal static bool InvokeHopeDoor(LocomotionJob job, Action native)
+        {
+            // Initial overlap can reach the door before the first movement or yield.
+            job.ReleaseMotion();
+            if (!job.TryBeginWrite()) return false;
+            native();
             return true;
         }
 
@@ -320,12 +330,60 @@ namespace ChronoArkGameBridge
                 (camera.cullingMask & (1 << r.gameObject.layer)) != 0 && GeometryUtility.TestPlanesAABB(planes, r.bounds));
         }
 
+        private static WorldTriggerResult RejectArkWalk(WorldSnapshotDto before, LocomotionJob job, string code, string reason)
+        {
+            job.PathStopReason = reason;
+            job.Complete(false, false, "The Ark passage could not be bound.", code, 409);
+            return WorldTriggerResult.WithLocomotion(before, job);
+        }
+
+        internal static void InvokeArkPassage(LocomotionJob job, EventObject target, string blocked, Action native)
+        {
+            if (blocked != null || !job.TryBeginWrite())
+            {
+                job.PathStopReason = blocked ?? "cancelled";
+                return;
+            }
+            // EventTrigger queues EventCo. Even a throwing call can already have
+            // enqueued it, so mark dispatch immediately before crossing into native code.
+            job.TriggeredEvent = target;
+            job.PathStopReason = "native_exception";
+            try { native(); }
+            catch (Exception) { return; }
+            job.PathStopReason = "reached";
+        }
+
+        private static string ArkPassageTrace(LocomotionJob job, bool candidate, string check)
+        {
+            string stop = job.Interruption != null ? "permission" : job.DeadlineReached ? "timeout" :
+                job.PathStopReason ?? "interrupted";
+            return "Ark passage invoked=" + (job.PassageNotInvoked ? "false" : "true") +
+                " walkStop=" + stop + " candidate=" + (candidate ? "true" : "false") + " check=" + check;
+        }
+
+        internal static WorldTriggerResult PendingArkPassage(WorldSnapshotDto before, LocomotionJob job,
+            Func<WorldSnapshotDto, bool, CustomSettleDecision> evaluate)
+        {
+            bool expedition = job.Passage == ArkPassage.ExpeditionPortal;
+            var result = WorldTriggerResult.PendingEvaluation(before, "Ark passage", (after, timeout) =>
+            {
+                if (job.PathStopReason == "native_exception")
+                    return ArkPassageUnknown(expedition, "The native Ark passage call failed.", ArkPassageTrace(job, false, "native"));
+                return evaluate(after, timeout);
+            });
+            result.unreadableDecision = ArkPassageUnknown(expedition, "Settlement observation unavailable.");
+            result.locomotionJob = job;
+            result.settleThroughRequestTimeout = true;
+            return result;
+        }
+
         private WorldTriggerResult ExecArkPassage(WorldSnapshotDto before, ArkCode ark, EventObject target, ArkPassage passage)
         {
+            var job = new LocomotionJob(10000) { Passage = passage };
             ArkPassageRoute route;
             string blocked = BindArkPassage(before, ark, target, passage, out route);
             if (blocked != null)
-                return WorldTriggerResult.Reject(409, blocked, "The Ark passage cannot be invoked in the current state.", before);
+                return RejectArkWalk(before, job, blocked, "binding");
 
             var field = FieldSystem.instance;
             var player = field.Playercontrol;
@@ -338,51 +396,52 @@ namespace ChronoArkGameBridge
 
             ProtectedLedger ledger = expedition ? null : ProtectedLedger.Capture(save, true);
             if (!expedition && ledger == null)
-                return WorldTriggerResult.Reject(409, "ARK_PASSAGE_BINDING_UNVERIFIED", "The current party and resources could not be bound.", before);
+                return RejectArkWalk(before, job, "ARK_PASSAGE_BINDING_UNVERIFIED", "ledger");
             var party = before.party != null ? before.party.Select(p => p.key).ToList() : new List<string>();
             var skills = before.lucySkills != null ? new List<string>(before.lucySkills) : new List<string>();
             var stability = new HandoffStability(Time.frameCount, before.sequence);
-            var job = new LocomotionJob(10000);
-            bool invocationReturned = false;
-            var result = WorldTriggerResult.PendingEvaluation(before, "Ark passage", (after, timeout) =>
+            var result = PendingArkPassage(before, job, (after, timeout) =>
             {
-                if (!save.Matches()) return ArkPassageUnknown(expedition, "Active save changed during passage.");
+                if (!save.Matches())
+                    return ArkPassageUnknown(expedition, "Active save changed during passage.", ArkPassageTrace(job, false, "save"));
                 var stage = StageSystem.instance;
                 object owner = expedition ? (stage != null ? stage.Map : null) : (object)destination;
                 var position = field != null && field.Player != null ? field.Player.transform.position : Vector3.zero;
-                bool candidate = invocationReturned && field != null && FieldSystem.instance == field &&
-                    (ArkFieldClear(field) || expedition && StageArrivalModal(after))
-                    && ArkRendered(field.Player, field.MainCamera)
-                    && (expedition
-                        ? stage != null && stage.Map != null && field.FieldAllyAlign != null && field.FieldAllyAlign.activeInHierarchy
-                        : field.NowMap == destination && destination.gameObject.activeInHierarchy && !source.gameObject.activeInHierarchy);
+                bool clear = field != null && FieldSystem.instance == field &&
+                    (ArkFieldClear(field) || expedition && StageArrivalModal(after));
+                bool rendered = clear && ArkRendered(field.Player, field.MainCamera);
+                bool candidate = rendered && (expedition
+                    ? stage != null && stage.Map != null && field.FieldAllyAlign != null && field.FieldAllyAlign.activeInHierarchy
+                    : destination != null && source != null && field.NowMap == destination &&
+                      destination.gameObject.activeInHierarchy && !source.gameObject.activeInHierarchy);
                 bool matches = candidate && ArkPassageDestination(passage, before, after, party, skills);
                 if (matches && !expedition && !ledger.Same(ProtectedLedger.Capture(save, true)))
-                    return ArkPassageUnknown(false, "Protected party or resources changed during Ark navigation.");
-                return SettleArkPassage(passage, stability, matches, owner, position, Time.frameCount,
+                    return ArkPassageUnknown(false, "Protected party or resources changed during Ark navigation.",
+                        ArkPassageTrace(job, true, "ledger"));
+                var decision = SettleArkPassage(passage, stability, matches, owner, position, Time.frameCount,
                     after != null ? after.sequence : before.sequence, timeout);
+                if (decision.done) decision.detail = ArkPassageTrace(job, candidate, !clear ? "field" :
+                    !rendered ? "render" : !candidate ? "map" : !matches ? "snapshot" : decision.ok ? "settled" : "stability");
+                return decision;
             });
-            result.unreadableDecision = ArkPassageUnknown(expedition, "Settlement observation unavailable.");
-            result.locomotionJob = job;
-            result.settleThroughRequestTimeout = true;
             var walk = field.StartCoroutine(WalkToPointAndInteractCoroutine(field, player, target, job, () =>
             {
-                if (FieldSystem.instance != field || field.NowMap != source || !save.Matches() || !ArkFieldClear(field)
-                    || !CanInvokeArkPassage(ark, target, passage, source, destination, move, door, save)
-                    || (expedition && !ArkPassagePartyAndSkillsMatch(captureWorldOnMainThread(), party, skills))
-                    || (!expedition && !ledger.Same(ProtectedLedger.Capture(save, true)))) return false;
-
-                if (passage == ArkPassage.HallEntrance)
+                string reason = null;
+                if (FieldSystem.instance != field || field.NowMap != source) reason = "source";
+                else if (!save.Matches()) reason = "save";
+                else if (!ArkFieldClear(field)) reason = "field";
+                else if (!CanInvokeArkPassage(ark, target, passage, source, destination, move, door, save)) reason = "binding";
+                else if (expedition && !ArkPassagePartyAndSkillsMatch(captureWorldOnMainThread(), party, skills)) reason = "party";
+                else if (!expedition && !ledger.Same(ProtectedLedger.Capture(save, true))) reason = "ledger";
+                InvokeArkPassage(job, target, reason, () =>
                 {
                     // Split the two verified callbacks. Transport first, then publish GoArk
                     // once the hall settles and only for an unprepared party.
-                    move.GoMapBlack(1f);
-                }
-                else target.EventTrigger();
-                invocationReturned = true;
-                return true;
+                    if (passage == ArkPassage.HallEntrance) move.GoMapBlack(1f);
+                    else target.EventTrigger();
+                });
             }));
-            BindWalkStop(job, field, player, walk);
+            BindWalkStop(job, field, walk);
             return result;
         }
 
@@ -473,9 +532,9 @@ namespace ChronoArkGameBridge
                 && ArkPassagePartyAndSkillsMatch(after, party, skills);
         }
 
-        private static CustomSettleDecision ArkPassageUnknown(bool expedition, string message)
+        private static CustomSettleDecision ArkPassageUnknown(bool expedition, string message, string detail = null)
         {
-            var d = CustomSettleDecision.Unknown(409, "ACTION_EVIDENCE_UNVERIFIED", message, "ARK_PASSAGE_UNVERIFIED");
+            var d = CustomSettleDecision.Unknown(409, "ACTION_EVIDENCE_UNVERIFIED", message, "ARK_PASSAGE_UNVERIFIED", detail);
             d.riskTier = expedition ? "IRREVERSIBLE" : "REVERSIBLE";
             d.retryPolicy = "DO_NOT_RETRY_SAME_INTENT";
             return d;

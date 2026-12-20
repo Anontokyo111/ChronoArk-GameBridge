@@ -15,29 +15,46 @@ namespace ChronoArkGameBridge
                 : ExecWorldSelectSkill(before, p);
         }
 
+        private static Button ActiveSelection(SelectButtons ui, int index, int expectedCount)
+        {
+            var buttons = ui.GetComponentsInChildren<SelectButton_Btn>(false);
+            int count = 0;
+            Button selected = null;
+            foreach (var row in buttons)
+            {
+                if (row == null || !row.gameObject.activeInHierarchy) continue;
+                if (count++ == index) selected = row.mybtn;
+            }
+            return count == expectedCount ? selected : null;
+        }
+
+        internal static WorldTriggerResult ValidateSelection(WorldSnapshotDto before, CommandPayload p)
+        {
+            if (before.sceneMode != "select_buttons" || before.selectButtons == null)
+                return WorldTriggerResult.Reject(409, "SELECT_BUTTONS_NOT_ACTIVE", "SelectButtons is not active.", before);
+            if (!p.optionIndex.HasValue) return WorldTriggerResult.Reject(400, "MISSING_OPTION_INDEX", "payload.optionIndex is required.", before);
+            int index = p.optionIndex.Value;
+            if (index < 0 || before.selectButtons.options == null || index >= before.selectButtons.options.Count)
+                return WorldTriggerResult.Reject(400, "INVALID_OPTION_INDEX", "SelectButtons index out of range.", before);
+            var option = before.selectButtons.options[index];
+            if (option == null || option.index != index || !option.interactable)
+                return WorldTriggerResult.Reject(409, "BUTTON_NOT_INTERACTABLE", "No enabled option at this index.", before);
+            return null;
+        }
+
         private WorldTriggerResult ExecSelectButtonClick(WorldSnapshotDto before, CommandPayload p)
         {
+            var rejection = ValidateSelection(before, p);
+            if (rejection != null) return rejection;
             SelectButtons ui = WorldStateReader.FindActive<SelectButtons>();
             if (ui == null) return WorldTriggerResult.Reject(409, "SELECT_BUTTONS_NOT_ACTIVE", "SelectButtons is not active.", before);
-            if (!p.optionIndex.HasValue) return WorldTriggerResult.Reject(400, "MISSING_OPTION_INDEX", "payload.optionIndex is required.", before);
-
-            SelectButton_Btn[] btns = ui.GetComponentsInChildren<SelectButton_Btn>(false);
-            var active = new List<SelectButton_Btn>();
-            for (int i = 0; i < btns.Length; i++)
-            {
-                if (btns[i] != null && btns[i].gameObject.activeInHierarchy) active.Add(btns[i]);
-            }
-            if (p.optionIndex.Value < 0 || p.optionIndex.Value >= active.Count)
-            {
-                return WorldTriggerResult.Reject(400, "INVALID_OPTION_INDEX", "SelectButtons index out of range.", before);
-            }
-            SelectButton_Btn btn = active[p.optionIndex.Value];
-            if (btn.mybtn == null || !btn.mybtn.interactable)
+            UI foreground = ActiveForeground();
+            var button = ActiveSelection(ui, p.optionIndex.Value, before.selectButtons.options.Count);
+            if (!WorldStateReader.SelectionReady(button))
             {
                 return WorldTriggerResult.Reject(409, "BUTTON_NOT_INTERACTABLE", "Button is not interactable.", before);
             }
-            UI foreground = ActiveForeground();
-            btn.mybtn.onClick.Invoke();
+            button.onClick.Invoke();
             return VerifyTransition(before, "select_button=" + p.optionIndex.Value,
                 "SELECT_BUTTON_TRANSITION", "SELECT_BUTTON_CLICK_UNVERIFIED",
                 "UNKNOWN", "DO_NOT_RETRY_SAME_INTENT", latest =>
@@ -395,11 +412,22 @@ namespace ChronoArkGameBridge
             return true;
         }
 
+        internal static WorldTriggerResult CancelPopupByBack(WorldSnapshotDto before, string uiName,
+            bool disableBack, Action back, Func<bool> closed)
+        {
+            if (disableBack)
+                return WorldTriggerResult.Reject(409, "CANCEL_UNAVAILABLE", "The popup disables Back.", before);
+            back();
+            return VerifyTransition(before, "UIManager.BackButton", "UI_CANCELLED", "UI_CANCEL_UNVERIFIED",
+                "REVERSIBLE", "REOBSERVE_AND_DECIDE", latest => closed(),
+                new List<string> { "ui_closed:" + uiName });
+        }
+
         private WorldTriggerResult ExecWorldCancelUi(WorldSnapshotDto before)
         {
             if (WorldStateReader.IsPopupSnapshot(before, typeof(UnlockWindow).Name))
             {
-                var unlock = WorldStateReader.ResolveActivePopupRoot() as UnlockWindow;
+                var unlock = WorldStateReader.ForegroundUnlock();
                 if (unlock == null || !ConfirmBoundUnlock(before, unlock.GetInstanceID(), unlock.Delete))
                     return WorldTriggerResult.Reject(409, "STALE_STATE", "The unlock window has changed.", before);
                 return VerifyTransition(before, "UnlockWindow.Delete", "UI_CANCELLED", "UI_CANCEL_UNVERIFIED",
@@ -437,6 +465,29 @@ namespace ChronoArkGameBridge
                     "REVERSIBLE", "REOBSERVE_AND_DECIDE", latest => !WindowActive(enfComp),
                     new List<string> { "ui_closed:UI_EnforceComplete" });
             }
+            if (before.sceneMode == "modal_popup" || before.sceneMode == "hope_mode")
+            {
+                UI popup = WorldStateReader.ResolveActivePopupRoot();
+                if (popup == null || !WorldStateReader.IsPopupSnapshot(before, popup.GetType().Name) ||
+                    before.eventOutcomeWindowInstanceId != popup.GetInstanceID())
+                    return WorldTriggerResult.Reject(409, "STALE_STATE", "The popup has changed.", before);
+                var campItems = popup as UI_Camp;
+                if (campItems != null)
+                {
+                    if (campItems.DisableBack)
+                        return WorldTriggerResult.Reject(409, "CANCEL_UNAVAILABLE", "The camp panel disables Back.", before);
+                    campItems.Delete();
+                    return VerifyTransition(before, "UI_Camp.Delete", "UI_CANCELLED", "UI_CANCEL_UNVERIFIED",
+                        "REVERSIBLE", "REOBSERVE_AND_DECIDE",
+                        latest => !WorldStateReader.IsPopupSnapshot(latest, typeof(UI_Camp).Name)
+                            && (!WindowActive(campItems) || campItems.Destoryed),
+                        new List<string> { "ui_closed:UI_Camp" });
+                }
+                if (!ReferenceEquals(popup, UIManager.NowActiveUI))
+                    return WorldTriggerResult.Reject(409, "STALE_STATE", "The popup lost focus.", before);
+                return CancelPopupByBack(before, popup.GetType().Name, popup.DisableBack,
+                    () => UIManager.BackButton(), () => !WindowActive(popup));
+            }
             SelectSkillList ssl = WorldStateReader.FindActive<SelectSkillList>();
             if (ssl != null && !ssl.Destoryed)
                 return CancelNativeSkillSelector(before, ssl);
@@ -468,33 +519,11 @@ namespace ChronoArkGameBridge
                     "REVERSIBLE", "REOBSERVE_AND_DECIDE", latest => !WindowActive(sb),
                     new List<string> { "ui_closed:SelectButtons" });
             }
-            if (WorldStateReader.IsPopupSnapshot(before, typeof(UI_Camp).Name))
-            {
-                UI_Camp campItems = WorldStateReader.ResolveActivePopupRoot() as UI_Camp;
-                if (campItems == null)
-                    return WorldTriggerResult.Reject(409, "CAMP_ITEM_PANEL_NOT_ACTIVE", "The camp item panel is no longer active.", before);
-                campItems.Delete();
-                return VerifyTransition(before, "UI_Camp.Delete", "UI_CANCELLED", "UI_CANCEL_UNVERIFIED",
-                    "REVERSIBLE", "REOBSERVE_AND_DECIDE",
-                    latest => !WorldStateReader.IsPopupSnapshot(latest, typeof(UI_Camp).Name)
-                        && (!WindowActive(campItems) || campItems.Destoryed),
-                    new List<string> { "ui_closed:UI_Camp" });
-            }
             if (UIManager.NowActiveUI != null && !UIManager.NowActiveUI.Destoryed)
             {
                 UI activeUi = UIManager.NowActiveUI;
-                string uiName = activeUi.GetType().Name;
-                if (activeUi.DisableBack)
-                {
-                    activeUi.SelfDestroy();
-                    return VerifyTransition(before, uiName + ".SelfDestroy", "UI_CANCELLED", "UI_CANCEL_UNVERIFIED",
-                        "REVERSIBLE", "REOBSERVE_AND_DECIDE", latest => !WindowActive(activeUi),
-                        new List<string> { "ui_closed:" + uiName });
-                }
-                UIManager.BackButton();
-                return VerifyTransition(before, "UIManager.BackButton", "UI_CANCELLED", "UI_CANCEL_UNVERIFIED",
-                    "REVERSIBLE", "REOBSERVE_AND_DECIDE", latest => !WindowActive(activeUi),
-                    new List<string> { "ui_closed:" + uiName });
+                return CancelPopupByBack(before, activeUi.GetType().Name, activeUi.DisableBack,
+                    () => UIManager.BackButton(), () => !WindowActive(activeUi));
             }
             return WorldTriggerResult.Reject(409, "NO_CANCELLABLE_UI", "No cancellable UI is active.", before);
         }

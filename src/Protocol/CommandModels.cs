@@ -13,6 +13,15 @@ namespace ChronoArkGameBridge
         internal const int DefaultHttpPort = 18765;
         internal const int MaxPortFallbackAttempts = 10;
         internal const int MaxRequestBodyBytes = 16384;
+        internal const int MaxCommandIdLength = 256; // UTF-16 code units
+
+        internal static bool IsValidNewCommandId(string commandId)
+        {
+            if (string.IsNullOrEmpty(commandId) || commandId.Length > MaxCommandIdLength) return false;
+            foreach (char c in commandId)
+                if (char.IsControl(c)) return false;
+            return true;
+        }
 
         /// <summary>
         /// HF5-03: Deterministic semantic request fingerprint binding commandType, state guards,
@@ -109,11 +118,32 @@ namespace ChronoArkGameBridge
         internal const string Completed = "COMPLETED";
     }
 
+    // Server-owned context. Never accept this from JSON or include it in idempotency.
+    internal sealed class ControlAdmission
+    {
+        internal readonly long Generation;
+        internal readonly bool Held;
+
+        internal ControlAdmission(long generation, bool held)
+        {
+            Generation = generation;
+            Held = held;
+        }
+    }
+
     internal sealed class CommandRequest
     {
+        [NonSerialized] internal ControlAdmission Admission;
         [NonSerialized] internal Func<bool> CheckGrant;
         public int? protocolVersion { get; set; }
-        public string commandId { get; set; }
+        // Route unusable IDs through the existing HTTP 400 missing-ID rejection before
+        // registration. Never truncate or trim an ID into another command's key.
+        private string acceptedCommandId;
+        public string commandId
+        {
+            get { return acceptedCommandId; }
+            set { acceptedCommandId = BridgeProtocol.IsValidNewCommandId(value) ? value : null; }
+        }
         public string commandType { get; set; }
         public string expectedBattleId { get; set; }
         public long? expectedSequence { get; set; }
@@ -722,7 +752,7 @@ namespace ChronoArkGameBridge
                 completedAt = completedAt,
                 verification = verification != null ? verification.Clone() : null,
                 snapshot = snapshot != null ? snapshot.Clone() : null,
-                worldSnapshot = worldSnapshot
+                worldSnapshot = worldSnapshot != null ? worldSnapshot.CloneForHistory() : null
             };
         }
     }

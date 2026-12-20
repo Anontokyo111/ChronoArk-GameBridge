@@ -48,6 +48,13 @@ namespace ChronoArkGameBridge
             return Accepts(value) && active != null && active.slotName == Slot && active.index == index;
         }
 
+        // Capture the original issuer and key, never the current key at step time.
+        // F8 + F9 on the same slot rotates the key and cannot revive a pending walk.
+        internal Func<bool> BindCheck(string key, Func<ActiveSaveSlotDto> readSlot)
+        {
+            return () => Accepts(key) && Allows(key, readSlot());
+        }
+
         internal void Grant(ActiveSaveSlotDto active)
         {
             Revoke();
@@ -77,9 +84,9 @@ namespace ChronoArkGameBridge
         internal void Revoke()
         {
             string previous = published;
+            token = null;
             published = null;
             GrantId = null;
-            token = null;
             Slot = null;
             prompt = null;
             try { if (previous != null && File.ReadAllText(file) == previous) File.Delete(file); }

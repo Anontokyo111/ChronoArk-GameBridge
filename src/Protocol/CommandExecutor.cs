@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Threading;
 
 namespace ChronoArkGameBridge
@@ -91,8 +92,11 @@ namespace ChronoArkGameBridge
             new ConcurrentDictionary<string, CommandResultDto>(StringComparer.Ordinal);
         private int historyDegraded;
 
-        private int actionInFlight;
-        private volatile string activeCommandId;
+        private CommandLease activeLease;
+        // A stale upload can finish while a different command owns the lease.
+        // Reserve only its ID until the terminal rejection reaches history.
+        private readonly HashSet<string> rejectingUploads = new HashSet<string>(StringComparer.Ordinal);
+        private long controlGeneration;
 
         internal CommandExecutor(
             MainThreadDispatcher dispatcher,
@@ -140,30 +144,45 @@ namespace ChronoArkGameBridge
             this.settlePollIntervalMs = settlePollIntervalMs > 0 ? settlePollIntervalMs : DefaultSettlePollIntervalMs;
         }
 
-        internal bool IsActionInFlight { get { return Volatile.Read(ref actionInFlight) == 1; } }
+        internal bool IsActionInFlight { get { return Volatile.Read(ref activeLease) != null; } }
+        internal string ActiveCommandId
+        {
+            get
+            {
+                var lease = Volatile.Read(ref activeLease);
+                return lease != null ? lease.CommandId : null;
+            }
+        }
+
         internal Func<bool> HumanControlRequested;
+        internal long ControlGeneration { get { return Interlocked.Read(ref controlGeneration); } }
+        internal void InvalidateControl() { Interlocked.Increment(ref controlGeneration); }
+
         internal bool HumanControl
         {
             get
             {
                 var check = HumanControlRequested;
-                if (check == null) return false;
-                try { return check(); }
-                catch (Exception) { return true; }
+                bool held;
+                try { held = check != null && check(); }
+                catch (Exception) { held = true; }
+                // Any positive observation invalidates every previously admitted intent,
+                // even when the hold is gone by the time the queued delegate runs.
+                if (held) InvalidateControl();
+                return held;
             }
         }
-        internal string ActiveCommandId { get { return activeCommandId; } }
         internal bool IsHistoryDegraded { get { return Volatile.Read(ref historyDegraded) == 1; } }
         internal WorldWriteProtectionDto GetWorldWriteProtection()
         {
             return worldExecutor != null ? worldExecutor.GetWriteProtectionState() : null;
         }
 
-        private void ReleaseLease()
+        private void ReleaseLease(CommandLease lease)
         {
             BattleTerminalSettlement.Cancel();
-            activeCommandId = null;
-            Volatile.Write(ref actionInFlight, 0);
+            if (worldExecutor != null) worldExecutor.UnbindLease(lease);
+            Interlocked.CompareExchange(ref activeLease, null, lease);
         }
 
         private void SafeLog(string message)
@@ -188,6 +207,8 @@ namespace ChronoArkGameBridge
         internal CommandResultDto Execute(CommandRequest request, CancellationToken shutdownToken, out int httpStatusCode)
         {
             long receivedAt = UtcNowMs();
+            var admission = request != null ? request.Admission : null;
+            long generation = admission != null ? admission.Generation : ControlGeneration;
 
             if (request == null)
             {
@@ -236,42 +257,61 @@ namespace ChronoArkGameBridge
                     false, false, receivedAt, ExecutionStage.NotStarted, null, null, null);
             }
 
-            // Single-lease non-blocking mutex.
-            if (Interlocked.CompareExchange(ref actionInFlight, 1, 0) != 0)
+            // Claim the lease or reserve a stale ID, never both. No callbacks,
+            // marker reads, history I/O or waits for the current owner under this lock.
+            var lease = new CommandLease(this, request, generation, admission != null && admission.Held);
+            CommandLease busy;
+            lock (rejectingUploads)
             {
                 httpStatusCode = 409;
-                return BuildErrorResult(request.commandId, request.commandType, CommandStatus.Rejected,
-                    "ACTION_IN_FLIGHT",
-                    "Another command (" + (activeCommandId ?? "unknown") + ") is currently executing.",
-                    true, false, receivedAt, ExecutionStage.NotStarted, null, null, null);
+                if (rejectingUploads.Contains(lease.CommandId)) return ControlRejection(request, receivedAt);
+                busy = Interlocked.CompareExchange(ref activeLease, lease, null);
+                if (busy != null)
+                {
+                    if (admission == null || (!admission.Held && generation == ControlGeneration))
+                        return BuildErrorResult(request.commandId, request.commandType, CommandStatus.Rejected,
+                            "ACTION_IN_FLIGHT", "Another command (" + busy.CommandId + ") is currently executing.",
+                            true, false, receivedAt, ExecutionStage.NotStarted, null, null, null);
+                    if (busy.CommandId == lease.CommandId) return ControlRejection(request, receivedAt);
+                    rejectingUploads.Add(lease.CommandId);
+                }
+            }
+            if (busy != null)
+            {
+                try
+                {
+                    if (TryHandleExistingIdempotency(request, receivedAt, out existingResponse, out httpStatusCode))
+                        return existingResponse;
+                    httpStatusCode = 409;
+                    return lease.Store(ControlRejection(request, receivedAt));
+                }
+                finally { lock (rejectingUploads) rejectingUploads.Remove(lease.CommandId); }
             }
 
-            activeCommandId = request.commandId;
             bool leaseTransferredToMainThread = false;
-            var worldRelease = WorldActionExecutor.IsWorldCommand(request.commandType)
-                ? new WorldLeaseRelease(ReleaseLease) : null;
             try
             {
-                return ExecuteUnderLease(request, receivedAt, shutdownToken, worldRelease, out httpStatusCode, out leaseTransferredToMainThread);
+                return ExecuteUnderLease(request, receivedAt, shutdownToken, lease, out httpStatusCode, out leaseTransferredToMainThread);
             }
             finally
             {
-                if (!leaseTransferredToMainThread)
-                {
-                    ReleaseLease();
-                }
-                else if (worldRelease != null)
-                {
-                    worldRelease.ReceiptStored();
-                }
+                if (!leaseTransferredToMainThread && !lease.FrameWaitExpired) lease.NativeStopped();
+                lease.ReceiptStored();
             }
+        }
+
+        private static CommandResultDto ControlRejection(CommandRequest request, long receivedAt)
+        {
+            return BuildErrorResult(request.commandId, request.commandType, CommandStatus.Rejected,
+                "HUMAN_CONTROL", "Player took control. Observe only. Discard this intent.",
+                false, false, receivedAt, ExecutionStage.NotStarted, null, null, null);
         }
 
         private CommandResultDto ExecuteUnderLease(
             CommandRequest request,
             long receivedAt,
             CancellationToken shutdownToken,
-            WorldLeaseRelease worldRelease,
+            CommandLease lease,
             out int httpStatusCode,
             out bool leaseTransferredToMainThread)
         {
@@ -300,6 +340,8 @@ namespace ChronoArkGameBridge
                     && !WorldActionExecutor.IsWorldCommand(request.commandType))
                 {
                     httpStatusCode = 409;
+                    if (request.Admission != null && lease.HumanIntervened)
+                        return lease.Store(ControlRejection(request, receivedAt));
                     return BuildErrorResult(request.commandId, request.commandType, CommandStatus.Rejected,
                         "DRAW_WRITE_BLOCKED", "A Draw operation blocks unrelated writes.", false, false,
                         receivedAt, ExecutionStage.NotStarted, null, null, null);
@@ -310,11 +352,11 @@ namespace ChronoArkGameBridge
                 // A2-03: Mandatory pre-execution in-memory idempotency registration.
                 // If registration fails, NEVER invoke native game operations.
                 Exception regEx;
-                if (!TryStoreNonTerminalState(request, CommandStatus.Validating, ExecutionStage.Validating, receivedAt, out regEx))
+                if (!TryStoreNonTerminalState(request, CommandStatus.Validating, ExecutionStage.Validating, receivedAt, out regEx, lease))
                 {
                     httpStatusCode = 500;
                     SafeLog("执行前幂等登记失败，已中止原生执行 commandId=" + request.commandId + " " + (regEx != null ? regEx.Message : "unknown"));
-                    return FinalizeAndStore(BuildErrorResult(
+                    return lease.Store(BuildErrorResult(
                         request.commandId,
                         request.commandType,
                         CommandStatus.Failed,
@@ -330,12 +372,10 @@ namespace ChronoArkGameBridge
                 }
 
                 // Keep the rejection in history so a replay cannot execute after handback.
-                if (HumanControl)
+                if (lease.HumanIntervened)
                 {
                     httpStatusCode = 409;
-                    return FinalizeAndStore(BuildErrorResult(request.commandId, request.commandType, CommandStatus.Rejected,
-                        "HUMAN_CONTROL", "Player has control. Observe only. Discard this intent.",
-                        false, false, receivedAt, ExecutionStage.NotStarted, null, null, null));
+                    return lease.Store(ControlRejection(request, receivedAt));
                 }
 
                 // Non-combat / meta-flow world commands routed through WorldActionExecutor under the same lease & idempotency store.
@@ -344,22 +384,23 @@ namespace ChronoArkGameBridge
                     if (worldExecutor == null)
                     {
                         httpStatusCode = 400;
-                        return FinalizeAndStore(BuildErrorResult(request.commandId, request.commandType,
+                        return lease.Store(BuildErrorResult(request.commandId, request.commandType,
                             CommandStatus.Rejected, "UNSUPPORTED_COMMAND_TYPE",
                             "WorldActionExecutor is not enabled in this runtime.",
                             false, false, receivedAt, ExecutionStage.Validating, null, null, null));
                     }
+                    worldExecutor.BindLease(lease);
                     CommandResultDto worldRes = worldExecutor.Execute(
                         request,
                         receivedAt,
                         shutdownToken,
-                        worldRelease.NativeStopped,
+                        lease.NativeStopped,
                         out httpStatusCode,
                         out leaseTransferredToMainThread);
-                    return FinalizeAndStore(worldRes);
+                    return lease.Store(worldRes);
                 }
 
-                return ExecuteBattleCommand(request, receivedAt, shutdownToken, tracker,
+                return ExecuteBattleCommand(request, receivedAt, shutdownToken, tracker, lease,
                     out httpStatusCode, ref leaseTransferredToMainThread);
             }
             catch (Exception ex)
@@ -374,7 +415,7 @@ namespace ChronoArkGameBridge
                 httpStatusCode = sideEffectPossible ? 504 : 500;
                 SafeLog("命令执行兜底异常 commandId=" + request.commandId + " stage=" + diag.Stage + " " + ex);
 
-                return FinalizeAndStore(BuildErrorResult(
+                return lease.Store(BuildErrorResult(
                     request.commandId,
                     request.commandType,
                     terminalStatus,
@@ -390,14 +431,54 @@ namespace ChronoArkGameBridge
             }
         }
 
-        private sealed class WorldLeaseRelease
+        // One immutable identity spans validation, native dispatch, and terminal storage.
+        // A late callback holds this exact lease even if the HTTP owner has already returned.
+        internal sealed class CommandLease
         {
-            private readonly Action release;
+            private readonly CommandExecutor owner;
+            private readonly long generation;
+            private readonly bool heldAtAdmission;
+            private readonly Func<bool> grant;
+            internal readonly CommandRequest Request;
+            internal readonly string CommandId;
+            internal readonly string Fingerprint;
+            internal bool FrameWaitExpired;
+            internal bool HasGrantCheck { get { return grant != null; } }
             private readonly object gate = new object();
             private bool nativeStopped;
             private bool receiptStored;
 
-            internal WorldLeaseRelease(Action release) { this.release = release; }
+            internal CommandLease(CommandExecutor owner, CommandRequest request, long generation, bool heldAtAdmission = false)
+            {
+                this.owner = owner;
+                this.generation = generation;
+                this.heldAtAdmission = heldAtAdmission;
+                Request = request;
+                CommandId = request.commandId;
+                Fingerprint = BridgeProtocol.ComputeRequestFingerprint(request);
+                grant = request.CheckGrant;
+            }
+
+            internal bool HumanIntervened
+            {
+                get { return heldAtAdmission || owner.HumanControl || generation != owner.ControlGeneration; }
+            }
+
+            // The grant reads Unity's active slot. Only call this on the main thread.
+            internal string WriteDenial()
+            {
+                bool allowed;
+                try { allowed = grant == null || grant(); }
+                catch (Exception) { allowed = false; }
+                // A hold can arrive while the active slot is being resolved.
+                if (HumanIntervened) return "HUMAN_CONTROL";
+                return allowed ? null : "PLAYER_GRANT_REQUIRED";
+            }
+
+            internal CommandResultDto Store(CommandResultDto result)
+            {
+                return owner.StoreReceipt(result, Fingerprint);
+            }
 
             internal void NativeStopped()
             {
@@ -407,7 +488,7 @@ namespace ChronoArkGameBridge
                     nativeStopped = true;
                     if (!receiptStored) return;
                 }
-                release();
+                owner.ReleaseLease(this);
             }
 
             internal void ReceiptStored()
@@ -418,7 +499,7 @@ namespace ChronoArkGameBridge
                     receiptStored = true;
                     if (!nativeStopped) return;
                 }
-                release();
+                owner.ReleaseLease(this);
             }
         }
 

@@ -106,7 +106,7 @@ namespace ChronoArkGameBridge
             if (snap.overworld != null) snap.overworld.mapReady = false;
         }
 
-        private static void ApplyDrawProtection(WorldSnapshotDto snap, WorldWriteProtectionDto writeProtection)
+        internal static void ApplyDrawProtection(WorldSnapshotDto snap, WorldWriteProtectionDto writeProtection)
         {
             if (snap.giftItemWindow == null && writeProtection != null && writeProtection.drawWriteBlocked)
             {

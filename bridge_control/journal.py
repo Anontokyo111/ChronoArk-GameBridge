@@ -9,6 +9,7 @@ import sqlite3
 import time
 
 from bridge_control.requests import PendingUnknownCommand
+from bridge_control.feedback import MESSAGES
 
 
 RESOLUTIONS = ("HUMAN_CONFIRMED_APPLIED", "HUMAN_CONFIRMED_NOT_APPLIED", "HUMAN_ACCEPTED_CURRENT_STATE")
@@ -107,7 +108,7 @@ class ActionJournal:
         db.execute("INSERT OR REPLACE INTO action_steps VALUES (?,?,?,?,?)",
                    (*self.scope, cid, json.dumps(context), time.time()))
 
-    def report_failure(self, cid, context, result):
+    def report_failure(self, cid, context, result, *, feedback_kind=None):
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT id FROM actions WHERE session=? AND slot=? AND pending IS NOT NULL",
@@ -116,6 +117,13 @@ class ActionJournal:
                 return  # Late receipt for an older step.
             code = result.get("errorCode") or result.get("status") or "BLOCKED"
             message = result.get("errorMessage") or result.get("message") or ""
+            if feedback_kind in MESSAGES:
+                # The existing WPF card renders only errorCode and errorMessage.
+                # Use local copy, never advice or diagnostic text from the wire.
+                message, step = MESSAGES[feedback_kind]
+                context = dict(context, playerMessage=message, nextStep=step)
+                if feedback_kind == "partial":
+                    code = "REWARD_PARTIAL_INVENTORY_FULL"
             self._step(db, cid, dict(context, errorCode=code if isinstance(code, str) else "BLOCKED",
                                      errorMessage=message if isinstance(message, str) else ""))
 
@@ -149,22 +157,34 @@ class ActionJournal:
     def reserve(self, record, expected_epoch=None, context=None):
         # Commit BEFORE sending. A process dying anywhere after this point leaves
         # precisely the evidence needed for another adapter's read-only recovery.
+        if record.session_id not in (None, self.scope[0]) or record.grant_slot not in (None, self.scope[1]):
+            return False
+        fields = dict(asdict(record), session_id=self.scope[0], grant_slot=self.scope[1])
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            if expected_epoch is not None and expected_epoch != db.execute(
-                    "SELECT coalesce(max(epoch),0) FROM human_resolutions WHERE sessionId=? AND slot=?",
-                    self.scope).fetchone()[0]:
-                return False
+            if expected_epoch is not None:
+                # MCP binds each write to an observation epoch. Switching slots
+                # must not bypass its interlock. Direct regrants remain slot-local.
+                if db.execute("SELECT 1 FROM actions WHERE session=? AND pending IS NOT NULL",
+                              (self.scope[0],)).fetchone():
+                    return False
+                if expected_epoch != db.execute(
+                        "SELECT coalesce(max(epoch),0) FROM human_resolutions WHERE sessionId=? AND slot=?",
+                        self.scope).fetchone()[0]:
+                    return False
             cursor = db.execute("INSERT OR IGNORE INTO actions VALUES (?,?,?,?)",
-                                (*self.scope, record.command_id, json.dumps(asdict(record))))
+                                (*self.scope, record.command_id, json.dumps(fields)))
             if cursor.rowcount == 1:
                 self._step(db, record.command_id, context or {})
                 return True
             return False
 
     def finish(self, cid):
-        # Retain only the spent ID. A late response cannot clear a newer reservation.
+        # Only the transaction that consumed the reservation can claim recovery.
         with self.connection() as db:
+            changed = db.execute("""UPDATE actions SET pending=NULL
+                WHERE session=? AND slot=? AND id=? AND pending IS NOT NULL""", (*self.scope, cid))
+            if not changed.rowcount:
+                return False
             db.execute("DELETE FROM action_steps WHERE session=? AND slot=? AND id=?", (*self.scope, cid))
-            db.execute("UPDATE actions SET pending=NULL WHERE session=? AND slot=? AND id=?",
-                       (*self.scope, cid))
+            return True

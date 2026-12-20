@@ -39,8 +39,27 @@ namespace ChronoArkGameBridge
             return price;
         }
 
-        private static StoreStateDto ReadStore(BuyWindow buyUi, StoreUIMain storeUi, int gold)
+        internal static T ForegroundWindow<T>(UI foreground, Func<UI, bool> active = null) where T : UI
         {
+            var window = foreground as T;
+            if (window == null || window.Destoryed) return null;
+            return (active ?? (ui => ui.isActiveAndEnabled))(window) ? window : null;
+        }
+
+        internal static bool StoreIdentificationActive(BuyWindow window)
+        {
+            return window.Identify != null && window.Identify.isActiveAndEnabled;
+        }
+
+        internal static List<ItemBase> PartySlots()
+        {
+            var bag = PartyInventory.InvenM;
+            return bag != null ? bag.InventoryItems : null;
+        }
+
+        private static StoreStateDto ReadStore(BuyWindow buyUi, int gold, out List<ItemBase> shelf)
+        {
+            shelf = new List<ItemBase>();
             var dto = new StoreStateDto
             {
                 gold = gold,
@@ -51,7 +70,7 @@ namespace ChronoArkGameBridge
                 try
                 {
                     StoreIdentifyUI identify = buyUi.Identify;
-                    if (identify != null && identify.isActiveAndEnabled)
+                    if (StoreIdentificationActive(buyUi))
                     {
                         dto.subMode = "identify";
                         dto.identification = new StoreIdentificationDto
@@ -67,27 +86,47 @@ namespace ChronoArkGameBridge
                         ? buyUi.ItemList.GetComponentsInChildren<StoreItemButton>(false)
                         : buyUi.GetComponentsInChildren<StoreItemButton>(false);
                     var shelfSprites = new List<Sprite>();
-                    int idx = 0;
-                    for (int i = 0; i < btns.Length; i++)
+                    var nativeItems = shelf;
+                    bool complete = ReadShelfRows(btns.Length, i =>
                     {
                         StoreItemButton btn = btns[i];
-                        if (btn == null || !btn.gameObject.activeInHierarchy || btn.CashDesk) continue;
-                        if (btn.Item == null) continue;
-                        WorldItemDto itemDto = ReadItem(btn.Item, "store", idx, PlayData.TSavedata);
-                        if (itemDto != null)
-                        {
-                            itemDto.price = StoreCheckoutPrice(buyUi, btn.Item);
-                            itemDto.soldOut = btn.SoldOut;
-                            if (!itemDto.identified)
-                                itemDto.shelfAppearance = ReadVisibleArtwork(btn.Icon, shelfSprites);
-                            dto.items.Add(itemDto);
-                            idx++;
-                        }
-                    }
+                        if (btn == null) return false;
+                        if (!btn.gameObject.activeInHierarchy || btn.CashDesk) return true;
+                        var item = btn.Item;
+                        if (item == null) return false;
+                        WorldItemDto row = ReadItem(item, "store", nativeItems.Count, PlayData.TSavedata);
+                        if (row == null) return false;
+                        row.price = StoreCheckoutPrice(buyUi, item);
+                        row.soldOut = btn.SoldOut;
+                        if (!row.identified)
+                            row.shelfAppearance = ReadVisibleArtwork(btn.Icon, shelfSprites);
+                        dto.items.Add(row);
+                        nativeItems.Add(item);
+                        return true;
+                    });
+                    // Null marks an untrusted index mapping. Never expose a compacted partial list.
+                    if (!complete) shelf = null;
                 }
-                catch (Exception) { }
+                catch (Exception) { shelf = null; }
+                if (shelf == null) dto.items.Clear();
             }
             return dto;
+        }
+
+        internal static bool ReadShelfRows(int count, Func<int, bool> read)
+        {
+            bool complete = true;
+            for (int i = 0; i < count; i++)
+            {
+                try { if (!read(i)) complete = false; }
+                catch (Exception) { complete = false; }
+            }
+            return complete;
+        }
+
+        internal static bool ShelfMatches(StoreStateDto store, List<ItemBase> shelf)
+        {
+            return shelf != null && shelf.Count == store.items.Count;
         }
 
         internal static int? ReadVisibleArtwork(Image image, List<Sprite> sprites)
@@ -124,28 +163,21 @@ namespace ChronoArkGameBridge
             return dto;
         }
 
-        private static void PopulateStoreActions(WorldSnapshotDto snap)
+        private static void PopulateStoreActions(WorldSnapshotDto snap, BuyWindow buyUi, List<ItemBase> shelf)
         {
             if (snap.storeDetail == null) return;
-            BuyWindow buyUi = FindActive<BuyWindow>();
             if (snap.storeDetail.subMode == "menu")
             {
                 snap.availableWorldActions.Add(MakeAction("store_open_buy", "Open Buy List", "Open shop purchase window"));
             }
-            else if (snap.storeDetail.subMode == "buy")
+            else if (snap.storeDetail.subMode == "buy" && buyUi != null && ShelfMatches(snap.storeDetail, shelf))
             {
-                bool deskOccupied = buyUi != null && (buyUi.DeskItems == null || buyUi.DeskItems.Count != 0);
+                bool deskOccupied = buyUi.DeskItems == null || buyUi.DeskItems.Count != 0;
+                var slots = PartySlots();
                 for (int i = 0; i < snap.storeDetail.items.Count; i++)
                 {
-                    var item = snap.storeDetail.items[i];
-                    bool canAfford = item.price.HasValue && item.price.Value >= 0 && item.price.Value <= snap.storeDetail.gold;
-                    snap.availableWorldActions.Add(MakeAction(
-                        "store_buy_item",
-                        "Buy " + (item.name ?? ("Item " + item.index)) + (item.price.HasValue ? (" (" + item.price.Value + "G)") : ""),
-                        item.description ?? "Purchase item",
-                        new Dictionary<string, object> { { "optionIndex", item.index } },
-                        !deskOccupied && !item.soldOut && canAfford,
-                        item.soldOut ? "SOLD_OUT" : deskOccupied ? "STORE_DESK_NOT_EMPTY" : (!canAfford ? "INSUFFICIENT_GOLD" : null)));
+                    snap.availableWorldActions.Add(StoreBuyAction(snap.storeDetail.items[i], snap.storeDetail.gold,
+                        deskOccupied, WorldActionExecutor.StoreInventoryFull(slots, shelf[i])));
                 }
             }
             if (HasStoreTabs(buyUi))
@@ -156,6 +188,17 @@ namespace ChronoArkGameBridge
                     snap.availableWorldActions.Add(MakeAction("store_show_shelf", "Show Store Shelf", "Return to the purchase list"));
             }
             snap.availableWorldActions.Add(MakeAction("store_close", "Leave Store", "Close store UI"));
+        }
+
+        internal static WorldActionDto StoreBuyAction(WorldItemDto item, int gold, bool deskOccupied, bool full)
+        {
+            bool canAfford = item.price.HasValue && item.price.Value >= 0 && item.price.Value <= gold;
+            string reason = item.soldOut ? "SOLD_OUT" : deskOccupied ? "STORE_DESK_NOT_EMPTY" :
+                !canAfford ? "INSUFFICIENT_GOLD" : full ? "INVENTORY_FULL" : null;
+            return MakeAction("store_buy_item",
+                "Buy " + (item.name ?? ("Item " + item.index)) + (item.price.HasValue ? (" (" + item.price.Value + "G)") : ""),
+                item.description ?? "Purchase item", new Dictionary<string, object> { { "optionIndex", item.index } },
+                reason == null, reason);
         }
 
         internal static bool HasStoreTabs(BuyWindow buyUi)
@@ -240,26 +283,35 @@ namespace ChronoArkGameBridge
             if (snap.availableWorldActions.Count == 0) snap.decisionReadiness = "TRANSITIONING";
         }
 
-        private static void PopulateRewardActions(WorldSnapshotDto snap)
+        internal static void PopulateRewardActions(WorldSnapshotDto snap, List<ItemBase> slots, List<ItemBase> rewards)
         {
             if (snap.rewardDetail != null && snap.rewardDetail.itemCount > 0)
             {
-                snap.availableWorldActions.Add(MakeAction("reward_claim_all", "Claim All Rewards", "Claim rewards that fit in the inventory"));
-                if (snap.inventoryFreeSlots == 0)
+                bool blocked = WorldActionExecutor.AllRewardsBlockedByFullBag(slots, rewards);
+                snap.availableWorldActions.Add(MakeAction("reward_claim_all", "Claim All Rewards",
+                    "Claim rewards that fit in the inventory", null, !blocked, blocked ? "INVENTORY_FULL" : null));
+                if (snap.inventoryFreeSlots == 0 && slots != null)
                 {
                     foreach (var item in snap.inventory)
+                    {
+                        if (item.index < 0 || item.index >= slots.Count ||
+                            !WorldActionExecutor.CanDiscardInventoryItem(slots[item.index])) continue;
                         snap.availableWorldActions.Add(MakeAction("discard_inventory_item",
-                            "Discard " + (item.name ?? item.key), "Free this inventory slot",
+                            "Discard one " + (item.name ?? item.key), "Remove one unit. Only the last unit frees the slot.",
                             new Dictionary<string, object> { { "itemIndex", item.index } }));
+                    }
                 }
                 for (int i = 0; i < snap.rewardDetail.items.Count; i++)
                 {
                     var item = snap.rewardDetail.items[i];
+                    var source = rewards != null && item.index >= 0 && item.index < rewards.Count ? rewards[item.index] : null;
+                    bool full = source != null && WorldActionExecutor.BlockedByFullBag(slots, source, false);
                     snap.availableWorldActions.Add(MakeAction(
                         "reward_claim_item",
                         "Take " + (item.name ?? ("Reward " + item.index)),
                         "Take single reward item",
-                        new Dictionary<string, object> { { "itemIndex", item.index } }));
+                        new Dictionary<string, object> { { "itemIndex", item.index } },
+                        !full, full ? "INVENTORY_FULL" : null));
                 }
             }
             snap.availableWorldActions.Add(MakeAction("reward_close", "Close Reward",

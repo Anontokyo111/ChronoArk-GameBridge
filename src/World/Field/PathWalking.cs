@@ -18,6 +18,11 @@ namespace ChronoArkGameBridge
             return blocked ? "MODAL_OPENED" : null;
         }
 
+        private static bool IsPathInterruption(string reason)
+        {
+            return reason == "ENCOUNTER_TRIGGERED" || reason == "MODAL_OPENED";
+        }
+
         private static Vector2 BlockingNormal(PlayerController player, Vector2 forward)
         {
             if (player.rigiedbody == null) return Vector2.zero;
@@ -51,6 +56,7 @@ namespace ChronoArkGameBridge
             string modeLabel = interactTile != null ? "walk_and_interact" : "walk_path";
             Vector2 startWorld = fs.Player.transform.position;
             float moveForce = GetWalkForce(pc);
+            Action stopMotion = () => StopWalkingMotion(pc);
             string stopReason = "ARRIVED";
             bool stoppedNormally = false;
             int detours = 0, passed = 0, segment = 0;
@@ -160,6 +166,7 @@ namespace ChronoArkGameBridge
                             stopReason = "BLOCKED_BY_COLLISION";
                             break;
                         }
+                        if (!job.TryBeginWrite(stopMotion)) break;
                         ApplyWalkingMotion(pc, direction, moveForce);
                         yield return new WaitForFixedUpdate();
                         wpElapsed += Time.fixedDeltaTime;
@@ -174,7 +181,7 @@ namespace ChronoArkGameBridge
                     if (stopReason != "ARRIVED") break;
                 }
 
-                StopWalkingMotion(pc);
+                job.ReleaseMotion();
 
                 if (job.CancelRequested && stopReason == "ARRIVED")
                 {
@@ -218,6 +225,7 @@ namespace ChronoArkGameBridge
                             }
                             var boss = ReadTimeShadeBoss(source);
                             var campBoss = source != null ? source.MainBaseEventObject as MiniBossObject : null;
+                            if (!job.TryBeginWrite()) yield break;
                             if (boss != null)
                                 boss.Boss();
                             else if (campBoss != null)
@@ -239,6 +247,7 @@ namespace ChronoArkGameBridge
                                 stoppedNormally = true;
                                 yield break;
                             }
+                            if (!job.TryBeginWrite()) yield break;
                             string via;
                             if (job.InteractBoundTarget != null)
                             {
@@ -256,6 +265,7 @@ namespace ChronoArkGameBridge
                         }
                         else if (isBossTile)
                         {
+                            if (!job.TryBeginWrite()) yield break;
                             stage.BossEnterFunc();
                             job.BossBattleStarted = fs.BattleStartFlag;
                             stopReason = "BOSS_ENTER";
@@ -266,7 +276,7 @@ namespace ChronoArkGameBridge
             }
             finally
             {
-                StopWalkingMotion(pc);
+                job.ReleaseMotion();
                 if (!stoppedNormally) stopReason = "WALK_INTERRUPTED";
                 int ex = stage != null ? Mathf.RoundToInt(stage.PlayerPos.x) : sx;
                 int ey = stage != null ? Mathf.RoundToInt(stage.PlayerPos.y) : sy;
@@ -294,7 +304,7 @@ namespace ChronoArkGameBridge
                     string reportedStop = interactTile == null && stopReason == "ARRIVED" ? "WAYPOINT_REACHED" : stopReason;
                     job.Complete(
                         succeeded: true,
-                        immediateConfirm: interactTile != null && (stopReason == "ENCOUNTER_TRIGGERED" || stopReason == "MODAL_OPENED"),
+                        immediateConfirm: interactTile != null && IsPathInterruption(stopReason),
                         detail: "movementMode=" + modeLabel + " start=(" + sx + "," + sy + ") stopSample=(" + ex + "," + ey + ") dist=" + moved.ToString("F2") + " stopReason=" + reportedStop + route);
                 }
             }
@@ -311,72 +321,89 @@ namespace ChronoArkGameBridge
             return AtHubTarget(player, target) || NearArkCollisionDoor(target, player.GetComponent<Collider2D>(), Vector2.zero);
         }
 
+        internal static Vector2 BedroomExitMotion(Vector2 playerCenter, Vector2 door)
+        {
+            // LucyRoom's south wall slopes back under the door. Diagonal input
+            // halves Y in PlayerController.FixedUpdate and pushes into that wall.
+            // Align the collider with the doorway first, braking near its height.
+            float dy = door.y - playerCenter.y;
+            if (Math.Abs(dy) > 0.04f) return new Vector2(0f, Mathf.Clamp(dy / 0.4f, -1f, 1f));
+            return new Vector2(Math.Sign(door.x - playerCenter.x), 0f);
+        }
+
         private static IEnumerator WalkToPointAndInteractCoroutine(
             FieldSystem fs,
             PlayerController pc,
             EventObject target,
             LocomotionJob job,
-            Func<bool> invokeBoundPassage = null, Action beforeInteraction = null)
+            Action invokeBoundPassage = null, Action beforeInteraction = null)
         {
             float moveForce = GetWalkForce(pc);
+            Action stopMotion = () => StopWalkingMotion(pc);
             float elapsed = 0f;
             float stallTime = 0f;
             Vector2 lastPos = fs.Player.transform.position;
             string via = "skipped";
-            bool invoked = false;
             bool bound = invokeBoundPassage != null;
+            var body = job.Passage == ArkPassage.BedroomExit ? pc.GetComponent<Collider2D>() : null;
+            string stop = "timeout";
             try
             {
                 while (elapsed < (bound ? 9f : 3f) && !job.CancelRequested &&
                     target != null && fs != null && fs.Player != null)
                 {
-                    if (IsPlayerMovementLocked(pc) || IsOverworldInterrupted(fs) ||
-                        (bound && (!target.isActiveAndEnabled || target.BUseless || AtArkPassage(pc, target)))) break;
+                    if (IsPlayerMovementLocked(pc) || IsOverworldInterrupted(fs)) { stop = "interrupted"; break; }
+                    if (bound && (!target.isActiveAndEnabled || target.BUseless)) { stop = "target"; break; }
+                    if (bound && AtArkPassage(pc, target)) break;
                     Vector2 cur = fs.Player.transform.position;
                     Vector2 dest = target.transform.position;
                     Vector2 diff = dest - cur;
-                    if (diff.magnitude <= (bound ? 0.06f : 0.7f)) break;
-                    ApplyWalkingMotion(pc, diff.normalized, moveForce);
+                    if (diff.magnitude <= (bound ? 0.06f : 0.7f)) { stop = "no_contact"; break; }
+                    Vector2 motion = body != null ? BedroomExitMotion(body.bounds.center, dest) : diff.normalized;
+                    if (!job.TryBeginWrite(stopMotion)) break;
+                    ApplyWalkingMotion(pc, motion, moveForce);
                     yield return new WaitForFixedUpdate();
                     elapsed += Time.fixedDeltaTime;
                     Vector2 np = fs.Player.transform.position;
                     if (Vector2.Distance(np, lastPos) >= 0.03f) { lastPos = np; stallTime = 0f; }
-                    else { stallTime += Time.fixedDeltaTime; if (stallTime >= 0.45f) break; }
+                    else { stallTime += Time.fixedDeltaTime; if (stallTime >= 0.45f) { stop = "blocked"; break; } }
                 }
-                bool reached = bound && target != null && AtArkPassage(pc, target);
-                StopWalkingMotion(pc);
+                bool reached = bound && pc != null && target != null && AtArkPassage(pc, target);
+                job.ReleaseMotion();
                 // Collision doors can auto-trigger on Update. Keep the reached check and the
                 // bound invocation in this frame before returning control to native input.
                 if (!bound) yield return null;
                 if (bound)
                 {
-                    if (!job.CancelRequested && target != null && target.isActiveAndEnabled && !target.BUseless &&
-                        !IsPlayerMovementLocked(pc) && !IsOverworldInterrupted(fs) && reached)
+                    if (job.CancelRequested) stop = job.DeadlineReached ? "timeout" : "cancelled";
+                    else if (target == null || !target.isActiveAndEnabled || target.BUseless) stop = "target";
+                    else if (IsPlayerMovementLocked(pc) || IsOverworldInterrupted(fs)) stop = "interrupted";
+                    else if (reached)
                     {
-                        // Once native invocation may have started, only settlement can classify the outcome.
-                        invoked = true;
-                        invoked = invokeBoundPassage();
-                        job.TriggeredEvent = target;
-                        via = "bound_ark_passage";
+                        stop = "precheck";
+                        invokeBoundPassage();
                     }
+                    if (job.PathStopReason == null) job.PathStopReason = stop;
                 }
                 else if (!job.CancelRequested && target != null && target.isActiveAndEnabled && !target.BUseless &&
                     !IsOverworldInterrupted(fs) && !IsPlayerMovementLocked(pc))
                 {
+                    if (!job.TryBeginWrite()) yield break;
                     if (beforeInteraction != null) beforeInteraction();
                     via = TriggerEventObjectNative(target);
                 }
             }
             finally
             {
-                StopWalkingMotion(pc);
+                job.ReleaseMotion();
+                bool missed = job.PassageNotInvoked;
                 job.Complete(
-                    succeeded: !bound || invoked,
+                    succeeded: !missed,
                     immediateConfirm: false,
-                    detail: bound && !invoked ? "The Ark passage could not be reached." :
+                    detail: bound ? (missed ? "The Ark passage was not invoked." : "Ark passage") :
                         "movementMode=hub_walk_and_interact target=" + (target != null ? target.gameObject.name : "null") + " via=" + via,
-                    errorCode: bound && !invoked ? "ARK_PASSAGE_NOT_REACHED" : null,
-                    httpStatusCode: bound && !invoked ? 409 : 200);
+                    errorCode: missed ? "ARK_PASSAGE_NOT_REACHED" : null,
+                    httpStatusCode: missed ? 409 : 200);
             }
         }
 

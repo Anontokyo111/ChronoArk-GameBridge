@@ -39,7 +39,7 @@ py -3.11 -m venv dist/mcp-env
 
 默认安装到 `~/.gemini/config/plugins/chronoark-gamebridge`，包含 `chronoark-play` 技能和 `rules/AGENTS.md`，由 **Customizations → Installed** 管理。技能和规则在下一轮对话自动发现。首次安装或切换模式后，在 **Customizations → MCP Servers** 中将 `chronoark-gamebridge` 关闭再开启一次，加载 `mcp_config.json`。
 
-stdio MCP 默认提供四个只读工具，加 `--play-slot SaveN` 后提供八个工具。默认端口为 `18765`，游戏改用备用端口时请指定实际值。切换前先撤销授权、完成对账并关闭旧会话。安装器检查工具集合，游戏连接请在宿主中调用 `bridge_health` 验证。
+stdio MCP 默认提供 5 个工具，加 `--play-slot SaveN` 后共 9 个工具。默认端口为 `18765`，游戏改用备用端口时请指定实际值。切换前先撤销授权、完成对账并关闭旧会话。安装器检查工具集合，游戏连接请在宿主中调用 `bridge_health` 验证。
 
 插件服务可能显示为 `chronoark-gamebridge_chronoark-gamebridge`。使用发现的工具和 `chronoark-play` 技能。详见[插件与 Connect 安装说明](../integrations/antigravity/README.md)和 [Antigravity 插件文档](https://antigravity.google/docs/plugins/)。
 
@@ -47,8 +47,9 @@ stdio MCP 默认提供四个只读工具，加 `--play-slot SaveN` 后提供八�
 
 宿主选择 stdio。程序填入环境中 python.exe 的绝对路径。第一个参数填入仓库根目录下 bridge_mcp.py 的绝对路径。游戏若使用备用端口，追加两个参数 `--port` 和实际端口。不要把程序和参数拼成一个路径。
 
-- 默认提供四项工具，用于健康检查、观察、提示、查回执。原生提示可能短暂调用游戏 UI 预览。
-- 允许游玩时在宿主启动参数追加 `--play-slot` 和 `Save3`，替换为玩家授权的槽名。此模式会实际消费道具、改变进度并可能触发自动保存。测试请先备份并核对云同步状态。
+- 默认的 4 个游戏只读工具是 `bridge_health`（检查连接）、`bridge_observe`（观察局面）、`bridge_result`（查回执）和 `bridge_inspect`（查看提示）。原生提示可能短暂调用游戏 UI 预览。
+- 第 5 个工具 `bridge_pet_reply` 只写入本地桌宠聊天。回复 `pendingPetMessages` 时用 `reply_to` 指定消息 ID。回复不会操作游戏、授权或交还控制权。
+- 允许游玩时在宿主启动参数追加 `--play-slot` 和 `Save3`，替换为玩家授权的槽名。此时增加 `bridge_choices`、`bridge_act`、`bridge_act_batch`、`bridge_reconcile`。执行游戏动作可能消费道具、改变进度并触发自动保存。测试请先备份并核对云同步状态。
 - 适配器只发布自动许可范围内的动作。需要人工确认的流程交给玩家。加载目标存档后按 F8，再按 F9 授权。按 F8 撤销，切档或退出也会撤销。在实际监听的本机端口（`18765..18774`），客户端先通过 `/health` 核对端口、会话、槽位和授权 ID，再在同一条 HTTP Keep-Alive 连接上提交携带凭据的 POST。本次加速只改客户端，兼容 Workshop Core 1.4.1。
 - 同一 Windows 用户的新版客户端共享 `%LOCALAPPDATA%\ChronoArkGameBridge\actions.sqlite3`。连接成功后、发送动作前登记会话、授权槽位、命令 ID 和对账所需信息。确定结果后只保留已用 ID。**同一游戏会话内，即使切档也不能复用命令 ID。** 挂起记录跨进程保留，MCP 适配器重启后仍锁定原会话与原槽位。新会话或其他槽位可使用新 ID。旧记录若存在跨槽位重号，不能仅凭该 ID 的历史回执解除保护。共享锁只约束使用该客户端的程序，建议每局只运行一个写入客户端。
 
@@ -95,7 +96,7 @@ R55 的参数由 SDK 调用方从 MCP 观察表展开。R56 将这一步转到�
 
 R56 的 049-inspect 在弹窗期间拒绝手牌并返回下一步说明，066-inspect 在完成选择后读到同实例正文。065-inspect 保留约翰固定能力的原生拒绝并返回 partial=true 的普通说明。普通说明未认定为完整原生正文。
 
-本机记录位于 `dist/noon/round55` 及 `dist/noon/round56`，各含 audit.json 和仅含接口记录与测试结果的证据包。两轮均校验 Steam Cloud 已关、游戏已退出、检查点文件及备份，退出后各自逐文件核对 49 份存档和原 Mod。离线 Python 231 项与 MCP 专项 5 项通过。未知回执保护与错槽拒绝使用模拟服务验证。
+两轮均校验 Steam Cloud 已关、游戏已退出、检查点文件及备份，退出后各自逐文件核对 49 份存档和原 Mod。离线 Python 231 项与 MCP 专项 5 项通过。未知回执保护与错槽拒绝使用模拟服务验证。
 
 ## DSH NEXT 命令行
 
@@ -122,4 +123,4 @@ py -3.11 -X utf8 tools/dsh_next.py --play-slot Save3 --log dist/dsh-run.jsonl "�
 
 用量按 DSH status.usage 分步累加，不推算金额。两个会话都完成退出。选技窗口挡住手牌时收到一次 409，随后改查选项并在窗口关闭后成功查看手牌。虚弱烟雾使法力 4→3、手牌 5→4，四敌均出现虚弱和中毒。模型战报把扣血概括为全部 4 点，实际神枪手从 44 到 39，其余三名从 71 到 67。按目标在首张牌后停止，未评估完整战斗胜率。
 
-用独立只读 MCP 查询 13 条历史并与命令指纹核对。通过两份 DSH 会话中的工具输出补齐 16 条截短记录后，复核 13 份请求均在对应观察的候选范围内。游戏正常退出，49 份存档和原 Mod 校验一致。证据在本机 dist/dsh/DSH-NEXT-R57.zip，存档清单单独位于 dist/noon/round57。
+用独立只读 MCP 查询 13 条历史并与命令指纹核对。通过两份 DSH 会话中的工具输出补齐 16 条截短记录后，复核 13 份请求均在对应观察的候选范围内。游戏正常退出，49 份存档和原 Mod 校验一致。

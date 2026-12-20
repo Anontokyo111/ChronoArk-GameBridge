@@ -12,13 +12,14 @@ Simplified single-source-of-truth control plane enforcing 5 core invariants:
 - I-05 (Evidence over caller conclusions): strict exact-type checks with zero bool() coercion.
 
 State is a pure derived property (impossible to desync):
-  1. pending_unknown_commands non-empty -> RECONCILIATION_REQUIRED
+  1. outstanding reservations          -> SAFE_STOP for a verified Phoenix refusal, otherwise RECONCILIATION_REQUIRED
   2. _safe_stop_reason non-None         -> SAFE_STOP
   3. pending_approval_id non-None       -> AWAITING_APPROVAL
   4. otherwise                          -> AUTONOMOUS
 """
 
 import copy
+import json
 from dataclasses import replace
 import threading
 import time
@@ -34,7 +35,7 @@ from bridge_control.requests import (
 )
 from bridge_control.outcomes import (
     KNOWN_TERMINAL_OK_STATUSES, KNOWN_TERMINAL_REJECT_STATUSES, UNKNOWN_OUTCOME_ERROR_CODES,
-    SAFE_STOP_ERROR_CODES, ResultClassification, ClassifiedResult, STAT_UPGRADE_TYPES,
+    SAFE_STOP_ERROR_CODES, ResultClassification, ClassifiedResult, STAT_UPGRADE_TYPES, PHOENIX_STOP,
 )
 from bridge_control.settlement import (
     _SETTLEMENT_PHASES, _DEFEAT_WITNESSES, _HANDOFF_COMMANDS, _KING_UNLOCK_PENDING,
@@ -63,6 +64,10 @@ from bridge_control.recovery import RecoveryWorkflow
 from bridge_control.journal import ActionJournal
 
 
+class CancelledBeforeSend(Exception):
+    """Cancellation observed under the send lock, before the first action byte."""
+
+
 class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
     """Simplified single-source-of-truth safety & permission state machine."""
 
@@ -89,7 +94,10 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
         self._safe_stop_reason: Optional[str] = None
         self.active_command: Optional[InFlightCommand] = None
         self._lease_seq: int = 0
+        self._optional_fingerprint = None
         self._draw_pending: Optional[Dict[str, Any]] = None
+        self._scope_facts = {}
+        self._partial_command = None
         self._draw_completed: Set[str] = set()
 
         # Client-server equip write-protection recovery tracking.
@@ -98,6 +106,79 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
         self.server_equip_reconciliation_reason: Optional[str] = None
         self.equip_capability_status: EquipWriteCapabilityStatus = EquipWriteCapabilityStatus.AVAILABLE
 
+    _LOCAL_FACTS = ("_safe_stop_reason", "_partial_command", "_partial_gift_modals",
+                    "_draw_completed", "archived_history_unknown", "_equip_recovery_required",
+                    "server_equip_write_blocked", "server_equip_reconciliation_reason",
+                    "equip_capability_status", "last_reconciliation")
+
+    def _switch_scope(self, journal):
+        if self.journal:
+            self._scope_facts[self.journal.scope] = {k: getattr(self, k) for k in self._LOCAL_FACTS}
+            defaults = GovernanceGate()
+            facts = self._scope_facts.pop(journal.scope, {})
+            for key in self._LOCAL_FACTS:
+                setattr(self, key, facts.get(key, getattr(defaults, key)))
+        self._invalidate_pending_approval()
+        self._approvals.clear()
+        self.human_resolution = None
+        self.journal = journal
+        self.reconciliation_epoch += 1
+
+    @staticmethod
+    def _draw_evidence(receipt):
+        return dict(draw_fields(receipt), requestFingerprint=receipt["requestFingerprint"])
+
+    def _load_draw(self):
+        with self.journal.connection() as db:
+            row = db.execute("SELECT evidence FROM draw_pending WHERE session=? AND slot=?",
+                             self.journal.scope).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def _finish_receipt(self, cid, classified, response):
+        # The transition between the dispatch lock and Draw ownership is atomic.
+        purchase = classified.kind == ResultClassification.DRAW_SELECTION_PENDING
+        completed = classified.kind == ResultClassification.TERMINAL_OK and classified.reason == "COMPLETED"
+        if not (purchase or completed):
+            return self.journal.finish(cid)
+        scope = self.journal.scope
+        fields = draw_fields(response)
+        with self.journal.connection() as db:
+            if not db.execute("""UPDATE actions SET pending=NULL WHERE session=? AND slot=?
+                                 AND id=? AND pending IS NOT NULL""", (*scope, cid)).rowcount:
+                return False
+            if purchase:
+                db.execute("INSERT INTO draw_pending VALUES (?,?,?,?)",
+                           (*scope, cid, json.dumps(self._draw_evidence(response))))
+            else:
+                db.execute("DELETE FROM draw_pending WHERE session=? AND slot=? AND purchase=?",
+                           (*scope, fields["purchaseCommandId"]))
+            db.execute("DELETE FROM action_steps WHERE session=? AND slot=? AND id=?", (*scope, cid))
+        return True
+
+    def _hold_phoenix(self, cid, response):
+        # Keep the unique writer reservation continuously, including across a
+        # crash. Only record_human_resolution may consume this pending row.
+        journal = self.journal
+        with journal.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT pending FROM actions WHERE session=? AND slot=? AND id=?",
+                             (*journal.scope, cid)).fetchone()
+            if not row or not row[0]:
+                return False
+            fields = json.loads(row[0])
+            if ((fields["session_id"], fields["grant_slot"]) != journal.scope
+                    or fields["command_id"] != cid or fields["command_type"] != response["commandType"]
+                    or fields["request_fingerprint"] != response["requestFingerprint"]):
+                return False
+            fields["reason"] = PHOENIX_STOP
+            record = PendingUnknownCommand(**fields)
+            db.execute("UPDATE actions SET pending=? WHERE session=? AND slot=? AND id=?",
+                       (json.dumps(fields), *journal.scope, cid))
+        self._invalidate_pending_approval()
+        self.pending_unknown_commands[cid] = record
+        self.reconciliation_epoch = max(self.reconciliation_epoch, record.reconciliation_epoch)
+        return True
+
     def bind_journal(self, session, slot):
         with self._lock:
             if self.active_command is not None:
@@ -105,7 +186,17 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
             if not self.journal or self.journal.scope != (session, slot):
                 if not self.journal and self.pending_unknown_commands:
                     raise RuntimeError("Unscoped pending command")
-                self.journal = ActionJournal(session, slot)
+                journal = ActionJournal(session, slot)
+                with journal.connection() as db:
+                    db.execute("""CREATE TABLE IF NOT EXISTS draw_pending (
+                        session TEXT, slot TEXT, purchase TEXT, evidence TEXT,
+                        PRIMARY KEY(session,slot))""")
+                self._switch_scope(journal)
+            self._draw_pending = self._load_draw()
+            if (self._partial_command and self._safe_stop_reason == "DRAW_PARTIAL"
+                    and self.journal.resolution(self._partial_command)):
+                self._partial_command = None
+                self._safe_stop_reason = "DRAW_SERVER_BLOCKED"
             latest = self.journal.resolution()
             if latest != self.human_resolution:
                 self._invalidate_pending_approval()
@@ -132,7 +223,11 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
                 request_fingerprint=lease.request_fingerprint, modal_session_id=lease.modal_session_id,
                 session_id=lease.session_id, grant_slot=scope[1])
             if self.journal.reserve(record, expected_epoch, step_context):
-                return True
+                # Another adapter may have completed a Draw between evaluation and reserve.
+                if self._load_draw() == self._draw_pending:
+                    return True
+                self.journal.finish(command_id)
+                return False
             self.pending_unknown_commands = self.journal.pending()
             return False
 
@@ -146,6 +241,8 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
         """Pure derived state: impossible to desync across protection and approval transitions."""
         with self._lock:
             if self.pending_unknown_commands:
+                if all(p.reason == PHOENIX_STOP for p in self.pending_unknown_commands.values()):
+                    return GovernanceState.SAFE_STOP
                 return GovernanceState.RECONCILIATION_REQUIRED
             if self._safe_stop_reason is not None:
                 return GovernanceState.SAFE_STOP
@@ -196,7 +293,7 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
         with self._lock:
             t = self._now()
 
-            if self.pending_unknown_commands:
+            if self.state == GovernanceState.RECONCILIATION_REQUIRED:
                 return GateDecision(
                     allowed=False,
                     state=GovernanceState.RECONCILIATION_REQUIRED,
@@ -205,12 +302,12 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
                     error_code="GOVERNANCE_RECONCILIATION_REQUIRED",
                 )
 
-            if self._safe_stop_reason is not None:
+            if self.state == GovernanceState.SAFE_STOP:
                 return GateDecision(
                     allowed=False,
                     state=GovernanceState.SAFE_STOP,
                     risk_tier=ActionRiskTier.CONFIRM,
-                    reason=f"Blocked while gate is in SAFE_STOP: {self._safe_stop_reason}",
+                    reason=f"Blocked while gate is in SAFE_STOP: {self.last_stop_reason}",
                     error_code="GOVERNANCE_SAFE_STOP",
                 )
 
@@ -346,6 +443,11 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
         assert request.command_id is not None
         self._lease_seq += 1
         tok = self._lease_seq
+        fingerprint = _settlement_fingerprint(request, journal=self.journal is not None)
+        # Old, unjournaled routes do not require a fingerprint in history. Still
+        # compare one when returned with the live response to a bound request.
+        self._optional_fingerprint = (_settlement_fingerprint(request, journal=True)
+                                      if fingerprint is None and request.expected_sequence is not None else None)
         self.active_command = InFlightCommand(
             command_id=request.command_id,
             expected_battle_id=request.expected_battle_id,
@@ -353,7 +455,7 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
             issued_epoch=self.reconciliation_epoch,
             lease_token=tok,
             submitted_state_version=state_version,
-            request_fingerprint=_settlement_fingerprint(request, journal=self.journal is not None),
+            request_fingerprint=fingerprint,
             modal_session_id=request.payload.get("modalSessionId"),
             session_id=session_id,
             payload_hash=request.normalized_payload_hash,
@@ -388,6 +490,7 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
         command_id: str,
         send_fn: Callable[[], None],
         lease_token: Optional[int] = None,
+        interrupted: Optional[Callable[[], bool]] = None,
     ) -> bool:
         """HF5-02: Linearize send-eligibility check and wire write under a single lock section.
 
@@ -402,6 +505,15 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
             if self._is_protected() or cmd.issued_epoch != self.reconciliation_epoch:
                 self.active_command = None
                 return False
+            if interrupted is not None:
+                try:
+                    cancelled = interrupted()
+                except Exception as exc:
+                    self.active_command = None
+                    raise CancelledBeforeSend from exc
+                if cancelled:
+                    self.active_command = None
+                    raise CancelledBeforeSend
             send_fn()
             return True
 
@@ -496,7 +608,7 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
         if classified.kind == ResultClassification.DRAW_SELECTION_PENDING:
             if (fields["operationId"] not in self._draw_completed
                     and (from_history or response.get("duplicate") is False)):
-                self._draw_pending = copy.deepcopy(fields)
+                self._draw_pending = copy.deepcopy(self._draw_evidence(response))
         elif classified.kind == ResultClassification.TERMINAL_OK and classified.reason == "COMPLETED":
             self._draw_completed.add(fields["operationId"])
             if self._draw_pending is not None and self._draw_pending["operationId"] == fields["operationId"]:
@@ -505,15 +617,107 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
     def adopt_draw_purchase(self, purchase: Dict[str, Any], command_id: str, world: Dict[str, Any]) -> bool:
         """Rebind after a client restart only with both a valid history receipt and a currently owned window."""
         with self._lock:
-            if self.active_command is not None or self.pending_unknown_commands or self._safe_stop_reason is not None or not isinstance(world, dict):
+            if (self.active_command is not None or self.pending_unknown_commands
+                    or self._safe_stop_reason not in (None, "DRAW_SERVER_BLOCKED")
+                    or not isinstance(world, dict)):
                 return False
             classified = classify_command_result(purchase, command_id, 200, expected_command_type=DRAW_PURCHASE)
             if (classified.kind != ResultClassification.DRAW_SELECTION_PENDING
                     or not draw_purchase_is_current(purchase, world)
+                    or world["writeProtection"].get("drawRecoveryRequired") is True
                     or draw_fields(purchase)["operationId"] in self._draw_completed):
                 return False
+            fields = self._draw_evidence(purchase)
+            if self.journal:
+                if (fields["sessionId"] != self.journal.scope[0] or self.journal.ambiguous(command_id)
+                        or purchase.get("sessionId", fields["sessionId"]) != fields["sessionId"]
+                        or purchase.get("writeSlot", self.journal.scope[1]) != self.journal.scope[1]
+                        or not self._world_in_scope(world)):
+                    return False
+                with self.journal.connection() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if db.execute("SELECT 1 FROM actions WHERE session=? AND slot=? AND pending IS NOT NULL",
+                                  self.journal.scope).fetchone():
+                        return False
+                    db.execute("INSERT OR IGNORE INTO draw_pending VALUES (?,?,?,?)",
+                               (*self.journal.scope, command_id, json.dumps(fields)))
+                if self._load_draw() != fields:
+                    return False
+            self._safe_stop_reason = None
             self._record_draw_stage(classified, purchase, from_history=True)
             return True
+
+    def _world_in_scope(self, world):
+        session, slot = self.journal.scope
+        active = world.get("activeSaveSlot")
+        return (world.get("sessionId") == session and isinstance(active, dict)
+                and active.get("slotName") == slot and type(active.get("index")) is int
+                and active["index"] == int(slot[4:]) - 1)
+
+    def recover_selection_binding(self, pending, purchase, result, world):
+        """Reconstruct a lost chooser without pretending the window is still open."""
+        with self._lock:
+            if (not self.journal or not self._world_in_scope(world)
+                    or self.get_pending_unknown(pending.command_id) != pending
+                    or not pending.draw_purchase_id or self.journal.ambiguous(pending.draw_purchase_id)
+                    or not isinstance(purchase, dict)
+                    or purchase.get("writeSlot", pending.grant_slot) != pending.grant_slot):
+                return False
+            classified = classify_command_result(
+                purchase, pending.draw_purchase_id, 200, expected_command_type=DRAW_PURCHASE,
+                expected_session_id=pending.session_id)
+            if (classified.kind != ResultClassification.DRAW_SELECTION_PENDING
+                    or not selection_matches_purchase(result, draw_fields(purchase))):
+                return False
+            evidence = self._draw_evidence(purchase)
+            if self._draw_pending is not None and self._draw_pending != evidence:
+                return False
+            self._draw_pending = evidence
+            return True
+
+    def observe_draw_world(self, world):
+        with self._lock:
+            if (not self.journal or self.active_command or self.pending_unknown_commands
+                    or not self._world_in_scope(world)):
+                return
+            protection = world.get("writeProtection")
+            if not isinstance(protection, dict):
+                return
+            if protection.get("drawWriteBlocked") is True or protection.get("drawRecoveryRequired") is True:
+                if (not self._safe_stop_reason
+                        and (not self._draw_pending or protection.get("drawRecoveryRequired") is True)):
+                    self._safe_stop_reason = "DRAW_SERVER_BLOCKED"
+                return
+            if (protection.get("drawWriteBlocked") is not False or protection.get("draw") is not None
+                    or world.get("selectSkill") is not None or world.get("sceneMode") not in ("overworld", "char_stat")
+                    or type(world.get("sequence")) is not int or not world.get("stateHash")
+                    or world["stateHash"] == "hash_err"):
+                return
+            if self._safe_stop_reason == "DRAW_SERVER_BLOCKED":
+                self._safe_stop_reason = None
+            fields = self._draw_pending
+            if fields and world["sequence"] > fields["evidenceSequence"]:
+                with self.journal.connection() as db:
+                    db.execute("""DELETE FROM draw_pending WHERE session=? AND slot=? AND purchase=?
+                        AND NOT EXISTS (SELECT 1 FROM actions WHERE session=? AND slot=? AND pending IS NOT NULL)""",
+                        (*self.journal.scope, fields["purchaseCommandId"], *self.journal.scope))
+                self._draw_pending = self._load_draw()
+
+    def finish_after_send(self, cid, token, binding=None, classified=None, response=None):
+        with self._lock:
+            try:
+                if classified and classified.reason == PHOENIX_STOP:
+                    finished = self._hold_phoenix(cid, response)
+                else:
+                    finished = (self._finish_receipt(cid, classified, response) if classified is not None
+                                else self.journal.finish(cid))
+                if finished:
+                    return True
+            except Exception:
+                # No more database calls here. The committed reservation protects other writers.
+                pass
+            self.mark_transport_unknown(cid, None, "JOURNAL_FINISH_FAILED", token, binding)
+            return False
 
     def complete_command(
         self,
@@ -529,13 +733,19 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
         with self._lock:
             try:
                 lease = self.active_command if self._matches_active_lease(command_id, lease_token) else None
+                fingerprint = lease.request_fingerprint if lease else None
+                if lease and not self.journal and isinstance(response_body, dict):
+                    if "requestFingerprint" in response_body:
+                        fingerprint = fingerprint or self._optional_fingerprint
+                    elif "verification" not in response_body:
+                        fingerprint = None  # Legacy bare acknowledgement.
                 classified = classify_command_result(
                     response_body,
                     expected_command_id=command_id,
                     http_status=http_status,
                     require_command_id=True,
                     expected_command_type=command_type,
-                    expected_fingerprint=lease.request_fingerprint if lease else None,
+                    expected_fingerprint=fingerprint,
                     expected_modal=lease.modal_session_id if lease else None,
                     expected_battle_id=expected_battle_id,
                     expected_session_id=lease.session_id if lease else None,
@@ -604,12 +814,17 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
 
                 # A partial effect can stop this gate without resolving the shared unknown.
                 if lease and self.journal and response_body.get("status") != "OUTCOME_UNKNOWN":
-                    self.journal.finish(command_id)
+                    if not self.finish_after_send(command_id, lease_token, draw_binding, classified, response_body):
+                        return http_status, response_body
+                    if classified.reason == PHOENIX_STOP:
+                        return http_status, response_body
                 if classified.kind == ResultClassification.SAFE_STOP:
                     if classified.error_code == "GIFT_CLAIM_UNVERIFIED" and self.active_command:
                         self._partial_gift_modals.add(self.active_command.modal_session_id)
                     self._invalidate_pending_approval()
                     self._safe_stop_reason = classified.reason
+                    if classified.reason == "DRAW_PARTIAL":
+                        self._partial_command = command_id
                     return http_status, response_body
 
                 if isinstance(response_body, dict):
@@ -642,15 +857,16 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
     ) -> GovernanceState:
         """Direct result observation helper using unified HF5-04 classifier."""
         with self._lock:
+            lease = self.active_command if self._matches_active_lease(submitted_command_id, None) else None
             if not isinstance(result, dict) or len(result) == 0:
                 if submitted_command_id:
-                    self._register_unknown_outcome(submitted_command_id, submitted_battle_id, None, "MALFORMED_OR_EMPTY_COMMAND_RESULT")
+                    self._register_unknown_outcome(submitted_command_id, submitted_battle_id, None,
+                                                   "MALFORMED_OR_EMPTY_COMMAND_RESULT", lease=lease)
                 else:
                     self._invalidate_pending_approval()
                     self._safe_stop_reason = "MALFORMED_OR_EMPTY_COMMAND_RESULT"
                 return self.state
 
-            lease = self.active_command if self._matches_active_lease(submitted_command_id, None) else None
             classified = classify_command_result(
                 result,
                 expected_command_id=submitted_command_id,
@@ -670,9 +886,13 @@ class GovernanceGate(ApprovalWorkflow, RecoveryWorkflow):
                     submitted_battle_id,
                     classified.response_command_id,
                     classified.reason,
+                    lease=lease,
                 )
                 return self.state
             if classified.kind == ResultClassification.SAFE_STOP:
+                if lease and self.journal and classified.reason == PHOENIX_STOP:
+                    self.finish_after_send(lease.command_id, lease.lease_token, classified=classified, response=result)
+                    return self.state
                 if classified.error_code == "GIFT_CLAIM_UNVERIFIED" and lease:
                     self._partial_gift_modals.add(lease.modal_session_id)
                 self._invalidate_pending_approval()
